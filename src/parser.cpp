@@ -1479,8 +1479,19 @@ std::unique_ptr<Expression> Parser::primary() {
         return lambdaExpr;
     }
 
-    // Number literals with isInteger flag
-    if (match(TokenType::Int)) {
+    // Number literals with isInteger flag.
+    // NOTE: TokenType::Int/Float are shared between numeric literals and the
+    // type keywords `int`/`float`. Only treat the token as a numeric literal
+    // when its lexeme actually starts with a digit (or '.'); otherwise it is
+    // the type keyword (e.g. `int(x)`) and must fall through to the identifier
+    // branch below so it resolves to the conversion function.
+    auto looksNumeric = [](const std::string& s) {
+        if (s.empty()) return false;
+        char c = s[0];
+        return (c >= '0' && c <= '9') || c == '.';
+    };
+    if (check(TokenType::Int) && looksNumeric(peek().lexeme)) {
+        advance();
         std::string numStr = tokens[current - 1].lexeme;
         double value;
         if (numStr.size() > 2 && numStr[0] == '0' && numStr[1] == 'b') {
@@ -1495,7 +1506,8 @@ std::unique_ptr<Expression> Parser::primary() {
         auto numExpr = std::make_unique<NumberExpr>(value, true);
         return finishAccessAndCall(std::move(numExpr));
     }
-    if (match(TokenType::Float)) {
+    if (check(TokenType::Float) && looksNumeric(peek().lexeme)) {
+        advance();
         std::string numStr = tokens[current - 1].lexeme;
         auto numExpr = std::make_unique<NumberExpr>(std::stod(numStr), false);
         return finishAccessAndCall(std::move(numExpr));
