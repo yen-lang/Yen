@@ -1146,8 +1146,12 @@ namespace Json {
                 while (pos < input.size() && std::isdigit(static_cast<unsigned char>(input[pos]))) ++pos;
             }
             std::string numStr = input.substr(start, pos - start);
-            if (is_float) return Value(std::stod(numStr));
-            return Value(std::stoi(numStr));
+            try {
+                if (is_float) return Value(std::stod(numStr));
+                return Value(std::stoi(numStr));
+            } catch (const std::exception&) {
+                throw std::runtime_error("from_json: invalid number literal '" + numStr + "'.");
+            }
         }
 
         std::string parseRawString() {
@@ -1573,7 +1577,11 @@ namespace Encoding {
         std::string result;
         for (size_t i = 0; i + 1 < input.size(); i += 2) {
             std::string byte = input.substr(i, 2);
-            result += static_cast<char>(std::stoi(byte, nullptr, 16));
+            try {
+                result += static_cast<char>(std::stoi(byte, nullptr, 16));
+            } catch (const std::exception&) {
+                throw std::runtime_error("hex_decode: invalid hex characters in input");
+            }
         }
         return result;
     }
@@ -2266,7 +2274,7 @@ namespace NetHTTP {
         size_t slash_pos = work.find('/');
         if (slash_pos != std::string::npos) { parts.path = work.substr(slash_pos); work = work.substr(0, slash_pos); }
         size_t colon_pos = work.find(':');
-        if (colon_pos != std::string::npos) { parts.host = work.substr(0, colon_pos); parts.port = std::stoi(work.substr(colon_pos + 1)); }
+        if (colon_pos != std::string::npos) { parts.host = work.substr(0, colon_pos); try { parts.port = std::stoi(work.substr(colon_pos + 1)); } catch (const std::exception&) { throw std::runtime_error("http: invalid port in URL: '" + work.substr(colon_pos + 1) + "'"); } }
         else { parts.host = work; }
         return parts;
     }
