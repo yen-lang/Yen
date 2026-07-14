@@ -45,9 +45,36 @@ LLVMCodeGen::~LLVMCodeGen() = default;
 bool LLVMCodeGen::generate(const std::vector<std::unique_ptr<Statement>>& statements) {
     errors.clear();
 
-    // Generate code for each statement
+    // Top-level `func` definitions are emitted at module scope, each creating
+    // its own LLVM function and entry block. Every other top-level statement is
+    // executable code and must live inside a body; without an enclosing function
+    // the IRBuilder has no insertion point and codegen (e.g. CreateGlobalString)
+    // dereferences a null basic block and crashes. So we synthesize an implicit
+    // `main` and emit the executable statements into it.
+
+    // 1. Emit function definitions first (module scope).
     for (const auto& stmt : statements) {
-        codegen(stmt.get());
+        if (dynamic_cast<const FunctionStmt*>(stmt.get())) {
+            codegen(stmt.get());
+        }
+    }
+
+    // 2. Synthesize `i32 @main()` and emit executable top-level statements.
+    llvm::FunctionType* mainType = llvm::FunctionType::get(builder->getInt32Ty(), false);
+    llvm::Function* mainFunc = llvm::Function::Create(
+        mainType, llvm::Function::ExternalLinkage, "main", module.get());
+    llvm::BasicBlock* entry = llvm::BasicBlock::Create(*context, "entry", mainFunc);
+    builder->SetInsertPoint(entry);
+
+    for (const auto& stmt : statements) {
+        if (!dynamic_cast<const FunctionStmt*>(stmt.get())) {
+            codegen(stmt.get());
+        }
+    }
+
+    // 3. Terminate main with `ret i32 0` unless a terminator was already emitted.
+    if (!builder->GetInsertBlock()->getTerminator()) {
+        builder->CreateRet(builder->getInt32(0));
     }
 
     // Finalize debug info if enabled

@@ -126,6 +126,9 @@ private:
     llvm::Function* createFreeFunction();
     llvm::Type* getLLVMTypeFromString(const std::string& typeStr);
 
+    // Declare external native library functions in the module
+    void declareNativeLibraryFunctions();
+
     // Error handling
     void reportError(const std::string& message);
     std::vector<std::string> errors;
