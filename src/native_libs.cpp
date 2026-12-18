@@ -2981,7 +2981,64 @@ namespace Async {
         return Value();
     }
 
+    bool isChannel(int id) {
+        std::lock_guard<std::mutex> lock(registryMutex);
+        return channels.count(id) > 0;
+    }
+
+    bool recvOrClosed(int id, Value& out) {
+        std::shared_ptr<Channel> ch;
+        {
+            std::lock_guard<std::mutex> lock(registryMutex);
+            auto it = channels.find(id);
+            if (it == channels.end()) return false;
+            ch = it->second;
+        }
+        std::unique_lock<std::mutex> lock(ch->mtx);
+        ch->cv_recv.wait(lock, [&] { return !ch->buffer.empty() || ch->closed; });
+        if (ch->buffer.empty()) return false;
+        out = ch->buffer.front();
+        ch->buffer.pop();
+        ch->cv_send.notify_one();
+        return true;
+    }
+
+    Value callMethod(int id, const std::string& method, std::vector<Value>& args) {
+        std::vector<Value> full{Value(id)};
+        full.insert(full.end(), args.begin(), args.end());
+        if (method == "send") return send_fn(full);
+        if (method == "recv") return recv_fn(full);
+        if (method == "try_recv") return try_recv_fn(full);
+        if (method == "close" || method == "close_chan") return close_fn(full);
+        if (method == "len") {
+            std::shared_ptr<Channel> ch;
+            {
+                std::lock_guard<std::mutex> lock(registryMutex);
+                ch = channels.at(id);
+            }
+            std::lock_guard<std::mutex> lock(ch->mtx);
+            return Value(static_cast<int>(ch->buffer.size()));
+        }
+        throw std::runtime_error("Unknown channel method: " + method);
+    }
+
+    static std::mutex goMutex;
+    static std::condition_variable goCv;
+    static int goRunning = 0;
+    void goroutineStarted() { std::lock_guard<std::mutex> l(goMutex); goRunning++; }
+    void goroutineFinished() {
+        std::lock_guard<std::mutex> l(goMutex);
+        goRunning--;
+        goCv.notify_all();
+    }
+    void waitAll() {
+        std::unique_lock<std::mutex> l(goMutex);
+        goCv.wait(l, [] { return goRunning == 0; });
+    }
+    Value wait_all_fn(std::vector<Value>&) { waitAll(); return Value(); }
+
     void registerFunctions(std::unordered_map<std::string, Value>& globals) {
+        globals["wait_all"] = NativeFunction{wait_all_fn, 0};
         globals["chan"] = NativeFunction{chan_fn, -1};
         globals["send"] = NativeFunction{send_fn, 2};
         globals["recv"] = NativeFunction{recv_fn, 1};

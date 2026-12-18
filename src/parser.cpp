@@ -8,11 +8,14 @@
 Parser::Parser(const std::vector<Token>& tokens) : tokens(tokens) {}
 
 const Token& Parser::peek() {
-    return tokens[current];
+    return current < tokens.size() ? tokens[current] : tokens.back();
 }
 
+// Never moves past the final Eof token (error recovery at the end of a
+// truncated file used to read past the token vector and loop forever).
 const Token& Parser::advance() {
-    if (current < tokens.size()) current++;
+    if (current + 1 < tokens.size()) current++;
+    else if (current < tokens.size() && tokens[current].type != TokenType::Eof) current++;
     return tokens[current - 1];
 }
 

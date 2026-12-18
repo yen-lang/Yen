@@ -52,6 +52,10 @@ typedef struct { int64_t rc; int64_t pad; } YenHdr;
 
 static int64_t yen_live_objects = 0;
 static int yen_leakcheck_registered = 0;
+/* Set when the first goroutine starts: from then on reference counts are
+   updated atomically (single-threaded programs keep plain increments). */
+static int yen_threaded = 0;
+static inline int yen_mt(void) { return __atomic_load_n(&yen_threaded, __ATOMIC_RELAXED); }
 
 static void yen_leakcheck_report(void) {
     fflush(stdout);
@@ -67,24 +71,38 @@ static void* yen_rc_alloc(size_t n) {
     YenHdr* h = (YenHdr*)yen_xmalloc(sizeof(YenHdr) + n);
     h->rc = 1;
     h->pad = 0;
-    yen_live_objects++;
+    if (yen_mt()) __atomic_fetch_add(&yen_live_objects, 1, __ATOMIC_RELAXED);
+    else yen_live_objects++;
     return h + 1;
 }
 
 static YenHdr* yen_hdr(const void* p) { return (YenHdr*)p - 1; }
 
 void yen_retain(void* p) {
-    if (p && yen_hdr(p)->rc >= 0) yen_hdr(p)->rc++;
+    if (!p) return;
+    int64_t* rc = &yen_hdr(p)->rc;
+    if (yen_mt()) {
+        if (__atomic_load_n(rc, __ATOMIC_RELAXED) >= 0) __atomic_fetch_add(rc, 1, __ATOMIC_RELAXED);
+    } else if (*rc >= 0) {
+        (*rc)++;
+    }
 }
 
 /* Decrements; returns 1 when the object must be destroyed by the caller. */
 static int yen_rc_dec(void* p) {
-    if (!p || yen_hdr(p)->rc < 0) return 0;
-    return --yen_hdr(p)->rc == 0;
+    if (!p) return 0;
+    int64_t* rc = &yen_hdr(p)->rc;
+    if (yen_mt()) {
+        if (__atomic_load_n(rc, __ATOMIC_RELAXED) < 0) return 0;  /* immortal */
+        return __atomic_sub_fetch(rc, 1, __ATOMIC_ACQ_REL) == 0;
+    }
+    if (*rc < 0) return 0;
+    return --*rc == 0;
 }
 
 static void yen_rc_free(void* p) {
-    yen_live_objects--;
+    if (yen_mt()) __atomic_fetch_sub(&yen_live_objects, 1, __ATOMIC_RELAXED);
+    else yen_live_objects--;
     free(yen_hdr(p));
 }
 
@@ -676,6 +694,147 @@ int8_t yen_write_file(const char* path, const char* data, int8_t append) {
     int8_t ok = fwrite(data, 1, n, f) == n;
     fclose(f);
     return ok;
+}
+
+/* ---- concurrency: goroutines and channels ----
+ * `go f(x)` runs f on a new detached thread. A channel is a refcounted,
+ * mutex-protected ring buffer of fixed-size slots; values are moved in on
+ * send and out on receive. Capacity 0 is a rendezvous: `send` waits until a
+ * receiver has taken the value. */
+#include <pthread.h>
+#include <unistd.h>
+
+typedef struct { void (*fn)(void*); void* env; } YenGoStart;
+static int64_t yen_goroutines = 0;
+static pthread_mutex_t yen_go_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t yen_go_cv = PTHREAD_COND_INITIALIZER;
+
+static void* yen_go_main(void* p) {
+    YenGoStart st = *(YenGoStart*)p;
+    free(p);
+    st.fn(st.env);
+    pthread_mutex_lock(&yen_go_mtx);
+    yen_goroutines--;
+    pthread_cond_broadcast(&yen_go_cv);
+    pthread_mutex_unlock(&yen_go_mtx);
+    return NULL;
+}
+
+void yen_go(void (*fn)(void*), void* env) {
+    __atomic_store_n(&yen_threaded, 1, __ATOMIC_RELAXED);
+    YenGoStart* st = (YenGoStart*)yen_xmalloc(sizeof *st);
+    st->fn = fn;
+    st->env = env;
+    pthread_mutex_lock(&yen_go_mtx);
+    yen_goroutines++;
+    pthread_mutex_unlock(&yen_go_mtx);
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 8u << 20);
+    if (pthread_create(&t, &attr, yen_go_main, st) != 0) yen_panic("cannot start goroutine", 0);
+    pthread_attr_destroy(&attr);
+}
+
+/* Blocks until every goroutine has finished. */
+void yen_wait_all(void) {
+    pthread_mutex_lock(&yen_go_mtx);
+    while (yen_goroutines > 0) pthread_cond_wait(&yen_go_cv, &yen_go_mtx);
+    pthread_mutex_unlock(&yen_go_mtx);
+}
+
+void yen_sleep_ms(int64_t ms) { if (ms > 0) usleep((useconds_t)(ms * 1000)); }
+
+typedef struct {
+    pthread_mutex_t mtx;
+    pthread_cond_t not_empty, not_full, taken;
+    int64_t cap, esz, head, count, closed;
+    uint64_t sent, received;
+    void (*drop)(void*);
+    char* buf;
+} YenChan;
+
+YenChan* yen_chan_new(int64_t cap, int64_t esz, void (*drop)(void*)) {
+    if (cap < 0) cap = 0;
+    YenChan* c = (YenChan*)yen_rc_alloc(sizeof(YenChan));
+    pthread_mutex_init(&c->mtx, NULL);
+    pthread_cond_init(&c->not_empty, NULL);
+    pthread_cond_init(&c->not_full, NULL);
+    pthread_cond_init(&c->taken, NULL);
+    c->cap = cap;
+    c->esz = esz;
+    c->head = c->count = c->closed = 0;
+    c->sent = c->received = 0;
+    c->drop = drop;
+    c->buf = (char*)yen_xmalloc((size_t)((cap ? cap : 1) * esz));
+    return c;
+}
+
+/* Moves *val into the channel. Returns 0 if the channel is closed (the
+   value is then still owned by the caller). */
+int8_t yen_chan_send(YenChan* c, const void* val) {
+    int64_t slots = c->cap ? c->cap : 1;
+    pthread_mutex_lock(&c->mtx);
+    while (!c->closed && c->count >= slots) pthread_cond_wait(&c->not_full, &c->mtx);
+    if (c->closed) { pthread_mutex_unlock(&c->mtx); return 0; }
+    memcpy(c->buf + ((c->head + c->count) % slots) * c->esz, val, (size_t)c->esz);
+    c->count++;
+    uint64_t ticket = ++c->sent;
+    pthread_cond_signal(&c->not_empty);
+    if (c->cap == 0)  /* rendezvous: wait for a receiver */
+        while (c->received < ticket && !c->closed) pthread_cond_wait(&c->taken, &c->mtx);
+    pthread_mutex_unlock(&c->mtx);
+    return 1;
+}
+
+static int8_t yen_chan_take(YenChan* c, void* out, int block) {
+    int64_t slots = c->cap ? c->cap : 1;
+    pthread_mutex_lock(&c->mtx);
+    while (block && c->count == 0 && !c->closed) pthread_cond_wait(&c->not_empty, &c->mtx);
+    if (c->count == 0) { pthread_mutex_unlock(&c->mtx); return 0; }
+    memcpy(out, c->buf + c->head * c->esz, (size_t)c->esz);
+    c->head = (c->head + 1) % slots;
+    c->count--;
+    c->received++;
+    pthread_cond_signal(&c->not_full);
+    pthread_cond_broadcast(&c->taken);
+    pthread_mutex_unlock(&c->mtx);
+    return 1;
+}
+
+/* Blocking receive: 1 with the value moved to *out, or 0 once the channel
+   is closed and drained. */
+int8_t yen_chan_recv(YenChan* c, void* out) { return yen_chan_take(c, out, 1); }
+int8_t yen_chan_try_recv(YenChan* c, void* out) { return yen_chan_take(c, out, 0); }
+
+void yen_chan_close(YenChan* c) {
+    pthread_mutex_lock(&c->mtx);
+    c->closed = 1;
+    pthread_cond_broadcast(&c->not_empty);
+    pthread_cond_broadcast(&c->not_full);
+    pthread_cond_broadcast(&c->taken);
+    pthread_mutex_unlock(&c->mtx);
+}
+
+int64_t yen_chan_len(YenChan* c) {
+    pthread_mutex_lock(&c->mtx);
+    int64_t n = c->count;
+    pthread_mutex_unlock(&c->mtx);
+    return n;
+}
+
+void yen_chan_release(YenChan* c) {
+    if (!yen_rc_dec(c)) return;
+    int64_t slots = c->cap ? c->cap : 1;
+    if (c->drop)
+        for (int64_t i = 0; i < c->count; ++i) c->drop(c->buf + ((c->head + i) % slots) * c->esz);
+    free(c->buf);
+    pthread_mutex_destroy(&c->mtx);
+    pthread_cond_destroy(&c->not_empty);
+    pthread_cond_destroy(&c->not_full);
+    pthread_cond_destroy(&c->taken);
+    yen_rc_free(c);
 }
 
 /* ---- errors (throw / catch) ----

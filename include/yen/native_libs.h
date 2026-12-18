@@ -118,6 +118,14 @@ namespace OS {
 
 namespace Async {
     void registerFunctions(std::unordered_map<std::string, Value>& globals);
+    bool isChannel(int id);
+    // Blocking receive: false once the channel is closed and drained.
+    bool recvOrClosed(int id, Value& out);
+    // Channel methods (`ch.send(v)`, `ch.recv()`, ...) on a channel id.
+    Value callMethod(int id, const std::string& method, std::vector<Value>& args);
+    void goroutineStarted();
+    void goroutineFinished();
+    void waitAll();
 }
 
 namespace DateTime {

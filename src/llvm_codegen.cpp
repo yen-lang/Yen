@@ -65,7 +65,7 @@ namespace yen {
 struct ClosureInfo;
 
 struct Ty {
-    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple };
+    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple, Chan };
     K k = Unknown;
     int bits = 64;
     bool sign = true;
@@ -93,6 +93,7 @@ struct Ty {
     static Ty fnRefT(const FunctionStmt* f) { Ty t; t.k = FnRef; t.fn = f; return t; }
     static Ty classT(const std::string& n) { Ty t; t.k = Class; t.name = n; return t; }
     static Ty tupleT(std::vector<Ty> es) { Ty t; t.k = Tuple; t.elems = std::move(es); return t; }
+    static Ty chanT(const Ty& e) { Ty t; t.k = Chan; t.elem = std::make_shared<Ty>(e); return t; }
 
     bool known() const;
     bool isInt() const { return k == Int; }
@@ -116,7 +117,7 @@ struct ClosureInfo {
 bool Ty::known() const {
     switch (k) {
         case Unknown: return false;
-        case Array: case Option: case Map: return elem && elem->known();
+        case Array: case Option: case Map: case Chan: return elem && elem->known();
         case Result: return elem && elem->known() && err && err->known();
         case Closure:
             for (auto& t : clo->types) if (!t.known()) return false;
@@ -134,7 +135,7 @@ bool Ty::operator==(const Ty& o) const {
         case Int: return bits == o.bits && sign == o.sign;
         case Float: return bits == o.bits;
         case Struct: case Enum: case Class: return name == o.name;
-        case Array: case Option: case Map: return elem && o.elem && *elem == *o.elem;
+        case Array: case Option: case Map: case Chan: return elem && o.elem && *elem == *o.elem;
         case Result: return *elem == *o.elem && *err == *o.err;
         case Closure: return clo->lam == o.clo->lam && clo->types == o.clo->types;
         case FnRef: return fn == o.fn;
@@ -159,6 +160,7 @@ std::string Ty::str() const {
         case Option: return "Option<" + sub(elem) + ">";
         case Result: return "Result<" + sub(elem) + ", " + sub(err) + ">";
         case Map: return "{string: " + sub(elem) + "}";
+        case Chan: return "Chan<" + sub(elem) + ">";
         case Closure: {
             std::string r = "closure#" + std::to_string(clo->id);
             if (!clo->types.empty()) {
@@ -594,6 +596,7 @@ public:
             case Ty::Option: return llvm::StructType::get(*ctx, {i1(), llType(*t.elem)});
             case Ty::Result: return llvm::StructType::get(*ctx, {i1(), llType(*t.elem), llType(*t.err)});
             case Ty::Map: return ptrTy();
+            case Ty::Chan: return ptrTy();
             case Ty::Closure: {
                 std::vector<llvm::Type*> caps;
                 for (auto& c : t.clo->types) caps.push_back(llType(c));
@@ -848,6 +851,8 @@ public:
         }
         if (s.rfind("Option<", 0) == 0 && s.back() == '>')
             return Ty::optionT(parseType(s.substr(7, s.size() - 8)));
+        if (s.rfind("Chan<", 0) == 0 && s.back() == '>')
+            return Ty::chanT(parseType(s.substr(5, s.size() - 6)));
         if (s.rfind("Result<", 0) == 0 && s.back() == '>') {
             auto [a, b] = splitTop(s.substr(7, s.size() - 8), ',');
             if (b.empty()) fail("`Result` needs two types: `Result<T, E>`");
@@ -1033,6 +1038,196 @@ public:
         b->SetInsertPoint(okBB);
     }
 
+    // ======================================================================
+    // CONCURRENCY: goroutines and channels
+    // ======================================================================
+    // for v in ch { ... }: receives until the channel is closed and drained.
+    void emitChanLoop(TV ch, const Statement* body, const std::function<void(const TV&)>& bind) {
+        if (hasRC(ch.t)) ch = own(take(ch));
+        const Ty& et = *ch.t.elem;
+        auto* slot = entryAlloca(llType(et), "recv");
+        auto* condBB = newBB("chan.recv");
+        auto* bodyBB = newBB("chan.body");
+        auto* endBB = newBB("chan.end");
+        b->CreateBr(condBB);
+        b->SetInsertPoint(condBB);
+        llvm::Value* ok = fromI8(call("yen_chan_recv", i8(), {ptrTy(), ptrTy()}, {ch.v, slot}));
+        b->CreateCondBr(ok, bodyBB, endBB);
+        b->SetInsertPoint(bodyBB);
+        pushScope();
+        bind(own(TV(b->CreateLoad(llType(et), slot), et)));  // received +1
+        cur->loops.push_back({endBB, condBB, cur->scopes.size(), cur->temps.size()});
+        emitStmt(body);
+        cur->loops.pop_back();
+        popScope();
+        if (!terminated()) b->CreateBr(condBB);
+        b->SetInsertPoint(endBB);
+    }
+
+    TV chanSend(const TV& ch, TV v) {
+        v = take(implicitConvert(v, *ch.t.elem, "channel value"));
+        auto* slot = entryAlloca(llType(*ch.t.elem), "send");
+        b->CreateStore(v.v, slot);
+        llvm::Value* ok = fromI8(call("yen_chan_send", i8(), {ptrTy(), ptrTy()}, {ch.v, slot}));
+        panicIf(b->CreateNot(ok), "send on a closed channel");
+        return {nullptr, Ty::voidT()};
+    }
+
+    TV chanRecv(const TV& ch, bool tryOnly) {
+        const Ty& et = *ch.t.elem;
+        auto* slot = entryAlloca(llType(et), "recv");
+        llvm::Value* ok = fromI8(call(tryOnly ? "yen_chan_try_recv" : "yen_chan_recv", i8(), {ptrTy(), ptrTy()},
+                                      {ch.v, slot}));
+        if (!tryOnly) {
+            panicIf(b->CreateNot(ok), "receive from a closed and empty channel");
+            return own(TV(b->CreateLoad(llType(et), slot), et));
+        }
+        Ty ot = Ty::optionT(et);
+        auto* someBB = newBB("recv.some");
+        auto* noneBB = newBB("recv.none");
+        auto* endBB = newBB("recv.end");
+        b->CreateCondBr(ok, someBB, noneBB);
+        b->SetInsertPoint(someBB);
+        llvm::Value* sv = llvm::UndefValue::get(llType(ot));
+        sv = b->CreateInsertValue(b->CreateInsertValue(sv, b->getTrue(), {0}), b->CreateLoad(llType(et), slot), {1});
+        b->CreateBr(endBB);
+        b->SetInsertPoint(noneBB);
+        llvm::Value* nv = llvm::Constant::getNullValue(llType(ot));
+        b->CreateBr(endBB);
+        b->SetInsertPoint(endBB);
+        auto* phi = b->CreatePHI(llType(ot), 2);
+        phi->addIncoming(sv, someBB);
+        phi->addIncoming(nv, noneBB);
+        return own(TV(phi, ot));
+    }
+
+    // Channel operations as functions and methods. Returns false if `name`
+    // is not one of them.
+    bool chanBuiltin(const std::string& name, const TV& ch, std::vector<TV>& rest, TV& out) {
+        if (ch.t.k != Ty::Chan) return false;
+        if (name == "send") {
+            if (rest.size() != 1) fail("`send` takes a channel and a value");
+            out = chanSend(ch, rest[0]);
+            return true;
+        }
+        if (name == "recv") { out = chanRecv(ch, false); return true; }
+        if (name == "try_recv") { out = chanRecv(ch, true); return true; }
+        if (name == "close" || name == "close_chan") {
+            call("yen_chan_close", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {ch.v});
+            out = {nullptr, Ty::voidT()};
+            return true;
+        }
+        if (name == "len") { out = {call("yen_chan_len", i64(), {ptrTy()}, {ch.v}), Ty::intT()}; return true; }
+        return false;
+    }
+
+    Ty chanBuiltinType(const std::string& name, const Ty& ch) {
+        if (name == "recv") return *ch.elem;
+        if (name == "try_recv") return Ty::optionT(*ch.elem);
+        if (name == "len") return Ty::intT();
+        if (name == "send" || name == "close" || name == "close_chan") return Ty::voidT();
+        return Ty::unknown();
+    }
+
+    // chan(cap) / chan<T>(cap): the element type comes from the type
+    // argument, the expected type, or later sends.
+    Ty chanCtorType(const CallExpr* c, const Ty* hint) {
+        auto* v = dynamic_cast<const VariableExpr*>(c->callee.get());
+        if (v && !v->typeArgs.empty()) return Ty::chanT(parseType(v->typeArgs.substr(1, v->typeArgs.size() - 2)));
+        if (hint && hint->k == Ty::Chan) return *hint;
+        return Ty::chanT(Ty::unknown());
+    }
+
+    TV emitChanNew(const CallExpr* c, const Ty* hint) {
+        Ty t = chanCtorType(c, hint);
+        if (!t.known())
+            fail("cannot infer the element type of this channel; write `chan<int>(...)` or annotate it "
+                 "(e.g. `let ch: Chan<int> = chan(10);`)");
+        llvm::Value* cap = ci64(0);
+        if (!c->arguments.empty()) {
+            TV n = emitExpr(c->arguments[0].get());
+            if (!n.t.isInt()) fail("channel capacity must be an integer");
+            cap = intCast(n.v, n.t, Ty::intT());
+        }
+        const Ty& et = *t.elem;
+        llvm::Value* drop = hasRC(et) ? (llvm::Value*)slotFn(et, false)
+                                      : (llvm::Value*)llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx));
+        return own(TV(call("yen_chan_new", ptrTy(), {i64(), i64(), ptrTy()}, {cap, ci64(sizeOf(et)), drop}), t));
+    }
+
+    // go f(args) / go closure(args): the arguments (and the closure) are
+    // moved into a heap block that a new thread unpacks, calls, and frees.
+    int goCounter = 0;
+    void emitGo(const GoStmt* g) {
+        auto* c = dynamic_cast<const CallExpr*>(g->expression.get());
+        if (!c) fail("`go` needs a function call, e.g. `go worker(ch);`");
+        auto* v = dynamic_cast<const VariableExpr*>(c->callee.get());
+        VarRef local;
+        bool isLocal = v && lookupVar(v->name, local);
+        const FunctionStmt* fn = nullptr;
+        TV clo;
+        std::vector<TV> args;
+        if (v && !isLocal && functions.count(v->name)) {
+            fn = functions[v->name];
+            args = evalArgs(fn, c);
+        } else {
+            clo = emitExpr(c->callee.get());
+            if (clo.t.k == Ty::FnRef) {
+                fn = clo.t.fn;
+                clo = TV();
+                args = evalArgs(fn, c);
+            } else if (clo.t.k == Ty::Closure) {
+                for (auto& a : c->arguments) args.push_back(emitExpr(a.get()));
+            } else {
+                fail("`go` needs a function or a closure call");
+            }
+        }
+        // Pack: { closure?, args... } (all owned).
+        std::vector<Ty> packTys;
+        if (clo.v) packTys.push_back(clo.t);
+        for (auto& a : args) packTys.push_back(a.t);
+        std::vector<llvm::Type*> lts;
+        for (auto& t : packTys) lts.push_back(llType(t));
+        auto* packTy = llvm::StructType::get(*ctx, lts);
+        llvm::Value* env = call("yen_alloc", ptrTy(), {i64()}, {ci64((int64_t)mod->getDataLayout().getTypeAllocSize(packTy) + 1)});
+        unsigned idx = 0;
+        if (clo.v) b->CreateStore(take(clo).v, b->CreateStructGEP(packTy, env, idx++));
+        for (auto& a : args) b->CreateStore(take(a).v, b->CreateStructGEP(packTy, env, idx++));
+
+        // The thread entry: void yen.go.N(ptr env)
+        std::vector<Ty> argTys;
+        for (auto& a : args) argTys.push_back(a.t);
+        auto* tramp = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx), {ptrTy()}, false),
+                                             llvm::Function::InternalLinkage, "yen.go." + std::to_string(goCounter++),
+                                             mod.get());
+        auto saved = saveBuilder();
+        FnCtx* savedCtx = cur;
+        FnCtx fc;
+        fc.fn = tramp;
+        fc.ret = Ty::voidT();
+        fc.displayName = "goroutine";
+        cur = &fc;
+        b->SetInsertPoint(llvm::BasicBlock::Create(*ctx, "entry", tramp));
+        pushScope();
+        llvm::Value* e = tramp->getArg(0);
+        std::vector<TV> loaded;
+        for (size_t i = 0; i < packTys.size(); ++i)
+            loaded.push_back(TV(b->CreateLoad(lts[i], b->CreateStructGEP(packTy, e, (unsigned)i)), packTys[i]));
+        size_t first = clo.v ? 1 : 0;
+        std::vector<TV> callArgs(loaded.begin() + (long)first, loaded.end());
+        TV r = clo.v ? callValue(loaded[0], callArgs) : callInstance(fn, "", nullptr, callArgs);
+        flushTemps(0);
+        (void)r;
+        for (auto& l : loaded) releaseValue(l);
+        call("free", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {e});
+        popScope();
+        b->CreateRetVoid();
+        cur = savedCtx;
+        restoreBuilder(saved);
+
+        call("yen_go", llvm::Type::getVoidTy(*ctx), {ptrTy(), ptrTy()}, {tramp, env});
+    }
+
     void emitTryCatch(const TryCatchStmt* tc) {
         pushScope();  // owns `finally`, which runs on every way out
         if (tc->finallyBlock) cur->scopes.back().defers.push_back(tc->finallyBlock.get());
@@ -1118,7 +1313,7 @@ public:
     // ======================================================================
     bool hasRC(const Ty& t) {
         switch (t.k) {
-            case Ty::Str: case Ty::Array: case Ty::Map: case Ty::Class: return true;
+            case Ty::Str: case Ty::Array: case Ty::Map: case Ty::Class: case Ty::Chan: return true;
             case Ty::Option: return hasRC(*t.elem);
             case Ty::Result: return hasRC(*t.elem) || hasRC(*t.err);
             case Ty::Struct: {
@@ -1176,6 +1371,9 @@ public:
                 break;
             case Ty::Class:
                 call(retain ? "yen_retain" : "yen_obj_release", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
+                break;
+            case Ty::Chan:
+                call(retain ? "yen_retain" : "yen_chan_release", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
                 break;
             case Ty::Struct: {
                 auto& si = structInfo(t.name);
@@ -1485,6 +1683,7 @@ public:
     std::vector<const ExternBlock*> pendingExterns;
 
     void collectImport(const std::string& path) {
+        if (path == "async") return;  // goroutines and channels are built into yenc
         std::vector<std::string> candidates = {sourceDir + "/" + path, path};
         if (path.find(".yen") == std::string::npos) {
             candidates.push_back(sourceDir + "/" + path + ".yen");
@@ -1954,6 +2153,7 @@ public:
             case Ty::Array: return Ty::arrayT(merge(*a.elem, *b.elem));
             case Ty::Option: return Ty::optionT(merge(*a.elem, *b.elem));
             case Ty::Map: return Ty::mapT(merge(*a.elem, *b.elem));
+            case Ty::Chan: return Ty::chanT(merge(*a.elem, *b.elem));
             case Ty::Result: return Ty::resultT(merge(*a.elem, *b.elem), merge(*a.err, *b.err));
             case Ty::Tuple: {
                 if (a.elems.size() != b.elems.size()) return a;
@@ -2293,6 +2493,7 @@ public:
             for (auto& a : c->arguments) args.push_back(inferExpr(a.get(), env));
             if (local.isCallable()) return callResultType(local, args);
             if (local.k == Ty::Unknown && !functions.count(v->name)) {
+                if (v->name == "chan") return chanCtorType(c, nullptr);
                 if (structs.count(v->name)) {
                     std::string sn = ctorStruct(v->name, c, args, nullptr, false);
                     return sn.empty() ? Ty::unknown() : Ty::structT(sn);
@@ -2609,7 +2810,7 @@ public:
                 }
         }
         Ty t = inferExpr(it, env);
-        if (t.k == Ty::Array) return *t.elem;
+        if (t.k == Ty::Array || t.k == Ty::Chan) return *t.elem;
         if (t.k == Ty::Str || t.k == Ty::Map) return Ty::strT();
         return Ty::unknown();
     }
@@ -2666,12 +2867,15 @@ public:
             name == "trim" || name == "str_trim" || name == "str_upper" || name == "str_lower" ||
             name == "str_replace" || name == "io_read_file" || name == "input" || name == "upper" ||
             name == "lower" || name == "replace") return Ty::strT();
-        if (name == "exit" || name == "panic" || name == "time_sleep" || name == "sleep") return Ty::voidT();
+        if (name == "exit" || name == "panic" || name == "time_sleep" || name == "sleep" || name == "wait_all")
+            return Ty::voidT();
+        if (arg(0).k == Ty::Chan) return chanBuiltinType(name, arg(0));
         return Ty::unknown();
     }
 
     Ty builtinMethodType(const Ty& o, const std::string& m, const std::vector<Ty>& args) {
         auto arg = [&](size_t i) { return i < args.size() ? args[i] : Ty::unknown(); };
+        if (o.k == Ty::Chan) return chanBuiltinType(m, o);
         if (o.k == Ty::Option || o.k == Ty::Result) {
             if (m == "is_some" || m == "is_none" || m == "is_ok" || m == "is_err") return Ty::boolT();
             if (m == "unwrap" || m == "expect" || m == "unwrap_or") return *o.elem;
@@ -2752,7 +2956,7 @@ public:
     // type from the first later statement that fixes it: `xs.push(e)`,
     // `m[k] = v`, `m.set(k, v)`, `best = Some(e)`, `xs = expr`, `xs += [e]`.
     static bool incompleteType(const Ty& t) {
-        return (t.k == Ty::Array || t.k == Ty::Map || t.k == Ty::Option) && !t.known();
+        return (t.k == Ty::Array || t.k == Ty::Map || t.k == Ty::Option || t.k == Ty::Chan) && !t.known();
     }
 
     // `[]` and `{}` infer as unknown: give them their shape.
@@ -2777,7 +2981,11 @@ public:
             if (m == "push" || m == "append" || m == "add" || m == "insert")
                 return Ty::arrayT(inferExpr(c->arguments.back().get(), env));
             if (m == "set" && c->arguments.size() == 2) return Ty::mapT(inferExpr(c->arguments[1].get(), env));
+            if (m == "send") return Ty::chanT(inferExpr(c->arguments.back().get(), env));
         }
+        auto* fv = dynamic_cast<const VariableExpr*>(c->callee.get());
+        if (fv && fv->name == "send" && c->arguments.size() == 2 && isVarNamed(c->arguments[0].get(), name))
+            return Ty::chanT(inferExpr(c->arguments[1].get(), env));
         return Ty::unknown();
     }
 
@@ -4597,6 +4805,7 @@ public:
             if (!shadowed && !functions.count(v->name) &&
                 (v->name == "Some" || v->name == "Ok" || v->name == "Err"))
                 return emitWrapCtor(v->name, c, hint);
+            if (!shadowed && !functions.count(v->name) && v->name == "chan") return emitChanNew(c, hint);
             if (!shadowed && structs.count(v->name)) {
                 std::string sn = v->name;
                 if (structs[sn].generic) {
@@ -4902,6 +5111,16 @@ public:
 
     bool emitBuiltin(const std::string& rawName, std::vector<TV>& a, TV& out) {
         std::string name = rawName;
+        if (!a.empty() && a[0].t.k == Ty::Chan) {
+            std::vector<TV> rest(a.begin() + 1, a.end());
+            if (chanBuiltin(name, a[0], rest, out)) return true;
+        }
+        if (name == "wait_all") {
+            if (!a.empty()) fail("`wait_all` takes no arguments");
+            call("yen_wait_all", llvm::Type::getVoidTy(*ctx), {}, {});
+            out = {nullptr, Ty::voidT()};
+            return true;
+        }
         auto form = methodForms().find(name);
         if (form != methodForms().end() && !a.empty() && (a[0].t.k == Ty::Array || a[0].t.k == Ty::Map)) {
             out = builtinMethod(a[0], form->second, std::vector<TV>(a.begin() + 1, a.end()), nullptr);
@@ -5116,6 +5335,11 @@ public:
 
     TV builtinMethod(const TV& o, const std::string& m, std::vector<TV> args, const CallExpr* c) {
         (void)c;
+        if (o.t.k == Ty::Chan) {
+            TV out;
+            if (chanBuiltin(m, o, args, out)) return out;
+            fail("channels have no method `" + m + "` (use send, recv, try_recv, close, len)");
+        }
         auto need = [&](size_t n) {
             if (args.size() != n) fail("`." + m + "()` takes " + std::to_string(n) + " argument(s)");
         };
@@ -5730,7 +5954,7 @@ public:
             return;
         }
         if (auto* tc = dynamic_cast<const TryCatchStmt*>(s)) return emitTryCatch(tc);
-        if (dynamic_cast<const GoStmt*>(s)) fail("`go` is not supported by yenc yet");
+        if (auto* gs = dynamic_cast<const GoStmt*>(s)) return emitGo(gs);
         if (dynamic_cast<const StructStmt*>(s) || dynamic_cast<const EnumStmt*>(s) ||
             dynamic_cast<const ImplStmt*>(s) || dynamic_cast<const TraitStmt*>(s))
             fail("type declarations must be at the top level");
@@ -5907,6 +6131,7 @@ public:
     void emitForIn(const Expression* iterable, const Statement* body, const std::function<void(const TV&)>& bind,
                    bool mapPairs) {
         TV coll = emitExpr(iterable);
+        if (coll.t.k == Ty::Chan) return emitChanLoop(coll, body, bind);
         TV vals;
         if (coll.t.k == Ty::Map && mapPairs) {
             Ty vt = *coll.t.elem;
@@ -6271,6 +6496,9 @@ public:
                                  ": {string: int} = {};`)");
                         if (auto* call = dynamic_cast<const CallExpr*>(l->expression.get())) {
                             auto* cv = dynamic_cast<const VariableExpr*>(call->callee.get());
+                            if (cv && cv->name == "chan" && !functions.count("chan"))
+                                fail("cannot infer the element type of channel `" + name + "`; write `chan<int>(...)` "
+                                     "or annotate it (e.g. `let " + name + ": Chan<int> = chan(10);`)");
                             if (cv && structs.count(cv->name) && structs[cv->name].generic) {
                                 std::vector<Ty> argTys;
                                 for (auto& a : call->arguments) argTys.push_back(inferExpr(a.get(), genv));
@@ -6438,10 +6666,13 @@ public:
         // YENC_SANITIZE=1 links the runtime with AddressSanitizer: every
         // retain/release goes through it, so double frees and use-after-free
         // in generated code are reported.
+        // YENC_SANITIZE=thread uses ThreadSanitizer instead (goroutines).
         const char* san = std::getenv("YENC_SANITIZE");
-        std::string sanFlags = san && *san && *san != '0' ? " -g -fsanitize=address" : "";
+        std::string sanFlags;
+        if (san && *san && *san != '0')
+            sanFlags = std::string(san) == "thread" ? " -g -fsanitize=thread" : " -g -fsanitize=address";
         std::string cmd = compiler + " -O2 -w" + sanFlags + " -o " + shellQuote(path) + " " + shellQuote(obj) +
-                          " -x c " + shellQuote(rtSrc) + " -x none -lm";
+                          " -x c " + shellQuote(rtSrc) + " -x none -lm -lpthread";
         for (auto& f : linkFlags) cmd += " " + f;
         int rc = std::system(cmd.c_str());
 #ifdef __APPLE__

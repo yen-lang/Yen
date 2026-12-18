@@ -43,6 +43,10 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Generics: `struct Stack<T>`, `struct Pair<A, B>`, `func first<T>(xs: [T])`,
   type arguments inferred from constructor arguments or annotations, or
   explicit (`Stack<int>(...)`); each instantiation is monomorphized
+- Goroutines and typed channels: `go f(args)`, `go closure(args)`,
+  `chan<T>(cap)` / `Chan<T>`, `send`/`recv`/`try_recv`/`close_chan` (also as
+  methods), `for v in ch`, `wait_all()`, `sleep(ms)`; native threads with
+  atomic reference counts once threads exist
 - Tuples `(a, b)` with `t.0` access, tuple types `(int, string)`, multiple
   return values, `let (a, b) = ...`, `let [a, b] = array`, `for (i, x) in
   enumerate(xs)`, `zip`, and `for (key, value) in map`
@@ -90,6 +94,8 @@ top level, is a panic that reports the line of the `throw`.
   interpreter.
 - `None` prints as `None` in `yenc` and as `null` in the interpreter.
 - Maps iterate in insertion order in `yenc`; the interpreter's order is unspecified.
+- `try_recv` returns `Some(v)`/`None` in `yenc` and the bare value or `null`
+  in the interpreter.
 - Tuples print as `(1, a)` in `yenc` and as lists (`[1, a]`) in the interpreter,
   where they are lists at run time.
 - Runtime error messages caught by `catch` are worded differently
@@ -106,7 +112,7 @@ top level, is a panic that reports the line of the `throw`.
 
 ## Not supported yet
 
-`go`, spread, object destructuring (`let {a, b} = obj`), mixed-type maps,
+Spread, object destructuring (`let {a, b} = obj`), mixed-type maps,
 `lazy` class fields, and most interpreter-only modules. `yenc` stops with an explicit
 error naming the feature. See [ROADMAP.md](ROADMAP.md).
 

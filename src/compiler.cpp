@@ -3,6 +3,7 @@
 #include "yen/lexer.h"
 #include "yen/parser.h"
 #include "yen/native_libs.h"
+#include <set>
 #include <iostream>
 #include <algorithm>
 #include <fstream>
@@ -1327,6 +1328,9 @@ Value Interpreter::evalExpr(const Expression* expr) {
             if (object.holds_alternative<int>()) {
                 int n = object.get<int>();
                 if (method == "abs") return Value(std::abs(n));
+                static const std::set<std::string> chanMethods = {"send", "recv", "try_recv", "close", "len"};
+                if (chanMethods.count(method) && YenNative::Async::isChannel(n))
+                    return YenNative::Async::callMethod(n, method, primArgs);
                 throw std::runtime_error("Unknown int method: " + method);
             }
             if (object.holds_alternative<double>()) {
@@ -3099,6 +3103,23 @@ void Interpreter::execute(const Statement* stmt) {
     else if (auto forStmt = dynamic_cast<const ForStmt*>(stmt)) {
         Value listVal = evalExpr(forStmt->iterable.get());
 
+        // for v in channel: receive until it is closed and drained.
+        if (listVal.holds_alternative<int>() && YenNative::Async::isChannel(listVal.get<int>())) {
+            int id = listVal.get<int>();
+            Value item;
+            while (YenNative::Async::recvOrClosed(id, item)) {
+                variables[forStmt->var] = item;
+                try {
+                    execute(forStmt->body.get());
+                } catch (const BreakSignal&) {
+                    break;
+                } catch (const ContinueSignal&) {
+                    continue;
+                }
+            }
+            return;
+        }
+
         // Iterating a map visits its keys.
         if (listVal.holds_alternative<std::unordered_map<std::string, Value>>()) {
             std::vector<Value> keys;
@@ -3497,6 +3518,7 @@ void Interpreter::execute(const Statement* stmt) {
             // This avoids race conditions from sharing variables/environment
             auto goroutineInterp = std::make_shared<Interpreter>(*this);
 
+            YenNative::Async::goroutineStarted();
             std::thread t([goroutineInterp, callee, args]() mutable {
                 try {
                     goroutineInterp->call(callee, args);
@@ -3505,6 +3527,7 @@ void Interpreter::execute(const Statement* stmt) {
                 } catch (...) {
                     // Silently ignore return value signals (e.g. thrown Value for return)
                 }
+                YenNative::Async::goroutineFinished();
             });
             t.detach();
         } else {
@@ -3513,6 +3536,7 @@ void Interpreter::execute(const Statement* stmt) {
             if (callable.holds_alternative<LambdaValue>() || callable.holds_alternative<NativeFunction>() || callable.holds_alternative<const FunctionStmt*>()) {
                 auto goroutineInterp = std::make_shared<Interpreter>(*this);
 
+                YenNative::Async::goroutineStarted();
                 std::thread t([goroutineInterp, callable]() mutable {
                     try {
                         std::vector<Value> emptyArgs;
@@ -3520,6 +3544,7 @@ void Interpreter::execute(const Statement* stmt) {
                     } catch (const std::exception& e) {
                         std::cerr << "[goroutine error] " << e.what() << std::endl;
                     } catch (...) {}
+                    YenNative::Async::goroutineFinished();
                 });
                 t.detach();
             } else {

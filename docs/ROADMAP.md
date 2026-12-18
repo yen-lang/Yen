@@ -71,7 +71,11 @@ Next:
 
 ## Phase 4: concurrency and tooling
 
-- `go` / `spawn` on native threads, channels, `Send`/`Sync`-style checks
+Done: **goroutines and typed channels** in `yenc` (`go`, `chan<T>`,
+`for v in ch`, `wait_all`), atomic reference counts once threads start,
+ThreadSanitizer builds (`YENC_SANITIZE=thread`).
+
+- `Send`/`Sync`-style checks (today a value shared between goroutines and mutated by both is a data race, as in Go), `select`, mutexes
 - Debug info for structs, arrays and maps (today: numbers, bools, strings)
 - Integer literals above 2^53 (the parser stores numbers as doubles)
 - A package manager and build tool (`yen build`, `yen test`, `yen.toml`)

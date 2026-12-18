@@ -373,6 +373,33 @@ print largest([3, 9, 2]);            // 9
 `yenc` compiles each instantiation (`Stack<int>`, `Stack<string>`) to its
 own native type, like C++ templates and Rust generics.
 
+## Concurrency: goroutines and channels
+
+```yen
+import 'async';
+
+func producer(ch: Chan<int>, n: int) {
+    for i in 1..=n { send(ch, i * i); }
+    close_chan(ch);
+}
+
+let ch = chan<int>(4);      // buffered channel of ints (capacity 4)
+go producer(ch, 5);         // runs on its own thread
+for v in ch {               // receives until the channel is closed
+    print v;
+}
+
+let jobs: Chan<string> = chan(10);
+jobs.send("a");             // method forms: send, recv, try_recv, close, len
+print jobs.try_recv();      // Some(a); None when empty
+go (|x| { print x; })(42);  // closures can be started too
+wait_all();                 // wait for every goroutine
+```
+
+`chan(0)` is unbuffered: `send` waits for a receiver. With `yenc`, each
+goroutine is a native thread; reference counts become atomic once the first
+goroutine starts, and `YENC_SANITIZE=thread` builds with ThreadSanitizer.
+
 ## Tuples and Destructuring
 
 A tuple groups a fixed number of values of different types:

@@ -1,0 +1,3 @@
+let ch = chan<int>(1);
+close_chan(ch);
+send(ch, 1);
