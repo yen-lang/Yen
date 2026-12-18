@@ -48,13 +48,14 @@ Done:
   return/break/continue/`?`/defer.
 - `YEN_LEAKCHECK=1` live-object report and `YENC_SANITIZE=1` (AddressSanitizer);
   the test suite requires zero live objects.
+- **Overflow checks** at `-O0` (Rust semantics), wrapping in release,
+  `checked_*` / `wrapping_*` methods; `MIN / -1` always checked.
+- **Debug info**: `-g` emits DWARF (functions, lines, local variables).
 
 Next:
 - **Borrow checking** for methods called on an array element or map value
   (`items[0].grow()`) that also grow that same array or map while running:
   the one remaining unchecked case, since `this` points into its storage
-- **Overflow checks** in debug builds (`-O0`), wrapping in release, plus
-  `wrapping_add` / `checked_add` helpers
 - Copy-on-write / uniqueness optimizations to skip retain/release when a value
   is provably unique
 - `unsafe` blocks and raw pointers for FFI
@@ -62,7 +63,8 @@ Next:
 ## Phase 4: concurrency and tooling
 
 - `go` / `spawn` on native threads, channels, `Send`/`Sync`-style checks
-- Debug info (`-g`, DWARF line tables) so `lldb`/`gdb` work on YEN programs
+- Debug info for structs, arrays and maps (today: numbers, bools, strings)
+- Integer literals above 2^53 (the parser stores numbers as doubles)
 - A package manager and build tool (`yen build`, `yen test`, `yen.toml`)
 - A language server for editors
 - Port the interpreter stdlib modules (`os`, `fs`, `net`, `json`, `regex`)

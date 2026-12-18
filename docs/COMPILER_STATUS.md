@@ -40,6 +40,8 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Enums with data (tagged unions), nested patterns, guards, struct patterns,
   and exhaustiveness checking for enums, `Option`, `Result` and `bool`
 - String-keyed maps `{string: V}` (insertion ordered)
+- Integer overflow checks (`-O0`/`--overflow-checks`), `checked_*`/`wrapping_*`
+- DWARF debug info (`-g`) for `lldb`/`gdb`
 - Automatic reference counting: no leaks, no GC, deterministic frees;
   `YEN_LEAKCHECK=1` and `YENC_SANITIZE=1` for verification
 - `extern "C"` calls, `export` functions, library objects (`-c`), LLVM IR output

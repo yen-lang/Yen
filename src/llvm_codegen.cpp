@@ -198,6 +198,7 @@ public:
     std::string sourceDir = ".";
     bool debugInfo = false;
     bool nativeCPU = false;
+    bool overflowChecks = false;  // Rust-style: panic on integer overflow (debug builds)
     std::vector<std::string> linkFlags;
     int curLine = 0;
 
@@ -266,6 +267,7 @@ public:
     // A pending release: a value, or (slot) the current content of an alloca.
     struct Temp { TV v; llvm::Value* slot = nullptr; };
     struct FnCtx {
+        llvm::DISubprogram* sp = nullptr;  // debug info scope (-g)
         std::vector<Temp> temps;
         size_t tempFloor = 0;  // temps below this belong to an enclosing loop body
         llvm::Function* fn = nullptr;
@@ -324,6 +326,89 @@ public:
         tm.reset(target->createTargetMachine(triple, cpu, features, opt, llvm::Reloc::PIC_,
                                              std::nullopt, llvm::CodeGenOpt::Aggressive));
         if (tm) mod->setDataLayout(tm->createDataLayout());
+    }
+
+    // ======================================================================
+    // DEBUG INFO (-g): DWARF subprograms, line table, local variables
+    // ======================================================================
+    std::unique_ptr<llvm::DIBuilder> dib;
+    llvm::DICompileUnit* diCU = nullptr;
+    llvm::DIFile* diFile = nullptr;
+
+    void initDebugInfo() {
+        if (!debugInfo) return;
+        dib = std::make_unique<llvm::DIBuilder>(*mod);
+        std::string name = sourceFile.empty() ? "program.yen" : sourceFile;
+        std::string dir = ".";
+        size_t slash = name.find_last_of('/');
+        if (slash != std::string::npos) { dir = name.substr(0, slash); name = name.substr(slash + 1); }
+        if (dir.empty() || dir[0] != '/') {
+            llvm::SmallString<256> cwd;
+            llvm::sys::fs::current_path(cwd);
+            dir = dir == "." ? std::string(cwd) : std::string(cwd) + "/" + dir;
+        }
+        diFile = dib->createFile(name, dir);
+        diCU = dib->createCompileUnit(llvm::dwarf::DW_LANG_C, diFile, "yenc (YEN native compiler)", false, "", 0);
+        mod->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
+        mod->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 4);
+    }
+
+    // Attaches a DWARF subprogram to `f` (current function context `fc`).
+    void beginDebugFunction(FnCtx& fc, const std::string& name, int line) {
+        if (!dib) return;
+        auto* st = dib->createSubroutineType(dib->getOrCreateTypeArray({}));
+        unsigned ln = line > 0 ? (unsigned)line : 1;
+        fc.sp = dib->createFunction(diFile, name, fc.fn->getName(), diFile, ln, st, ln,
+                                    llvm::DINode::FlagPrototyped, llvm::DISubprogram::SPFlagDefinition);
+        fc.fn->setSubprogram(fc.sp);
+        b->SetCurrentDebugLocation(llvm::DILocation::get(*ctx, ln, 0, fc.sp));
+    }
+
+    void setDebugLine(int line) {
+        if (dib && cur && cur->sp && line > 0)
+            b->SetCurrentDebugLocation(llvm::DILocation::get(*ctx, (unsigned)line, 0, cur->sp));
+    }
+
+    llvm::DIType* diType(const Ty& t) {
+        switch (t.k) {
+            case Ty::Int:
+                return dib->createBasicType(t.str(), t.bits, t.sign ? llvm::dwarf::DW_ATE_signed : llvm::dwarf::DW_ATE_unsigned);
+            case Ty::Float: return dib->createBasicType(t.str(), t.bits, llvm::dwarf::DW_ATE_float);
+            case Ty::Bool: return dib->createBasicType("bool", 8, llvm::dwarf::DW_ATE_boolean);
+            case Ty::Enum:
+                if (!enums[t.name].hasData) return dib->createBasicType(t.name, 64, llvm::dwarf::DW_ATE_signed);
+                return nullptr;
+            case Ty::Str:
+                return dib->createPointerType(dib->createBasicType("char", 8, llvm::dwarf::DW_ATE_signed_char), 64, 0,
+                                              std::nullopt, "string");
+            default: return nullptr;  // aggregates: not described yet
+        }
+    }
+
+    void declareDebugVar(const std::string& name, llvm::Value* alloca, const Ty& t) {
+        if (!dib || !cur || !cur->sp) return;
+        llvm::DIType* ty = diType(t);
+        if (!ty) return;
+        unsigned ln = curLine > 0 ? (unsigned)curLine : 1;
+        auto* var = dib->createAutoVariable(cur->sp, name, diFile, ln, ty, true);
+        dib->insertDeclare(alloca, var, dib->createExpression(), llvm::DILocation::get(*ctx, ln, 0, cur->sp),
+                           b->GetInsertBlock());
+    }
+
+    // Saves/restores the insertion point *and* the debug location when code is
+    // generated into another function.
+    struct BuilderState {
+        llvm::IRBuilderBase::InsertPoint ip;
+        llvm::DebugLoc loc;
+    };
+    BuilderState saveBuilder() {
+        BuilderState st{b->saveIP(), b->getCurrentDebugLocation()};
+        b->SetCurrentDebugLocation(llvm::DebugLoc());
+        return st;
+    }
+    void restoreBuilder(const BuilderState& st) {
+        b->restoreIP(st.ip);
+        b->SetCurrentDebugLocation(st.loc);
     }
 
     // ======================================================================
@@ -552,7 +637,7 @@ public:
         auto* f = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx), {llType(t)}, false),
                                          llvm::Function::InternalLinkage, name, mod.get());
         glueFns[name] = f;
-        auto savedIP = b->saveIP();
+        auto saved = saveBuilder();
         auto* entry = llvm::BasicBlock::Create(*ctx, "entry", f);
         b->SetInsertPoint(entry);
         llvm::Value* v = f->getArg(0);
@@ -624,7 +709,7 @@ public:
             default: break;
         }
         b->CreateRetVoid();
-        b->restoreIP(savedIP);
+        restoreBuilder(saved);
         return f;
     }
 
@@ -637,11 +722,11 @@ public:
                                          llvm::Function::InternalLinkage, name, mod.get());
         glueFns[name] = f;
         llvm::Function* g = glue(t, retain);
-        auto savedIP = b->saveIP();
+        auto saved = saveBuilder();
         b->SetInsertPoint(llvm::BasicBlock::Create(*ctx, "entry", f));
         b->CreateCall(g, {b->CreateLoad(llType(t), f->getArg(0))});
         b->CreateRetVoid();
-        b->restoreIP(savedIP);
+        restoreBuilder(saved);
         return f;
     }
 
@@ -806,6 +891,7 @@ public:
         }
         b->CreateStore(val.v, a);
         cur->scopes.back().vars[name] = Var{a, val.t, mut, false, owning};
+        declareDebugVar(name, a, val.t);
     }
 
     // ======================================================================
@@ -1713,6 +1799,8 @@ public:
             if (m == "floor" || m == "ceil" || m == "round") return Ty::intT();
             if (m == "sqrt") return Ty::floatT();
             if (m == "to_string") return Ty::strT();
+            if (o.isInt() && m.rfind("wrapping_", 0) == 0) return o;
+            if (o.isInt() && m.rfind("checked_", 0) == 0) return Ty::optionT(o);
         }
         return Ty::unknown();
     }
@@ -2215,7 +2303,8 @@ public:
                 case UnaryOp::Not: return {b->CreateNot(toBool(r, "operand of `!`")), Ty::boolT()};
                 case UnaryOp::Neg:
                     if (r.t.isFloat()) return {b->CreateFNeg(r.v), r.t};
-                    if (r.t.isInt()) return {b->CreateNeg(r.v), r.t};
+                    if (r.t.isInt())
+                        return {intArith(BinaryOp::Sub, llvm::ConstantInt::get(r.v->getType(), 0), r.v, r.t), r.t};
                     fail("cannot negate `" + r.t.str() + "`");
                 case UnaryOp::BitNot:
                     if (!r.t.isInt()) fail("`~` needs an integer, found `" + r.t.str() + "`");
@@ -2367,6 +2456,25 @@ public:
         }
     }
 
+    // Integer add/sub/mul: wraps in release builds, panics on overflow when
+    // overflow checks are on (like Rust debug builds).
+    llvm::Value* intArith(BinaryOp op, llvm::Value* l, llvm::Value* r, const Ty& t) {
+        if (!overflowChecks) {
+            if (op == BinaryOp::Add) return b->CreateAdd(l, r);
+            if (op == BinaryOp::Sub) return b->CreateSub(l, r);
+            return b->CreateMul(l, r);
+        }
+        llvm::Intrinsic::ID id;
+        const char* what;
+        if (op == BinaryOp::Add) { id = t.sign ? llvm::Intrinsic::sadd_with_overflow : llvm::Intrinsic::uadd_with_overflow; what = "add"; }
+        else if (op == BinaryOp::Sub) { id = t.sign ? llvm::Intrinsic::ssub_with_overflow : llvm::Intrinsic::usub_with_overflow; what = "subtract"; }
+        else { id = t.sign ? llvm::Intrinsic::smul_with_overflow : llvm::Intrinsic::umul_with_overflow; what = "multiply"; }
+        auto* f = llvm::Intrinsic::getDeclaration(mod.get(), id, {l->getType()});
+        llvm::Value* res = b->CreateCall(f, {l, r});
+        panicIf(b->CreateExtractValue(res, {1}), std::string("attempt to ") + what + " with overflow (`" + t.str() + "`)");
+        return b->CreateExtractValue(res, {0});
+    }
+
     TV binaryValues(BinaryOp op, TV l, TV r, const Expression* le, const Expression* re) {
         switch (op) {
             case BinaryOp::Equal: case BinaryOp::NotEqual: case BinaryOp::Less:
@@ -2389,9 +2497,9 @@ public:
         r = numCast(r, t);
         bool fl = t.isFloat();
         switch (op) {
-            case BinaryOp::Add: return {fl ? b->CreateFAdd(l.v, r.v) : b->CreateAdd(l.v, r.v), t};
-            case BinaryOp::Sub: return {fl ? b->CreateFSub(l.v, r.v) : b->CreateSub(l.v, r.v), t};
-            case BinaryOp::Mul: return {fl ? b->CreateFMul(l.v, r.v) : b->CreateMul(l.v, r.v), t};
+            case BinaryOp::Add: return {fl ? b->CreateFAdd(l.v, r.v) : intArith(op, l.v, r.v, t), t};
+            case BinaryOp::Sub: return {fl ? b->CreateFSub(l.v, r.v) : intArith(op, l.v, r.v, t), t};
+            case BinaryOp::Mul: return {fl ? b->CreateFMul(l.v, r.v) : intArith(op, l.v, r.v, t), t};
             case BinaryOp::Div:
             case BinaryOp::Mod: {
                 if (fl) return {op == BinaryOp::Div ? b->CreateFDiv(l.v, r.v) : b->CreateFRem(l.v, r.v), t};
@@ -2399,6 +2507,14 @@ public:
                     panicIf(b->CreateICmpEQ(r.v, llvm::ConstantInt::get(r.v->getType(), 0)),
                             op == BinaryOp::Div ? "attempt to divide by zero"
                                                 : "attempt to calculate the remainder with a divisor of zero");
+                // MIN / -1 overflows (undefined behavior in LLVM): always checked.
+                if (t.sign && (!llvm::isa<llvm::ConstantInt>(r.v) || llvm::cast<llvm::ConstantInt>(r.v)->isMinusOne())) {
+                    auto* minV = llvm::ConstantInt::get(*ctx, llvm::APInt::getSignedMinValue(t.bits));
+                    panicIf(b->CreateAnd(b->CreateICmpEQ(l.v, minV),
+                                         b->CreateICmpEQ(r.v, llvm::ConstantInt::get(r.v->getType(), -1, true))),
+                            op == BinaryOp::Div ? "attempt to divide with overflow"
+                                                : "attempt to calculate the remainder with overflow");
+                }
                 if (op == BinaryOp::Div)
                     return {t.sign ? b->CreateSDiv(l.v, r.v) : b->CreateUDiv(l.v, r.v), t};
                 return {t.sign ? b->CreateSRem(l.v, r.v) : b->CreateURem(l.v, r.v), t};
@@ -2419,8 +2535,19 @@ public:
                     case BinaryOp::BitAnd: return {b->CreateAnd(l.v, r.v), t};
                     case BinaryOp::BitOr: return {b->CreateOr(l.v, r.v), t};
                     case BinaryOp::BitXor: return {b->CreateXor(l.v, r.v), t};
-                    case BinaryOp::Shl: return {b->CreateShl(l.v, r.v), t};
-                    default: return {t.sign ? b->CreateAShr(l.v, r.v) : b->CreateLShr(l.v, r.v), t};
+                    default: {
+                        // Shift amounts >= the bit width: panic with checks, else mask (Rust semantics).
+                        auto* width = llvm::ConstantInt::get(r.v->getType(), t.bits);
+                        llvm::Value* amt = r.v;
+                        if (overflowChecks) {
+                            panicIf(b->CreateICmpUGE(r.v, width), op == BinaryOp::Shl ? "attempt to shift left with overflow"
+                                                                                       : "attempt to shift right with overflow");
+                        } else {
+                            amt = b->CreateAnd(r.v, llvm::ConstantInt::get(r.v->getType(), t.bits - 1));
+                        }
+                        if (op == BinaryOp::Shl) return {b->CreateShl(l.v, amt), t};
+                        return {t.sign ? b->CreateAShr(l.v, amt) : b->CreateLShr(l.v, amt), t};
+                    }
                 }
             }
             default: break;
@@ -2871,7 +2998,8 @@ public:
         FnInstance& inst = instances[key];
         inst = FnInstance{f, argTys, ret, false};
 
-        auto savedIP = b->saveIP();
+        auto saved = saveBuilder();
+        int savedLine = curLine;
         FnCtx* savedCtx = cur;
         FnCtx fc;
         fc.fn = f;
@@ -2879,6 +3007,7 @@ public:
         fc.displayName = "lambda";
         cur = &fc;
         b->SetInsertPoint(llvm::BasicBlock::Create(*ctx, "entry", f));
+        beginDebugFunction(fc, "lambda", lam->body ? curLine : curLine);
         pushScope();
         auto argIt = f->arg_begin();
         llvm::Value* env = &*argIt++;
@@ -2912,7 +3041,8 @@ public:
             }
         }
         cur = savedCtx;
-        b->restoreIP(savedIP);
+        restoreBuilder(saved);
+        curLine = savedLine;
         return inst;
     }
 
@@ -3147,7 +3277,7 @@ public:
         inst = FnInstance{f, params, ret, hasThis};
 
         // Emit the body in a fresh context.
-        auto savedIP = b->saveIP();
+        auto saved = saveBuilder();
         FnCtx* savedCtx = cur;
         FnCtx fc;
         fc.fn = f;
@@ -3157,6 +3287,7 @@ public:
         cur = &fc;
         auto* entry = llvm::BasicBlock::Create(*ctx, "entry", f);
         b->SetInsertPoint(entry);
+        beginDebugFunction(fc, fc.displayName, fn->location.line);
         pushScope();
         auto argIt = f->arg_begin();
         if (hasThis) {
@@ -3179,7 +3310,7 @@ public:
             cur->scopes.pop_back();
         }
         cur = savedCtx;
-        b->restoreIP(savedIP);
+        restoreBuilder(saved);
         curLine = savedLine;
         return inst;
     }
@@ -3801,6 +3932,29 @@ public:
                 return r;
             }
             if (m == "to_string") return toStr(o);
+            if (o.t.isInt() && (m.rfind("wrapping_", 0) == 0 || m.rfind("checked_", 0) == 0)) {
+                need(1);
+                bool checked = m[0] == 'c';
+                std::string opName = m.substr(checked ? 8 : 9);
+                BinaryOp op = opName == "add" ? BinaryOp::Add : opName == "sub" ? BinaryOp::Sub : BinaryOp::Mul;
+                if (opName != "add" && opName != "sub" && opName != "mul") fail("no method `" + m + "` on `" + o.t.str() + "`");
+                TV rhs = args[0].t.isInt() ? numCast(args[0], o.t) : implicitConvert(args[0], o.t, "`" + m + "`");
+                if (!checked) {
+                    llvm::Value* v = op == BinaryOp::Add ? b->CreateAdd(o.v, rhs.v)
+                                   : op == BinaryOp::Sub ? b->CreateSub(o.v, rhs.v) : b->CreateMul(o.v, rhs.v);
+                    return {v, o.t};
+                }
+                llvm::Intrinsic::ID id = op == BinaryOp::Add
+                    ? (o.t.sign ? llvm::Intrinsic::sadd_with_overflow : llvm::Intrinsic::uadd_with_overflow)
+                    : op == BinaryOp::Sub ? (o.t.sign ? llvm::Intrinsic::ssub_with_overflow : llvm::Intrinsic::usub_with_overflow)
+                    : (o.t.sign ? llvm::Intrinsic::smul_with_overflow : llvm::Intrinsic::umul_with_overflow);
+                llvm::Value* res = b->CreateCall(llvm::Intrinsic::getDeclaration(mod.get(), id, {o.v->getType()}), {o.v, rhs.v});
+                Ty rt = Ty::optionT(o.t);
+                llvm::Value* agg = llvm::Constant::getNullValue(llType(rt));
+                agg = b->CreateInsertValue(agg, b->CreateNot(b->CreateExtractValue(res, {1})), {0});
+                agg = b->CreateInsertValue(agg, b->CreateExtractValue(res, {0}), {1});
+                return {agg, rt};
+            }
         }
         fail("no method `" + m + "` on `" + o.t.str() + "`");
     }
@@ -3813,6 +3967,7 @@ public:
         if (!s) return;
         if (s->location.line) curLine = s->location.line;
         if (terminated()) startDeadBlock();
+        setDebugLine(s->location.line);
         size_t mark = cur->temps.size();
         emitStmtInner(s);
         if (terminated()) cur->temps.resize(mark);  // exits already released them
@@ -3853,7 +4008,7 @@ public:
             llvm::Value* v = b->CreateLoad(llType(r.t), r.ptr);
             if (r.t.isInt()) {
                 auto* one = llvm::ConstantInt::get(v->getType(), 1);
-                v = inc->isIncrement ? b->CreateAdd(v, one) : b->CreateSub(v, one);
+                v = intArith(inc->isIncrement ? BinaryOp::Add : BinaryOp::Sub, v, one, r.t);
             } else if (r.t.isFloat()) {
                 auto* one = llvm::ConstantFP::get(v->getType(), 1.0);
                 v = inc->isIncrement ? b->CreateFAdd(v, one) : b->CreateFSub(v, one);
@@ -4390,6 +4545,7 @@ public:
     // ======================================================================
     bool generate(const std::vector<std::unique_ptr<Statement>>& program) {
         try {
+            initDebugInfo();
             collect(program, true);
             resolveDeclarations();
 
@@ -4449,6 +4605,7 @@ public:
                 mc.displayName = "main";
                 cur = &mc;
                 b->SetInsertPoint(llvm::BasicBlock::Create(*ctx, "entry", mainF));
+                beginDebugFunction(mc, "main", mainStmts.front()->location.line);
                 pushScope();
             }
 
@@ -4484,6 +4641,7 @@ public:
             return false;
         }
 
+        if (dib) dib->finalize();
         std::string err;
         llvm::raw_string_ostream os(err);
         if (llvm::verifyModule(*mod, &os)) {
@@ -4582,6 +4740,11 @@ public:
                           " -x c " + shellQuote(rtSrc) + " -x none -lm";
         for (auto& f : linkFlags) cmd += " " + f;
         int rc = std::system(cmd.c_str());
+#ifdef __APPLE__
+        // macOS keeps DWARF in the object file; collect it before deleting it.
+        if (rc == 0 && debugInfo)
+            std::system(("dsymutil " + shellQuote(path) + " 2>/dev/null").c_str());
+#endif
         std::remove(obj.c_str());
         std::remove(rtSrc.c_str());
         if (rc != 0) {
@@ -4631,6 +4794,7 @@ void LLVMCodeGen::setSourceFile(const std::string& filename) {
 
 void LLVMCodeGen::setDebugInfo(bool enable) { impl->debugInfo = enable; }
 void LLVMCodeGen::addLinkFlag(const std::string& flag) { impl->linkFlags.push_back(flag); }
+void LLVMCodeGen::setOverflowChecks(bool enable) { impl->overflowChecks = enable; }
 
 void LLVMCodeGen::setNativeCPU(bool enable) {
     impl->nativeCPU = enable;

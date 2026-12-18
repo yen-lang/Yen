@@ -1,0 +1,4 @@
+// yenc-flags: -O0
+let big: i32 = 2147483647;
+let one: i32 = 1;
+print big + one;

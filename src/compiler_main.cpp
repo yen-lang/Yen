@@ -24,6 +24,7 @@ struct CompilerOptions {
     bool debugInfo = false;
     bool nativeCPU = false;
     bool run = false;
+    int overflowChecks = -1;  // -1: default (on at -O0)
     std::vector<std::string> linkFlags;
     std::vector<std::string> runArgs;
 
@@ -33,10 +34,13 @@ struct CompilerOptions {
         std::cout << "Options:\n";
         std::cout << "  -o <file>        Output file name (default: a.out)\n";
         std::cout << "  -c               Compile to object file only (.o)\n";
+        std::cout << "  -g, --debug      Emit debug info (DWARF) for lldb/gdb\n";
         std::cout << "  --emit-llvm      Emit LLVM IR (.ll file)\n";
         std::cout << "  -O0 .. -O3       Optimization level (default: -O2)\n";
         std::cout << "  --opt=<level>    Same as -O<level>\n";
         std::cout << "  --native         Tune for this machine's CPU (like -march=native)\n";
+        std::cout << "  --overflow-checks / --no-overflow-checks\n";
+        std::cout << "                   Panic on integer overflow (default: on at -O0, off otherwise)\n";
         std::cout << "  -l<lib>, -L<dir> Extra libraries / library paths for the linker\n";
         std::cout << "  --run [args...]  Compile, then run the program with the given arguments\n";
         std::cout << "  --type-check     Only check the program (types, mutability), don't emit code\n";
@@ -69,6 +73,10 @@ bool parseArgs(int argc, char* argv[], CompilerOptions& options) {
             options.verbose = true;
         } else if (arg == "-g" || arg == "--debug") {
             options.debugInfo = true;
+        } else if (arg == "--overflow-checks") {
+            options.overflowChecks = 1;
+        } else if (arg == "--no-overflow-checks") {
+            options.overflowChecks = 0;
         } else if (arg == "--native") {
             options.nativeCPU = true;
         } else if (arg == "--run") {
@@ -222,10 +230,10 @@ int main(int argc, char* argv[]) {
     yen::LLVMCodeGen codegen(options.inputFile, &typeChecker);
     codegen.setSourceFile(options.inputFile);
     if (options.nativeCPU) codegen.setNativeCPU(true);
+    codegen.setOverflowChecks(options.overflowChecks == 1 ||
+                              (options.overflowChecks == -1 && options.optimizationLevel == 0));
     for (const auto& f : options.linkFlags) codegen.addLinkFlag(f);
-    if (options.debugInfo) {
-        std::cerr << "yenc: warning: -g is not implemented by the native backend yet; ignoring\n";
-    }
+    codegen.setDebugInfo(options.debugInfo);
 
     if (!codegen.generate(ast)) {
         return 1;

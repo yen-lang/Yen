@@ -22,6 +22,9 @@ trap 'rm -rf "$WORK"' EXIT
 pass=0
 fail=0
 
+# Optional per-test compiler flags: a first line like `// yenc-flags: -O0`
+flags_of() { head -1 "$1" | sed -n 's|^// yenc-flags: *||p'; }
+
 report() {  # status name detail
     if [ "$1" = PASS ]; then
         printf "  PASS  %s\n" "$2"; pass=$((pass + 1))
@@ -34,7 +37,7 @@ report() {  # status name detail
 for f in "$DIR"/compiler/*.yen; do
     name="$(basename "$f" .yen)"
     exe="$WORK/$name"
-    if ! out=$("$YENC" "$f" -o "$exe" 2>&1); then report FAIL "$name" "$out"; continue; fi
+    if ! out=$("$YENC" "$f" $(flags_of "$f") -o "$exe" 2>&1); then report FAIL "$name" "$out"; continue; fi
     actual=$("$exe" 2>"$WORK/stderr")
     leaks=$(YEN_LEAKCHECK=1 "$exe" 2>&1 >/dev/null | grep -o 'leak check: [0-9-]* live' || true)
     if [ "$actual" != "$(cat "${f%.yen}.expected")" ]; then
@@ -48,14 +51,14 @@ done
 
 for f in "$DIR"/compiler/errors/*.yen; do
     name="errors/$(basename "$f" .yen)"
-    if out=$("$YENC" "$f" -o "$WORK/err" 2>&1); then report FAIL "$name" "compiled but should not"; continue; fi
+    if out=$("$YENC" "$f" $(flags_of "$f") -o "$WORK/err" 2>&1); then report FAIL "$name" "compiled but should not"; continue; fi
     if grep -qF -- "$(cat "${f%.yen}.expected")" <<< "$out"; then report PASS "$name"
     else report FAIL "$name" "$out"; fi
 done
 
 for f in "$DIR"/compiler/panics/*.yen; do
     name="panics/$(basename "$f" .yen)"
-    if ! out=$("$YENC" "$f" -o "$WORK/pan" 2>&1); then report FAIL "$name" "$out"; continue; fi
+    if ! out=$("$YENC" "$f" $(flags_of "$f") -o "$WORK/pan" 2>&1); then report FAIL "$name" "$out"; continue; fi
     err=$("$WORK/pan" 2>&1 >/dev/null); rc=$?
     if [ $rc -eq 101 ] && grep -qF -- "$(cat "${f%.yen}.expected")" <<< "$err"; then report PASS "$name"
     else report FAIL "$name" "exit $rc: $err"; fi

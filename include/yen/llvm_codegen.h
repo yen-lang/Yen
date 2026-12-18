@@ -59,6 +59,8 @@ public:
     // Extra flags passed to the linker (e.g. -lcurl) and target CPU tuning.
     void addLinkFlag(const std::string& flag);
     void setNativeCPU(bool enable);
+    // Panic on integer overflow and oversized shifts (default at -O0).
+    void setOverflowChecks(bool enable);
 
 private:
     std::unique_ptr<CodeGenImpl> impl;
@@ -87,6 +89,7 @@ public:
     void setDebugInfo(bool) {}
     void addLinkFlag(const std::string&) {}
     void setNativeCPU(bool) {}
+    void setOverflowChecks(bool) {}
 };
 
 #endif // HAVE_LLVM

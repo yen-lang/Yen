@@ -46,6 +46,8 @@ print fib(30);
 | `-O0` … `-O3` | Optimization level (default `-O2`); `--opt=N` also works |
 | `--native` | Tune for the host CPU (like `-march=native`) |
 | `-c` | Emit an object file (`.o`) for linking with C/C++ |
+| `-g` | Debug info (DWARF) so `lldb`/`gdb` show YEN source lines and variables |
+| `--overflow-checks` / `--no-overflow-checks` | Panic on integer overflow (default: on at `-O0`) |
 | `--emit-llvm` | Emit LLVM IR (`.ll`) |
 | `--type-check` | Check the program (types, mutability, names) without emitting code |
 | `-l<lib>`, `-L<dir>` | Extra linker flags |
@@ -296,10 +298,36 @@ YENC_SANITIZE=1 yenc program.yen -O0  # links with AddressSanitizer
 
 A loop building 10 million strings peaks at 1.6 MB of memory.
 
+### Integer overflow
+
+Like Rust: at `-O0` (or with `--overflow-checks`) `+ - *`, `++`/`--` and
+shifts panic on overflow; optimized builds wrap. `MIN / -1` always panics.
+Ask for the behavior you want explicitly:
+
+```yen
+let x: u8 = 250;
+print x.checked_add(10);     // None
+print x.wrapping_add(10);    // 4
+print (300 as u8);           // 44: `as` truncates
+```
+
+`checked_add/sub/mul` return an `Option`; `wrapping_add/sub/mul` wrap.
+
+### Debugging
+
+```bash
+yenc program.yen -g -O0 -o program
+lldb ./program
+(lldb) breakpoint set --file program.yen --line 12
+(lldb) run
+(lldb) frame variable          # YEN locals: numbers, bools, strings
+```
+
 ### Panics
 
 Runtime errors stop the program with a message, the source line and exit code
-101, like Rust: index out of bounds, division by zero, failed `assert`, `pop()`
+101, like Rust: index out of bounds, division by zero, integer overflow (at
+`-O0`), failed `assert`, `unwrap()` on `None`/`Err`, a missing map key, `pop()`
 on an empty array, invalid string-to-number conversion, `panic("msg")` and
 `throw`.
 
