@@ -64,6 +64,17 @@ for f in "$DIR"/compiler/panics/*.yen; do
     else report FAIL "$name" "exit $rc: $err"; fi
 done
 
+# Project workflow: yenc new / run / test / build --release
+YENC_ABS="$(cd "$(dirname "$YENC")" && pwd)/$(basename "$YENC")"
+if out=$(cd "$WORK" && rm -rf proj && "$YENC_ABS" new proj >/dev/null && cd proj \
+         && "$YENC_ABS" run 2>/dev/null && "$YENC_ABS" test >/dev/null 2>&1 \
+         && "$YENC_ABS" build --release 2>/dev/null && ./build/release/proj) \
+   && [ "$out" = "$(printf 'Hello from proj!\nHello from proj!')" ]; then
+    report PASS "project/new-run-test-build"
+else
+    report FAIL "project/new-run-test-build" "$out"
+fi
+
 echo
 echo "Results: $pass/$((pass + fail)) passed"
 [ $fail -eq 0 ]

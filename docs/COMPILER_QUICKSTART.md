@@ -368,6 +368,36 @@ Runtime errors stop the program with a message, the source line and exit code
 on an empty array, invalid string-to-number conversion, `panic("msg")` and
 `throw`.
 
+## Projects: `yenc new`, `build`, `run`, `test`
+
+```bash
+yenc new myapp          # yen.toml, src/main.yen, src/lib.yen, tests/
+cd myapp
+yenc run                # debug build (-O0, overflow checks) and run
+yenc run -- a b         # pass arguments to the program
+yenc build --release    # -O3 build in build/release/myapp
+yenc test               # compile and run tests/*.yen
+yenc check              # type-check only
+yenc clean              # remove build/
+```
+
+`yen.toml`:
+
+```toml
+[package]
+name = "myapp"
+version = "0.1.0"
+entry = "src/main.yen"
+
+[build]
+libs = ["SDL2"]                  # linked with -l
+lib_dirs = ["/opt/homebrew/lib"] # searched with -L
+native = false                   # -march=native for release builds
+```
+
+A test passes when it exits with code 0 (a failed `assert`/`assert_eq` panics
+with 101) and, if `tests/<name>.expected` exists, prints exactly that.
+
 ## Interoperating with C
 
 Call C functions through `extern "C"`:

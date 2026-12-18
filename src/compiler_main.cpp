@@ -30,7 +30,8 @@ struct CompilerOptions {
 
     void printHelp() {
         std::cout << "YEN Compiler (yenc) - Compile YEN code to native executables\n\n";
-        std::cout << "Usage: yenc <input.yen> [options]\n\n";
+        std::cout << "Usage: yenc <input.yen> [options]\n";
+        std::cout << "       yenc new <name> | build [--release] | run [--release] [-- args] | test | check | clean\n\n";
         std::cout << "Options:\n";
         std::cout << "  -o <file>        Output file name (default: a.out)\n";
         std::cout << "  -c               Compile to object file only (.o)\n";
@@ -157,14 +158,27 @@ std::string readFile(const std::string& filename) {
     return buffer.str();
 }
 
+int runProjectCommand(int argc, char* argv[]);
+
+// Compiles one program as described by `options`; returns the exit code.
+int compile(const CompilerOptions& options);
+
 int main(int argc, char* argv[]) {
+    if (argc >= 2) {
+        std::string cmd = argv[1];
+        if (cmd == "new" || cmd == "build" || cmd == "run" || cmd == "test" || cmd == "check" || cmd == "clean")
+            return runProjectCommand(argc, argv);
+    }
     CompilerOptions options;
 
     // Parse command line arguments
     if (!parseArgs(argc, argv, options)) {
         return 1;
     }
+    return compile(options);
+}
 
+int compile(const CompilerOptions& options) {
     if (options.verbose) {
         std::cout << "YEN Compiler v0.1.0\n";
         std::cout << "Input file: " << options.inputFile << "\n";
@@ -289,4 +303,267 @@ int main(int argc, char* argv[]) {
     }
 
     return 0;
+}
+
+// ============================================================================
+// PROJECTS: yenc new / build / run / test / check / clean
+//
+// A project is a directory with a `yen.toml`:
+//
+//   [package]
+//   name = "app"
+//   version = "0.1.0"
+//   entry = "src/main.yen"        # optional, this is the default
+//
+//   [build]
+//   libs = ["SDL2"]               # -l flags
+//   lib_dirs = ["/opt/homebrew/lib"]
+//   native = false                # tune for this CPU in release builds
+//
+// Debug builds (-O0, overflow checks) go to build/debug/<name>, release
+// builds (-O3) to build/release/<name>. `yenc test` compiles and runs every
+// tests/*.yen: a test passes when it exits with 0 and, if tests/<name>.expected
+// exists, prints exactly that.
+// ============================================================================
+#include <map>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <algorithm>
+
+namespace {
+
+struct Toml {
+    std::map<std::string, std::string> values;          // "section.key" -> scalar
+    std::map<std::string, std::vector<std::string>> lists;
+
+    std::string get(const std::string& k, const std::string& def = "") const {
+        auto it = values.find(k);
+        return it == values.end() ? def : it->second;
+    }
+    std::vector<std::string> list(const std::string& k) const {
+        auto it = lists.find(k);
+        return it == lists.end() ? std::vector<std::string>{} : it->second;
+    }
+};
+
+std::string trim(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+}
+
+std::string unquote(std::string v) {
+    v = trim(v);
+    if (v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front()) return v.substr(1, v.size() - 2);
+    return v;
+}
+
+bool parseToml(const std::string& path, Toml& out, std::string& err) {
+    std::ifstream in(path);
+    if (!in) { err = "cannot read " + path; return false; }
+    std::string line, section;
+    int n = 0;
+    while (std::getline(in, line)) {
+        ++n;
+        bool inStr = false;
+        for (size_t i = 0; i < line.size(); ++i) {  // strip comments outside strings
+            if (line[i] == '"') inStr = !inStr;
+            if (line[i] == '#' && !inStr) { line = line.substr(0, i); break; }
+        }
+        line = trim(line);
+        if (line.empty()) continue;
+        if (line.front() == '[') {
+            if (line.back() != ']') { err = path + ":" + std::to_string(n) + ": bad section"; return false; }
+            section = trim(line.substr(1, line.size() - 2));
+            continue;
+        }
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) { err = path + ":" + std::to_string(n) + ": expected key = value"; return false; }
+        std::string key = (section.empty() ? "" : section + ".") + trim(line.substr(0, eq));
+        std::string val = trim(line.substr(eq + 1));
+        if (!val.empty() && val.front() == '[') {
+            std::vector<std::string> items;
+            std::string body = val.substr(1, val.rfind(']') == std::string::npos ? std::string::npos : val.rfind(']') - 1);
+            std::stringstream ss(body);
+            std::string item;
+            while (std::getline(ss, item, ',')) if (!trim(item).empty()) items.push_back(unquote(item));
+            out.lists[key] = items;
+        } else {
+            out.values[key] = unquote(val);
+        }
+    }
+    return true;
+}
+
+bool fileExists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0; }
+
+void makeDirs(const std::string& path) {
+    std::string cur;
+    std::stringstream ss(path);
+    std::string part;
+    if (!path.empty() && path[0] == '/') cur = "/";
+    while (std::getline(ss, part, '/')) {
+        if (part.empty()) continue;
+        cur += part + "/";
+        mkdir(cur.c_str(), 0755);
+    }
+}
+
+bool writeFile(const std::string& path, const std::string& text) {
+    std::ofstream out(path);
+    if (!out) return false;
+    out << text;
+    return true;
+}
+
+// Finds yen.toml in the current directory or a parent; chdirs to the project root.
+bool findProject(Toml& toml) {
+    char buf[4096];
+    if (!getcwd(buf, sizeof buf)) return false;
+    std::string dir = buf;
+    while (true) {
+        if (fileExists(dir + "/yen.toml")) {
+            if (chdir(dir.c_str()) != 0) return false;
+            std::string err;
+            if (!parseToml("yen.toml", toml, err)) { std::cerr << "yenc: " << err << "\n"; return false; }
+            return true;
+        }
+        size_t slash = dir.find_last_of('/');
+        if (slash == std::string::npos || dir == "/") break;
+        dir = slash == 0 ? "/" : dir.substr(0, slash);
+        if (dir == "/" && !fileExists("/yen.toml")) break;
+    }
+    std::cerr << "yenc: no yen.toml found in this directory or its parents (create a project with `yenc new <name>`)\n";
+    return false;
+}
+
+CompilerOptions projectOptions(const Toml& toml, bool release) {
+    CompilerOptions o;
+    o.inputFile = toml.get("package.entry", "src/main.yen");
+    std::string name = toml.get("package.name", "app");
+    std::string dir = std::string("build/") + (release ? "release" : "debug");
+    makeDirs(dir);
+    o.outputFile = dir + "/" + name;
+    o.optimizationLevel = release ? 3 : 0;
+    o.nativeCPU = release && toml.get("build.native") == "true";
+    for (auto& d : toml.list("build.lib_dirs")) o.linkFlags.push_back("-L" + d);
+    for (auto& l : toml.list("build.libs")) o.linkFlags.push_back("-l" + l);
+    return o;
+}
+
+int cmdNew(const std::string& name) {
+    if (name.empty()) { std::cerr << "usage: yenc new <name>\n"; return 1; }
+    if (fileExists(name)) { std::cerr << "yenc: `" << name << "` already exists\n"; return 1; }
+    makeDirs(name + "/src");
+    makeDirs(name + "/tests");
+    writeFile(name + "/yen.toml",
+              "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\nentry = \"src/main.yen\"\n\n"
+              "[build]\n# libs = [\"SDL2\"]\n# lib_dirs = [\"/opt/homebrew/lib\"]\nnative = false\n");
+    writeFile(name + "/src/main.yen",
+              "import \"lib.yen\";\n\nprint greet(\"" + name + "\");\n");
+    writeFile(name + "/src/lib.yen",
+              "func greet(who: string) -> string {\n    return \"Hello from \" + who + \"!\";\n}\n");
+    writeFile(name + "/tests/greet_test.yen",
+              "import \"../src/lib.yen\";\n\nassert_eq(greet(\"yen\"), \"Hello from yen!\");\nprint \"ok\";\n");
+    writeFile(name + "/tests/greet_test.expected", "ok\n");
+    writeFile(name + "/.gitignore", "build/\n");
+    std::cout << "Created project `" << name << "`:\n"
+              << "  " << name << "/yen.toml\n  " << name << "/src/main.yen\n  " << name << "/src/lib.yen\n  "
+              << name << "/tests/greet_test.yen\n\nNext: cd " << name << " && yenc run\n";
+    return 0;
+}
+
+std::string runCapture(const std::string& cmd, int& status) {
+    std::string out;
+    FILE* p = popen(cmd.c_str(), "r");
+    if (!p) { status = -1; return out; }
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+    int rc = pclose(p);
+    status = WIFEXITED(rc) ? WEXITSTATUS(rc) : 1;
+    return out;
+}
+
+int cmdTest(const Toml& toml) {
+    std::vector<std::string> tests;
+    if (DIR* d = opendir("tests")) {
+        while (dirent* e = readdir(d)) {
+            std::string n = e->d_name;
+            if (n.size() > 4 && n.substr(n.size() - 4) == ".yen") tests.push_back(n);
+        }
+        closedir(d);
+    }
+    std::sort(tests.begin(), tests.end());
+    if (tests.empty()) { std::cout << "no tests found in tests/\n"; return 0; }
+    makeDirs("build/test");
+    int passed = 0;
+    std::cout << "running " << tests.size() << " test(s)\n";
+    for (auto& t : tests) {
+        std::string base = t.substr(0, t.size() - 4);
+        CompilerOptions o = projectOptions(toml, false);
+        o.inputFile = "tests/" + t;
+        o.outputFile = "build/test/" + base;
+        std::cout.flush();
+        bool ok = compile(o) == 0;
+        std::string why;
+        if (ok) {
+            int status = 0;
+            std::string out = runCapture("'./" + o.outputFile + "' 2>&1", status);
+            std::string expectedPath = "tests/" + base + ".expected";
+            if (status != 0) { ok = false; why = "exit code " + std::to_string(status) + "\n" + out; }
+            else if (fileExists(expectedPath)) {
+                std::ifstream in(expectedPath);
+                std::stringstream ss;
+                ss << in.rdbuf();
+                if (ss.str() != out) { ok = false; why = "output differs\n--- expected\n" + ss.str() + "--- got\n" + out; }
+            }
+        } else {
+            why = "does not compile";
+        }
+        std::cout << (ok ? "  ok    " : "  FAIL  ") << base << "\n";
+        if (!ok) std::cout << "        " << why << "\n";
+        passed += ok;
+    }
+    std::cout << "\ntest result: " << (passed == (int)tests.size() ? "ok" : "FAILED") << ". " << passed << " passed; "
+              << tests.size() - passed << " failed\n";
+    return passed == (int)tests.size() ? 0 : 1;
+}
+
+}  // namespace
+
+int runProjectCommand(int argc, char* argv[]) {
+    std::string cmd = argv[1];
+    if (cmd == "new") return cmdNew(argc > 2 ? argv[2] : "");
+    Toml toml;
+    if (!findProject(toml)) return 1;
+    bool release = false;
+    std::vector<std::string> runArgs;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--release" || a == "-r") release = true;
+        else if (a == "--") { for (++i; i < argc; ++i) runArgs.push_back(argv[i]); }
+        else runArgs.push_back(a);
+    }
+    if (cmd == "clean") {
+        int rc = std::system("rm -rf build");
+        std::cout << "removed build/\n";
+        return rc == 0 ? 0 : 1;
+    }
+    if (cmd == "test") return cmdTest(toml);
+    CompilerOptions o = projectOptions(toml, release);
+    if (cmd == "check") {
+        o.typeCheckOnly = true;
+        return compile(o);
+    }
+    std::string name = toml.get("package.name", "app");
+    std::cerr << "   Compiling " << name << " v" << toml.get("package.version", "0.1.0") << " ("
+              << (release ? "release, -O3" : "debug, -O0 + overflow checks") << ")\n";
+    if (cmd == "run") {
+        o.run = true;
+        o.runArgs = runArgs;
+    }
+    int rc = compile(o);
+    if (rc == 0 && cmd == "build") std::cerr << "    Finished " << o.outputFile << "\n";
+    return rc;
 }
