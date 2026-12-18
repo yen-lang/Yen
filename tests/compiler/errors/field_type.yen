@@ -1,0 +1,5 @@
+class Bag {
+    let items;
+    func init() { this.items = []; }
+}
+let b = Bag();

@@ -612,6 +612,8 @@ struct ClassStmt : Statement {
     std::string name;
     std::string parentName;  // inheritance: class Dog extends Animal
     std::vector<std::string> fields;
+    std::vector<std::string> fieldTypes;      // `let x: int;` ("" = untyped)
+    std::vector<std::shared_ptr<Expression>> fieldDefaults;  // `let x = 0;` (null = none)
     std::vector<AccessModifier> fieldAccess;  // access modifier per field
     std::vector<std::unique_ptr<FunctionStmt>> methods;
     std::vector<AccessModifier> methodAccess;  // access modifier per method

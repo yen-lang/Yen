@@ -29,6 +29,10 @@ that work; the interpreter stays the fast path for scripting.
 
 ## Phase 2b: remaining expressiveness
 
+Done: **classes** (reference types with inheritance, closed-world dynamic
+dispatch that works with generic methods, `super`, statics, properties,
+`priv`, abstract methods, data classes, operator overloading, `is`).
+
 - **Explicit generics** where inference isn't enough: `func first<T>(xs: [T]) -> T`,
   generic structs `struct Pair<A, B>`
 - **Trait bounds and dynamic dispatch**: `impl Display` statically, `dyn Display`

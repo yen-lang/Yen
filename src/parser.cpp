@@ -967,6 +967,8 @@ std::unique_ptr<Statement> Parser::classStatement() {
     consume(TokenType::LBrace, "Expected '{' after class name.");
 
     std::vector<std::string> fields;
+    std::vector<std::string> fieldTypes;
+    std::vector<std::shared_ptr<Expression>> fieldDefaults;
     std::vector<AccessModifier> fieldAccess;
     std::vector<std::unique_ptr<FunctionStmt>> methods;
     std::vector<AccessModifier> methodAccess;
@@ -1046,11 +1048,13 @@ std::unique_ptr<Statement> Parser::classStatement() {
                 static_cast<FunctionStmt*>(method.release())));
             methodAccess.push_back(access);
         }
-        // Field
-        else if (match(TokenType::Let)) {
+        // Field: let name;  let name: Type;  let name = default;  let name: Type = default;
+        else if (match(TokenType::Let) || match(TokenType::Var)) {
             consume(TokenType::Identifier, "Expected field name.");
             fields.push_back(tokens[current - 1].lexeme);
             fieldAccess.push_back(access);
+            fieldTypes.push_back(match(TokenType::Colon) ? parseTypeName() : "");
+            fieldDefaults.push_back(match(TokenType::Assign) ? std::shared_ptr<Expression>(expression()) : nullptr);
             consume(TokenType::Semicolon, "Expected ';' after field.");
         } else {
             error(peek(), "Expected 'func', 'let', 'lazy', 'static', 'get', 'set', 'pub', or 'priv' inside class.");
@@ -1061,6 +1065,8 @@ std::unique_ptr<Statement> Parser::classStatement() {
     consume(TokenType::RBrace, "Expected '}' to close class.");
     auto classStmt = std::make_unique<ClassStmt>(className, std::move(fields), std::move(methods), parentName);
     classStmt->fieldAccess = std::move(fieldAccess);
+    classStmt->fieldTypes = std::move(fieldTypes);
+    classStmt->fieldDefaults = std::move(fieldDefaults);
     classStmt->methodAccess = std::move(methodAccess);
     classStmt->staticFields = std::move(staticFields);
     classStmt->staticMethods = std::move(staticMethods);

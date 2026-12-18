@@ -262,6 +262,8 @@ A `func init(...)` method, if present, acts as the constructor.
 
 ### Classes
 
+Fields can be typed and have defaults: `let name: string;`, `let count = 0;`.
+
 ```yen
 class Person {
     let name;

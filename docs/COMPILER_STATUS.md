@@ -40,6 +40,8 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Enums with data (tagged unions), nested patterns, guards, struct patterns,
   and exhaustiveness checking for enums, `Option`, `Result` and `bool`
 - String-keyed maps `{string: V}` (insertion ordered)
+- Classes: inheritance, dynamic dispatch, `super`, statics, properties,
+  `priv`, abstract methods, data classes, operator overloading, `is`, `clone`
 - Integer overflow checks (`-O0`/`--overflow-checks`), `checked_*`/`wrapping_*`
 - DWARF debug info (`-g`) for `lldb`/`gdb`
 - Automatic reference counting: no leaks, no GC, deterministic frees;
@@ -73,8 +75,8 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 
 ## Not supported yet
 
-`class`, `try`/`catch`, `go`, tuples, spread, destructuring, mixed-type maps,
-and most interpreter-only modules. `yenc` stops with an explicit
+`try`/`catch`, `go`, tuples, spread, destructuring, mixed-type maps, `lazy`
+class fields, and most interpreter-only modules. `yenc` stops with an explicit
 error naming the feature. See [ROADMAP.md](ROADMAP.md).
 
 ## Testing

@@ -19,6 +19,7 @@
 
 #ifdef HAVE_LLVM
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -64,7 +65,7 @@ namespace yen {
 struct ClosureInfo;
 
 struct Ty {
-    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef };
+    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class };
     K k = Unknown;
     int bits = 64;
     bool sign = true;
@@ -89,6 +90,7 @@ struct Ty {
     }
     static Ty mapT(const Ty& v) { Ty t; t.k = Map; t.elem = std::make_shared<Ty>(v); return t; }
     static Ty fnRefT(const FunctionStmt* f) { Ty t; t.k = FnRef; t.fn = f; return t; }
+    static Ty classT(const std::string& n) { Ty t; t.k = Class; t.name = n; return t; }
 
     bool known() const;
     bool isInt() const { return k == Int; }
@@ -126,7 +128,7 @@ bool Ty::operator==(const Ty& o) const {
     switch (k) {
         case Int: return bits == o.bits && sign == o.sign;
         case Float: return bits == o.bits;
-        case Struct: case Enum: return name == o.name;
+        case Struct: case Enum: case Class: return name == o.name;
         case Array: case Option: case Map: return elem && o.elem && *elem == *o.elem;
         case Result: return *elem == *o.elem && *err == *o.err;
         case Closure: return clo->lam == o.clo->lam && clo->types == o.clo->types;
@@ -146,7 +148,7 @@ std::string Ty::str() const {
             return std::string(sign ? "i" : "u") + std::to_string(bits);
         case Float: return bits == 64 ? "float" : "f32";
         case Str: return "string";
-        case Struct: case Enum: return name;
+        case Struct: case Enum: case Class: return name;
         case Array: return "[" + sub(elem) + "]";
         case Option: return "Option<" + sub(elem) + ">";
         case Result: return "Result<" + sub(elem) + ", " + sub(err) + ">";
@@ -237,6 +239,34 @@ public:
     std::map<std::string, const FunctionStmt*> functions;
     std::set<const FunctionStmt*> exported;
     std::map<std::string, StructInfo> structs;
+
+    // Classes: reference-counted heap objects { i64 classId, ptr drop, fields... }.
+    // Field types come from annotations, defaults, or the assignments in
+    // `init` for the argument types of the first construction.
+    struct ClassInfo {
+        const ClassStmt* decl = nullptr;
+        std::string name, parent;
+        int id = 0;
+        std::vector<std::string> fields;       // all fields, inherited first
+        std::vector<Ty> types;
+        std::vector<std::string> fieldOwner;   // declaring class of each field
+        std::vector<bool> fieldPrivate;
+        size_t ownStart = 0;
+        std::map<std::string, const FunctionStmt*> methods;  // own + trait defaults
+        std::set<std::string> privateMethods;
+        std::map<std::string, const FunctionStmt*> getters, setters, statics;
+        std::vector<std::string> children;
+        llvm::StructType* llty = nullptr;
+        llvm::Function* dropFn = nullptr;
+        bool fixed = false, fixing = false, prepared = false;
+        int fieldIndex(const std::string& f) const {
+            for (size_t i = 0; i < fields.size(); ++i) if (fields[i] == f) return (int)i;
+            return -1;
+        }
+    };
+    std::map<std::string, ClassInfo> classes;
+    std::vector<std::string> classOrder;  // declaration order (class ids)
+    llvm::GlobalVariable* classNames = nullptr;
     std::map<std::string, EnumInfo> enums;
     std::map<std::string, const TraitStmt*> traits;
     std::map<std::string, ExternFn> externs;
@@ -251,6 +281,7 @@ public:
     std::vector<std::vector<std::unique_ptr<Statement>>> importedAsts;
     std::set<std::string> importedFiles;
     std::vector<const Statement*> mainStmts;
+    std::vector<std::pair<std::string, const Expression*>> staticInits;
     std::map<const InterpolatedStringExpr*, std::vector<std::pair<std::string, std::unique_ptr<Expression>>>> interpCache;
 
     // ---- per-function emission context
@@ -287,7 +318,109 @@ public:
         std::string structName;
         std::vector<Ty> returns;
         bool hasThis = false;
+        // Class layout inference: types assigned to `this.field` in the body.
+        std::map<std::string, Ty>* fieldAssigns = nullptr;
     };
+
+    Ty thisTypeOf(const std::string& owner) {
+        return classes.count(owner) ? Ty::classT(owner) : Ty::structT(owner);
+    }
+
+    // ======================================================================
+    // CLASS LAYOUT INFERENCE
+    // ======================================================================
+    // Fixes the field types of `name` (and its ancestors). `initArgs` are the
+    // argument types of a construction, used to type the parameters of
+    // `init` so that `this.field = expr` assignments reveal field types.
+    void fixClass(const std::string& name, const std::vector<Ty>* initArgs) {
+        auto& ci = classes[name];
+        if (ci.fixed || ci.fixing) return;
+        ci.fixing = true;
+        int savedLine = curLine;
+        curLine = ci.decl->location.line;
+        auto ownInit = ci.methods.find("init");
+        bool hasOwnInit = ownInit != ci.methods.end() && ownInit->second->body;
+        // No init anywhere: constructor arguments fill the fields in order.
+        bool positional = !findMethod(name, "init").second && initArgs;
+        if (!ci.parent.empty() && !hasOwnInit) {
+            if (positional) {
+                std::vector<Ty> prefix(initArgs->begin(),
+                                       initArgs->begin() + (long)std::min(initArgs->size(), ci.ownStart));
+                fixClass(ci.parent, &prefix);
+            } else {
+                fixClass(ci.parent, initArgs);
+            }
+        }
+
+        std::map<std::string, Ty> assigns;
+        if (positional)
+            for (size_t i = ci.ownStart; i < initArgs->size() && i < ci.fields.size(); ++i)
+                assigns[ci.fields[i]] = (*initArgs)[i];
+        const ClassStmt* cl = ci.decl;
+        for (size_t i = 0; i < cl->fields.size(); ++i)
+            if (i < cl->fieldDefaults.size() && cl->fieldDefaults[i]) {
+                Env e;
+                e.scopes.emplace_back();
+                assigns[cl->fields[i]] = inferExpr(cl->fieldDefaults[i].get(), e);
+            }
+        auto inferBody = [&](const FunctionStmt* fn, const std::vector<Ty>* args) {
+            if (!fn->body) return;
+            Env env;
+            env.structName = name;
+            env.hasThis = true;
+            env.fieldAssigns = &assigns;
+            env.scopes.emplace_back();
+            for (size_t p = 0; p < fn->parameters.size(); ++p) {
+                const std::string& ann = p < fn->parameterTypes.size() ? fn->parameterTypes[p] : "";
+                Ty t = !ann.empty() ? parseType(ann) : (args && p < args->size() ? (*args)[p] : Ty::unknown());
+                env.scopes.back()[fn->parameters[p]] = t;
+            }
+            inferStmt(fn->body.get(), env);
+        };
+        if (hasOwnInit) inferBody(ownInit->second, initArgs);
+        if (!ci.parent.empty()) fixClass(ci.parent, nullptr);  // if `super.init` did not already
+        for (auto& [mname, fn] : ci.methods)
+            if (mname != "init") inferBody(fn, nullptr);
+
+        if (!ci.parent.empty()) {
+            auto& pi = classes[ci.parent];
+            for (size_t i = 0; i < ci.ownStart; ++i) ci.types[i] = pi.types[i];
+        }
+        for (size_t i = ci.ownStart; i < ci.fields.size(); ++i) {
+            if (ci.types[i].known()) continue;
+            auto a = assigns.find(ci.fields[i]);
+            if (a != assigns.end() && a->second.known()) { ci.types[i] = a->second; continue; }
+            fail("cannot infer the type of field `" + ci.fields[i] + "` of class `" + name +
+                 "`; annotate it (e.g. `let " + ci.fields[i] + ": int;`) or give it a default (`let " +
+                 ci.fields[i] + " = 0;`)");
+        }
+        std::vector<llvm::Type*> body{i64(), ptrTy()};
+        for (auto& t : ci.types) body.push_back(llType(t));
+        ci.llty->setBody(body);
+        ci.fixed = true;
+        ci.fixing = false;
+        curLine = savedLine;
+    }
+
+    ClassInfo& fixedClass(const std::string& name) {
+        fixClass(name, nullptr);
+        auto& ci = classes[name];
+        if (!ci.fixed) fail("class `" + name + "` is used before its fields could be typed");
+        return ci;
+    }
+
+    // Field type for inference, tolerating a layout still being inferred.
+    Ty classFieldType(const std::string& cls, const std::string& field, Env* env) {
+        auto& ci = classes[cls];
+        int idx = ci.fieldIndex(field);
+        if (idx < 0) return Ty::unknown();
+        if (ci.types[idx].known()) return ci.types[idx];
+        if (env && env->fieldAssigns) {
+            auto a = env->fieldAssigns->find(field);
+            if (a != env->fieldAssigns->end()) return a->second;
+        }
+        return Ty::unknown();
+    }
 
     // ======================================================================
     CodeGenImpl(const std::string& moduleName) {
@@ -445,6 +578,7 @@ public:
                 return llvm::StructType::get(*ctx, caps);
             }
             case Ty::FnRef: return llvm::StructType::get(*ctx, {});
+            case Ty::Class: return ptrTy();
             case Ty::Struct: {
                 auto& si = structInfo(t.name);
                 return si.llty;
@@ -511,6 +645,7 @@ public:
         if (it != prims.end()) return it->second;
         if (structs.count(s)) return Ty::structT(s);
         if (enums.count(s)) return Ty::enumT(s);
+        if (classes.count(s)) return Ty::classT(s);
         fail("unknown type `" + s + "`");
     }
 
@@ -608,7 +743,7 @@ public:
     // ======================================================================
     bool hasRC(const Ty& t) {
         switch (t.k) {
-            case Ty::Str: case Ty::Array: case Ty::Map: return true;
+            case Ty::Str: case Ty::Array: case Ty::Map: case Ty::Class: return true;
             case Ty::Option: return hasRC(*t.elem);
             case Ty::Result: return hasRC(*t.elem) || hasRC(*t.err);
             case Ty::Struct: {
@@ -660,6 +795,9 @@ public:
             case Ty::Map:
                 if (retain) call("yen_retain", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
                 else call("yen_map_release", llvm::Type::getVoidTy(*ctx), {ptrTy(), ptrTy()}, {v, slotOrNull(*t.elem)});
+                break;
+            case Ty::Class:
+                call(retain ? "yen_retain" : "yen_obj_release", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
                 break;
             case Ty::Struct: {
                 auto& si = structInfo(t.name);
@@ -936,9 +1074,24 @@ public:
             pendingExterns.push_back(ex);
         } else if (auto* imp = dynamic_cast<const ImportStmt*>(s)) {
             collectImport(imp->path);
-        } else if (dynamic_cast<const ClassStmt*>(s)) {
-            fail("classes are not supported by yenc yet; use `struct` with methods "
-                 "(struct Name { field: type; func method() { ... } })");
+        } else if (auto* cl = dynamic_cast<const ClassStmt*>(s)) {
+            if (classes.count(cl->name) || structs.count(cl->name) || enums.count(cl->name))
+                fail("type `" + cl->name + "` is defined more than once");
+            ClassInfo ci;
+            ci.decl = cl;
+            ci.name = cl->name;
+            ci.parent = cl->parentName;
+            ci.id = (int)classOrder.size();
+            for (size_t i = 0; i < cl->methods.size(); ++i) {
+                ci.methods[cl->methods[i]->name] = cl->methods[i].get();
+                if (i < cl->methodAccess.size() && cl->methodAccess[i] == AccessModifier::Private)
+                    ci.privateMethods.insert(cl->methods[i]->name);
+            }
+            for (auto& g : cl->getters) ci.getters[g->name] = g.get();
+            for (auto& st : cl->setters) ci.setters[st->name] = st.get();
+            for (auto& sm : cl->staticMethods) ci.statics[sm->name] = sm.get();
+            classes[cl->name] = ci;
+            classOrder.push_back(cl->name);
         } else {
             if (topFile) mainStmts.push_back(s);
         }
@@ -1051,10 +1204,17 @@ public:
         for (auto& [name, ei] : enums) if (ei.hasData) resolve(name);
 
         // impl blocks: attach methods (and trait defaults) to structs.
+        prepareClasses();
         for (auto* im : pendingImpls) {
             curLine = im->location.line;
+            if (classes.count(im->className)) {
+                auto& ci = classes[im->className];
+                for (const auto& m : im->methods) ci.methods[m->name] = m.get();
+                if (!im->traitName.empty()) applyTraitToClass(ci, im->traitName);
+                continue;
+            }
             auto it = structs.find(im->className);
-            if (it == structs.end()) fail("impl for unknown struct `" + im->className + "`");
+            if (it == structs.end()) fail("impl for unknown type `" + im->className + "`");
             for (const auto& m : im->methods) {
                 if (it->second.methods.count(m->name))
                     fail("method `" + im->className + "." + m->name + "` is defined more than once");
@@ -1070,6 +1230,15 @@ public:
                         fail("struct `" + im->className + "` does not implement `" + req +
                              "` required by trait `" + im->traitName + "`");
             }
+        }
+
+        // Class name table (dynamic class names for printing).
+        if (!classOrder.empty()) {
+            std::vector<llvm::Constant*> names;
+            for (auto& n : classOrder) names.push_back(strConst(n));
+            auto* at = llvm::ArrayType::get(ptrTy(), names.size());
+            classNames = new llvm::GlobalVariable(*mod, at, true, llvm::GlobalValue::PrivateLinkage,
+                                                  llvm::ConstantArray::get(at, names), "yen.classnames");
         }
 
         // Enum name tables for printing.
@@ -1103,6 +1272,92 @@ public:
                 externs[d->name] = ef;
             }
         }
+    }
+
+    // ---- classes: hierarchy, inherited fields, traits
+    void applyTraitToClass(ClassInfo& ci, const std::string& traitName) {
+        auto tr = traits.find(traitName);
+        if (tr == traits.end()) fail("unknown trait `" + traitName + "`");
+        for (const auto& d : tr->second->defaultMethods)
+            if (!findMethod(ci.name, d->name).second) ci.methods[d->name] = d.get();
+        for (const auto& req : tr->second->requiredMethods)
+            if (!findMethod(ci.name, req).second)
+                fail("class `" + ci.name + "` does not implement `" + req + "` required by trait `" + traitName + "`");
+    }
+
+    void prepareClass(const std::string& name, std::set<std::string>& visiting) {
+        auto& ci = classes[name];
+        if (ci.prepared) return;
+        curLine = ci.decl->location.line;
+        if (visiting.count(name)) fail("class `" + name + "` inherits from itself");
+        visiting.insert(name);
+        if (!ci.parent.empty()) {
+            if (!classes.count(ci.parent)) fail("class `" + name + "` extends unknown class `" + ci.parent + "`");
+            prepareClass(ci.parent, visiting);
+            auto& pi = classes[ci.parent];
+            ci.fields = pi.fields;
+            ci.types = pi.types;
+            ci.fieldOwner = pi.fieldOwner;
+            ci.fieldPrivate = pi.fieldPrivate;
+            pi.children.push_back(name);
+        }
+        ci.ownStart = ci.fields.size();
+        const ClassStmt* cl = ci.decl;
+        for (size_t i = 0; i < cl->fields.size(); ++i) {
+            if (ci.fieldIndex(cl->fields[i]) >= 0) continue;  // redeclared inherited field
+            ci.fields.push_back(cl->fields[i]);
+            std::string ann = i < cl->fieldTypes.size() ? cl->fieldTypes[i] : "";
+            ci.types.push_back(ann.empty() ? Ty::unknown() : parseType(ann));
+            ci.fieldOwner.push_back(name);
+            ci.fieldPrivate.push_back(i < cl->fieldAccess.size() && cl->fieldAccess[i] == AccessModifier::Private);
+        }
+        ci.llty = llvm::StructType::create(*ctx, "class." + name);
+        for (auto& t : cl->implTraits) applyTraitToClass(ci, t);
+        ci.prepared = true;
+        visiting.erase(name);
+    }
+
+    void prepareClasses() {
+        std::set<std::string> visiting;
+        for (auto& n : classOrder) prepareClass(n, visiting);
+    }
+
+    // Finds `method` on `cls` or its ancestors: {defining class, function}.
+    std::pair<std::string, const FunctionStmt*> findMethod(const std::string& cls, const std::string& method) {
+        for (std::string c = cls; !c.empty(); c = classes[c].parent) {
+            auto it = classes[c].methods.find(method);
+            if (it != classes[c].methods.end()) return {c, it->second};
+        }
+        return {"", nullptr};
+    }
+
+    std::pair<std::string, const FunctionStmt*> findAccessor(const std::string& cls, const std::string& prop, bool setter) {
+        for (std::string c = cls; !c.empty(); c = classes[c].parent) {
+            auto& m = setter ? classes[c].setters : classes[c].getters;
+            auto it = m.find(prop);
+            if (it != m.end()) return {c, it->second};
+        }
+        return {"", nullptr};
+    }
+
+    bool isSubclass(const std::string& sub, const std::string& base) {
+        for (std::string c = sub; !c.empty(); c = classes[c].parent)
+            if (c == base) return true;
+        return false;
+    }
+
+    // `cls` and every class below it.
+    std::vector<std::string> classFamily(const std::string& cls) {
+        std::vector<std::string> out{cls};
+        for (size_t i = 0; i < out.size(); ++i)
+            for (auto& ch : classes[out[i]].children) out.push_back(ch);
+        return out;
+    }
+
+    std::string commonAncestor(const std::string& a, const std::string& b) {
+        for (std::string c = a; !c.empty(); c = classes[c].parent)
+            if (isSubclass(b, c)) return c;
+        return "";
     }
 
     Ty externType(const std::string& s) {
@@ -1178,6 +1433,10 @@ public:
             case Ty::Option: return Ty::optionT(merge(*a.elem, *b.elem));
             case Ty::Map: return Ty::mapT(merge(*a.elem, *b.elem));
             case Ty::Result: return Ty::resultT(merge(*a.elem, *b.elem), merge(*a.err, *b.err));
+            case Ty::Class: {
+                std::string c = commonAncestor(a.name, b.name);
+                return c.empty() ? a : Ty::classT(c);
+            }
             default: return a;
         }
     }
@@ -1309,7 +1568,7 @@ public:
     }
 
     Ty lookupEnvLocal(Env& env, const std::string& name) {
-        if (name == "this") return env.hasThis ? Ty::structT(env.structName) : Ty::unknown();
+        if (name == "this") return env.hasThis ? thisTypeOf(env.structName) : Ty::unknown();
         for (auto it = env.scopes.rbegin(); it != env.scopes.rend(); ++it) {
             auto f = it->find(name);
             if (f != it->end()) return f->second;
@@ -1397,10 +1656,16 @@ public:
             if (t.k == Ty::Unknown && functions.count(v->name)) return Ty::fnRefT(functions[v->name]);
             return t;
         }
-        if (dynamic_cast<const ThisExpr*>(e)) return env.hasThis ? Ty::structT(env.structName) : Ty::unknown();
+        if (dynamic_cast<const ThisExpr*>(e)) return env.hasThis ? thisTypeOf(env.structName) : Ty::unknown();
+        if (dynamic_cast<const IsExpr*>(e)) return Ty::boolT();
         if (auto* bin = dynamic_cast<const BinaryExpr*>(e)) {
             Ty l = inferExpr(bin->left.get(), env);
             Ty r = inferExpr(bin->right.get(), env);
+            std::string owner;
+            if (const FunctionStmt* uo = userOperator(l, bin->op, owner)) {
+                if (bin->op == BinaryOp::Equal || bin->op == BinaryOp::NotEqual) return Ty::boolT();
+                return inferInstanceReturn(uo, owner, true, {r}, nullptr);
+            }
             switch (bin->op) {
                 case BinaryOp::Equal: case BinaryOp::NotEqual: case BinaryOp::Less:
                 case BinaryOp::LessEqual: case BinaryOp::Greater: case BinaryOp::GreaterEqual:
@@ -1408,6 +1673,7 @@ public:
                     return Ty::boolT();
                 case BinaryOp::Add:
                     if (l.k == Ty::Str || r.k == Ty::Str) return Ty::strT();
+                    if (l.k == Ty::Array || r.k == Ty::Array) return merge(l, r);
                     [[fallthrough]];
                 default:
                     return unifyNumeric(l, r, isIntLiteral(bin->left.get()), isIntLiteral(bin->right.get()), false);
@@ -1458,6 +1724,17 @@ public:
                 int idx = si.fieldIndex(g->name);
                 if (idx >= 0) return si.types[idx];
             }
+            if (o.k == Ty::Class) {
+                if (classes[o.name].fieldIndex(g->name) >= 0) return classFieldType(o.name, g->name, &env);
+                auto acc = findAccessor(o.name, g->name, false);
+                if (acc.second) return inferInstanceReturn(acc.second, acc.first, true, {}, nullptr);
+            }
+            if (o.k == Ty::Unknown) {
+                if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
+                    auto st = globalTypes.find(ov->name + "." + g->name);  // static field
+                    if (classes.count(ov->name) && st != globalTypes.end()) return st->second;
+                }
+            }
             if ((o.k == Ty::Array || o.k == Ty::Str) && (g->name == "length" || g->name == "len"))
                 return Ty::intT();
             return Ty::unknown();
@@ -1479,6 +1756,12 @@ public:
             if (local.isCallable()) return callResultType(local, args);
             if (local.k == Ty::Unknown && !functions.count(v->name)) {
                 if (structs.count(v->name)) return Ty::structT(v->name);
+                if (classes.count(v->name)) {
+                    bool allKnown = true;
+                    for (auto& a : args) allKnown = allKnown && a.known();
+                    if (allKnown) fixClass(v->name, &args);
+                    return Ty::classT(v->name);
+                }
                 Ty a0 = args.empty() ? Ty::unknown() : args[0];
                 if (v->name == "Some") return Ty::optionT(a0);
                 if (v->name == "Ok") return Ty::resultT(a0, Ty::unknown());
@@ -1494,6 +1777,12 @@ public:
             }
             // Static method: Type.method()
             if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
+                if (classes.count(ov->name) && !lookupEnv(env, ov->name).known()) {
+                    auto& ci = classes[ov->name];
+                    auto sm = ci.statics.find(g->name);
+                    if (sm == ci.statics.end()) return Ty::unknown();
+                    return inferInstanceReturn(sm->second, ov->name, false, args, c);
+                }
                 if (structs.count(ov->name) && !lookupEnv(env, ov->name).known()) {
                     auto& si = structs[ov->name];
                     auto m = si.methods.find(g->name);
@@ -1508,7 +1797,33 @@ public:
                 if (m == si.methods.end()) return Ty::unknown();
                 return inferInstanceReturn(m->second, o.name, true, args, c);
             }
+            if (o.k == Ty::Class) {
+                auto m = findMethod(o.name, g->name);
+                if (m.second && m.second->body) return inferInstanceReturn(m.second, m.first, true, args, c);
+                if (m.second) {  // abstract: use the first implementation below
+                    for (auto& sub : classFamily(o.name)) {
+                        auto impl = findMethod(sub, g->name);
+                        if (impl.second && impl.second->body)
+                            return inferInstanceReturn(impl.second, impl.first, true, args, c);
+                    }
+                }
+                if (g->name == "clone") return o;
+                return Ty::unknown();
+            }
             return builtinMethodType(o, g->name, args);
+        }
+        if (auto* sup = dynamic_cast<const SuperExpr*>(c->callee.get())) {
+            std::vector<Ty> args;
+            for (auto& a : c->arguments) args.push_back(inferExpr(a.get(), env));
+            if (!classes.count(env.structName)) return Ty::unknown();
+            const std::string& parent = classes[env.structName].parent;
+            if (parent.empty()) return Ty::unknown();
+            bool allKnown = true;
+            for (auto& a : args) allKnown = allKnown && a.known();
+            if (sup->methodName == "init" && allKnown) fixClass(parent, &args);
+            auto m = findMethod(parent, sup->methodName);
+            if (!m.second || !m.second->body) return Ty::unknown();
+            return inferInstanceReturn(m.second, m.first, true, args, c);
         }
         Ty f = inferExpr(c->callee.get(), env);
         if (f.isCallable()) {
@@ -1593,6 +1908,20 @@ public:
 
     void inferStmt(const Statement* s, Env& env) {
         if (!s) return;
+        if (auto* st = dynamic_cast<const SetStmt*>(s)) {
+            if (env.fieldAssigns && dynamic_cast<const ThisExpr*>(st->object.get())) {
+                auto* key = dynamic_cast<const LiteralExpr*>(st->index.get());
+                if (key && key->value.holds_alternative<std::string>()) {
+                    auto& slot = (*env.fieldAssigns)[key->value.get<std::string>()];
+                    slot = merge(slot, inferExpr(st->value.get(), env));
+                }
+            }
+            return;
+        }
+        if (auto* es = dynamic_cast<const ExpressionStmt*>(s)) {
+            inferExpr(es->expression.get(), env);  // e.g. super.init(...) fixes the parent layout
+            return;
+        }
         if (auto* bl = dynamic_cast<const BlockStmt*>(s)) {
             env.scopes.emplace_back();
             for (auto& st : bl->statements) inferStmt(st.get(), env);
@@ -1846,6 +2175,11 @@ public:
     // Implicit conversion: widening only (plus anything -> same type).
     TV implicitConvert(const TV& v, const Ty& to, const std::string& what) {
         if (v.t == to) return v;
+        if (v.t.k == Ty::Class && to.k == Ty::Class && isSubclass(v.t.name, to.name)) {
+            TV up = v;  // same object, seen as its base class
+            up.t = to;
+            return up;
+        }
         if (v.t.isInt() && to.isInt()) {
             bool widening = to.bits > v.t.bits && (to.sign || !v.t.sign);
             if (widening || (to.bits == v.t.bits && false)) return numCast(v, to);
@@ -1979,7 +2313,10 @@ public:
                 TV body = own(TV(b->CreateLoad(ptrTy(), acc), Ty::strT()));
                 return cat(body, lit("}"));
             }
+            case Ty::Class: return classToStr(v);
             case Ty::Struct: {
+                if (structInfo(v.t.name).methods.count("toString"))
+                    return toStr(callInstance(structInfo(v.t.name).methods["toString"], v.t.name, pinToSlot(v), {}));
                 auto& si = structInfo(v.t.name);
                 TV str = lit(v.t.name + "(");
                 for (size_t i = 0; i < si.fields.size(); ++i) {
@@ -2157,6 +2494,25 @@ public:
             return t.isFloat() ? b->CreateFCmpOEQ(l.v, r.v) : b->CreateICmpEQ(l.v, r.v);
         }
         if (l.t != r.t) fail("cannot compare `" + l.t.str() + "` with `" + r.t.str() + "`");
+        if (l.t.k == Ty::Class && r.t.k == Ty::Class) {
+            std::string common = commonAncestor(l.t.name, r.t.name);
+            if (common.empty()) fail("cannot compare `" + l.t.str() + "` with `" + r.t.str() + "`");
+            auto& ci = fixedClass(common);
+            if (ci.decl->isDataClass && l.t.name == r.t.name) {  // data classes compare by value
+                llvm::Value* acc = b->getTrue();
+                for (auto& f : ci.fields) {
+                    Ty ft;
+                    llvm::Value* pa = classFieldPtr(l, f, ft);
+                    llvm::Value* pz = classFieldPtr(r, f, ft);
+                    TV a(b->CreateLoad(llType(ft), pa), ft);
+                    TV z(b->CreateLoad(llType(ft), pz), ft);
+                    acc = b->CreateAnd(acc, emitEq(a, z, nullptr, nullptr));
+                }
+                return acc;
+            }
+            return b->CreateICmpEQ(l.v, r.v);  // identity
+        }
+        if (l.t != r.t) fail("cannot compare `" + l.t.str() + "` with `" + r.t.str() + "`");
         switch (l.t.k) {
             case Ty::Enum:
                 if (enums[l.t.name].hasData) fail("`==` is not supported for enums with data; use match");
@@ -2274,8 +2630,10 @@ public:
         }
         if (dynamic_cast<const ThisExpr*>(e)) {
             if (!cur->thisPtr) fail("`this` used outside of a method");
+            if (classes.count(cur->structName)) return TV(cur->thisPtr, Ty::classT(cur->structName));
             return loadShared(cur->thisPtr, Ty::structT(cur->structName), "this");
         }
+        if (auto* is = dynamic_cast<const IsExpr*>(e)) return emitIs(is);
         if (auto* bin = dynamic_cast<const BinaryExpr*>(e)) return emitBinary(bin, hint);
         if (auto* cc = dynamic_cast<const ChainedComparisonExpr*>(e)) {
             std::vector<TV> vals;
@@ -2343,6 +2701,23 @@ public:
                 VarRef dummy;
                 if (enums.count(ov->name) && !lookupVar(ov->name, dummy))
                     return emitEnumCtor(ov->name, g->name, nullptr);
+                if (classes.count(ov->name) && !lookupVar(ov->name, dummy)) {
+                    VarRef st;
+                    if (!lookupVar(ov->name + "." + g->name, st))
+                        fail("class `" + ov->name + "` has no static field `" + g->name + "`");
+                    return loadVar(st, g->name);
+                }
+            }
+            if (typeOfNow(g->object.get()).k == Ty::Class) {
+                TV obj = emitExpr(g->object.get());
+                if (classes[obj.t.name].fieldIndex(g->name) < 0) {
+                    auto acc = findAccessor(obj.t.name, g->name, false);
+                    if (!acc.second) fail("class `" + obj.t.name + "` has no field or getter `" + g->name + "`");
+                    return callInstance(acc.second, acc.first, obj.v, {});
+                }
+                Ty ft;
+                llvm::Value* p = classFieldPtr(obj, g->name, ft);
+                return loadShared(p, ft, g->name);
             }
             auto lv = emitLValue(g->object.get());
             if (lv.t.k == Ty::Enum && enums[lv.t.name].hasData) {
@@ -2476,6 +2851,14 @@ public:
     }
 
     TV binaryValues(BinaryOp op, TV l, TV r, const Expression* le, const Expression* re) {
+        std::string owner;
+        if (const FunctionStmt* uo = userOperator(l.t, op, owner)) {
+            TV res;
+            if (l.t.k == Ty::Class) res = callClassMethod(l, dunderFor(op), {r});
+            else res = callInstance(uo, owner, pinToSlot(l), {r});
+            if (op == BinaryOp::NotEqual) return {b->CreateNot(toBool(res, "`__eq` result")), Ty::boolT()};
+            return res;
+        }
         switch (op) {
             case BinaryOp::Equal: case BinaryOp::NotEqual: case BinaryOp::Less:
             case BinaryOp::LessEqual: case BinaryOp::Greater: case BinaryOp::GreaterEqual:
@@ -2485,6 +2868,12 @@ public:
                 return {op == BinaryOp::In ? res : b->CreateNot(res), Ty::boolT()};
             }
             default: break;
+        }
+        if (op == BinaryOp::Add && l.t.k == Ty::Array && r.t.k == Ty::Array) {
+            if (*l.t.elem != *r.t.elem) fail("cannot concatenate `" + l.t.str() + "` and `" + r.t.str() + "`");
+            const Ty& et = *l.t.elem;
+            return own(TV(call("yen_array_concat", ptrTy(), {ptrTy(), ptrTy(), i64(), ptrTy()},
+                               {l.v, r.v, ci64(sizeOf(et)), retainSlotOrNull(et)}), l.t));
         }
         if (op == BinaryOp::Add && (l.t.k == Ty::Str || r.t.k == Ty::Str))
             return cat(toStr(l), toStr(r));
@@ -2702,6 +3091,10 @@ public:
         }
         if (dynamic_cast<const ThisExpr*>(e)) {
             if (!cur->thisPtr) fail("`this` used outside of a method");
+            if (classes.count(cur->structName)) {
+                Ty ct = Ty::classT(cur->structName);
+                return {pinToSlot(TV(cur->thisPtr, ct)), ct, true, "this"};
+            }
             return {cur->thisPtr, Ty::structT(cur->structName), true, "this"};
         }
         if (auto* g = dynamic_cast<const GetExpr*>(e)) {
@@ -2709,6 +3102,12 @@ public:
             if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
                 VarRef dummy;
                 isEnum = enums.count(ov->name) && !lookupVar(ov->name, dummy);
+            }
+            if (!isEnum && typeOfNow(g->object.get()).k == Ty::Class) {
+                TV obj = emitExpr(g->object.get());
+                Ty ft;
+                llvm::Value* p = classFieldPtr(obj, g->name, ft);
+                return {p, ft, true, ""};  // objects are shared: their fields are always writable
             }
             if (!isEnum) {
                 LV base = emitLValue(g->object.get());
@@ -3047,6 +3446,273 @@ public:
     }
 
     // ======================================================================
+    // CLASSES (emission)
+    // ======================================================================
+    bool inClass(const std::string& cls) { return cur && cur->thisPtr && cur->structName == cls; }
+
+    void checkFieldAccess(ClassInfo& ci, int idx) {
+        if (ci.fieldPrivate[idx] && !(cur && cur->structName == ci.fieldOwner[idx]))
+            fail("field `" + ci.fields[idx] + "` of class `" + ci.fieldOwner[idx] + "` is private");
+    }
+
+    llvm::Value* classFieldPtr(const TV& obj, const std::string& field, Ty& ft) {
+        auto& ci = fixedClass(obj.t.name);
+        int idx = ci.fieldIndex(field);
+        if (idx < 0) fail("class `" + obj.t.name + "` has no field `" + field + "`");
+        checkFieldAccess(ci, idx);
+        ft = ci.types[idx];
+        return b->CreateStructGEP(ci.llty, obj.v, (unsigned)idx + 2);
+    }
+
+    // Drop function of a concrete class: releases every reference field.
+    llvm::Function* classDropFn(const std::string& name) {
+        auto& ci = fixedClass(name);
+        if (ci.dropFn) return ci.dropFn;
+        auto* f = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx), {ptrTy()}, false),
+                                         llvm::Function::InternalLinkage, "yen.drop." + name, mod.get());
+        ci.dropFn = f;
+        auto saved = saveBuilder();
+        b->SetInsertPoint(llvm::BasicBlock::Create(*ctx, "entry", f));
+        for (size_t i = 0; i < ci.types.size(); ++i)
+            if (hasRC(ci.types[i]))
+                releaseValue(TV(b->CreateLoad(llType(ci.types[i]), b->CreateStructGEP(ci.llty, f->getArg(0), (unsigned)i + 2)),
+                                ci.types[i]));
+        b->CreateRetVoid();
+        restoreBuilder(saved);
+        return f;
+    }
+
+    // Name(args): allocate, set defaults, run `init` (inherited if needed).
+    TV emitNew(const std::string& name, const CallExpr* c) {
+        auto [initOwner, initFn] = findMethod(name, "init");
+        std::vector<TV> args;
+        if (initFn) {
+            args = evalArgs(initFn, c);
+        } else {
+            for (auto& a : c->arguments) args.push_back(emitExpr(a.get()));
+        }
+        std::vector<Ty> argTys;
+        for (auto& a : args) argTys.push_back(a.t);
+        fixClass(name, initFn ? &argTys : nullptr);
+        auto& ci = fixedClass(name);
+        // Every abstract method must have an implementation.
+        for (std::string k = name; !k.empty(); k = classes[k].parent)
+            for (auto& [mname, fn] : classes[k].methods)
+                if (!fn->body && !(findMethod(name, mname).second && findMethod(name, mname).second->body))
+                    fail("cannot instantiate class `" + name + "`: abstract method `" + mname + "` is not implemented");
+        uint64_t size = mod->getDataLayout().getTypeAllocSize(ci.llty);
+        TV obj = own(TV(call("yen_obj_new", ptrTy(), {i64(), i64(), ptrTy()},
+                             {ci64((int64_t)size), ci64(ci.id), classDropFn(name)}), Ty::classT(name)));
+        // Field defaults, from the root class down.
+        std::vector<std::string> chain;
+        for (std::string k = name; !k.empty(); k = classes[k].parent) chain.insert(chain.begin(), k);
+        for (auto& k : chain) {
+            const ClassStmt* cl = classes[k].decl;
+            for (size_t i = 0; i < cl->fields.size(); ++i) {
+                int idx = ci.fieldIndex(cl->fields[i]);
+                const Ty& ft = ci.types[idx];
+                llvm::Value* slot = b->CreateStructGEP(ci.llty, obj.v, (unsigned)idx + 2);
+                if (i < cl->fieldDefaults.size() && cl->fieldDefaults[i])
+                    storeReplacing(slot, emitAs(cl->fieldDefaults[i].get(), ft, "default of `" + cl->fields[i] + "`"));
+                else if (ft.k == Ty::Str) b->CreateStore(strConst(""), slot);
+                else if (ft.k == Ty::Array) storeReplacing(slot, newArray(*ft.elem, 0));
+                else if (ft.k == Ty::Map)
+                    storeReplacing(slot, own(TV(call("yen_map_new", ptrTy(), {i64()}, {ci64(sizeOf(*ft.elem))}), ft)));
+            }
+        }
+        if (initFn) {
+            callInstance(initFn, initOwner, obj.v, args);
+        } else if (!args.empty()) {
+            // No init: arguments fill the fields in order (data-class style).
+            if (args.size() > ci.fields.size()) fail("class `" + name + "` has " + std::to_string(ci.fields.size()) + " field(s)");
+            for (size_t i = 0; i < args.size(); ++i)
+                storeReplacing(b->CreateStructGEP(ci.llty, obj.v, (unsigned)i + 2),
+                               implicitConvert(args[i], ci.types[i], "field `" + ci.fields[i] + "`"));
+        }
+        return obj;
+    }
+
+    // Calls `method` on an object whose static type is `cls`, dispatching on
+    // the dynamic class when subclasses override it.
+    TV callClassMethod(const TV& obj, const std::string& method, std::vector<TV> args) {
+        const std::string& cls = obj.t.name;
+        fixedClass(cls);
+        auto base = findMethod(cls, method);
+        if (base.second && classes[base.first].privateMethods.count(method) && !(cur && cur->structName == base.first))
+            fail("method `" + method + "` of class `" + base.first + "` is private");
+        std::vector<std::string> family = classFamily(cls);
+        std::vector<std::pair<std::string, const FunctionStmt*>> impls;
+        bool same = true;
+        for (auto& c : family) {
+            auto impl = findMethod(c, method);
+            impls.push_back(impl);
+            if (impl != impls.front()) same = false;
+        }
+        if (!base.second && std::all_of(impls.begin(), impls.end(), [](auto& i) { return !i.second; }))
+            fail("class `" + cls + "` has no method `" + method + "`");
+        if (same && base.second && base.second->body) return callInstance(base.second, base.first, obj.v, args);
+        // Dynamic dispatch: a switch on the object's class id.
+        std::vector<Ty> argTys;
+        for (auto& a : args) argTys.push_back(a.t);
+        FnInstance& d = getDispatcher(cls, method, family, impls, argTys);
+        std::vector<llvm::Value*> vs{obj.v};
+        for (size_t i = 0; i < args.size(); ++i) vs.push_back(implicitConvert(args[i], d.params[i], "argument").v);
+        llvm::Value* r = b->CreateCall(d.fn, vs);
+        if (d.ret.k == Ty::Void) return {nullptr, d.ret};
+        return own(TV(r, d.ret));
+    }
+
+    FnInstance& getDispatcher(const std::string& cls, const std::string& method, const std::vector<std::string>& family,
+                              const std::vector<std::pair<std::string, const FunctionStmt*>>& impls,
+                              const std::vector<Ty>& argTys) {
+        std::string key = "dispatch:" + cls + "." + method + "(";
+        for (size_t i = 0; i < argTys.size(); ++i) key += (i ? "," : "") + argTys[i].str();
+        key += ")";
+        auto it = instances.find(key);
+        if (it != instances.end()) return it->second;
+        // Return type: the first implementation's (others must agree).
+        Ty ret = Ty::unknown();
+        std::vector<Ty> params = argTys;
+        for (auto& impl : impls) {
+            if (!impl.second || !impl.second->body) continue;
+            Ty r = inferInstanceReturn(impl.second, impl.first, true, argTys, nullptr);
+            ret = ret.k == Ty::Unknown ? r : merge(ret, r);
+        }
+        if (!ret.known() && ret.k != Ty::Void) fail("cannot infer the return type of `" + cls + "." + method + "`");
+        std::vector<llvm::Type*> lps{ptrTy()};
+        for (auto& p : params) lps.push_back(llType(p));
+        auto* f = llvm::Function::Create(llvm::FunctionType::get(llType(ret), lps, false),
+                                         llvm::Function::InternalLinkage, "yen." + key, mod.get());
+        FnInstance& inst = instances[key];
+        inst = FnInstance{f, params, ret, true};
+
+        auto saved = saveBuilder();
+        FnCtx* savedCtx = cur;
+        FnCtx fc;
+        fc.fn = f;
+        fc.ret = ret;
+        fc.displayName = cls + "." + method;
+        cur = &fc;
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", f);
+        auto* bad = llvm::BasicBlock::Create(*ctx, "no_impl", f);
+        b->SetInsertPoint(entry);
+        llvm::Value* self = f->getArg(0);
+        auto* sw = b->CreateSwitch(b->CreateLoad(i64(), self, "classid"), bad);
+        for (size_t i = 0; i < family.size(); ++i) {
+            auto& impl = impls[i];
+            if (!impl.second || !impl.second->body) continue;
+            auto* bb = llvm::BasicBlock::Create(*ctx, "case." + family[i], f);
+            sw->addCase(llvm::cast<llvm::ConstantInt>(ci64(classes[family[i]].id)), bb);
+            b->SetInsertPoint(bb);
+            std::vector<TV> as;
+            for (size_t a = 0; a < params.size(); ++a) as.push_back(TV(f->getArg((unsigned)a + 1), params[a]));
+            TV r = callInstance(impl.second, impl.first, self, as);
+            if (ret.k == Ty::Void) b->CreateRetVoid();
+            else b->CreateRet(take(implicitConvert(r, ret, "override of `" + method + "`")).v);
+            cur->temps.clear();
+        }
+        b->SetInsertPoint(bad);
+        emitPanic(strConst("method `" + method + "` has no implementation for this object (abstract)"));
+        cur = savedCtx;
+        restoreBuilder(saved);
+        return inst;
+    }
+
+    // Default text of an object: toString(), data-class form, or a tag.
+    TV classToStr(const TV& v) {
+        auto ts = findMethod(v.t.name, "toString");
+        bool anyOverride = false;
+        for (auto& c : classFamily(v.t.name)) anyOverride = anyOverride || classes[c].methods.count("toString");
+        if (ts.second || anyOverride) {
+            if (!ts.second) fail("class `" + v.t.name + "` needs a toString() when subclasses define one");
+            return toStr(callClassMethod(v, "toString", {}));
+        }
+        auto& ci = fixedClass(v.t.name);
+        if (ci.decl->isDataClass) {
+            TV str = lit(v.t.name + "(");
+            for (size_t i = 0; i < ci.fields.size(); ++i) {
+                str = cat(str, lit((i ? ", " : "") + ci.fields[i] + ": "));
+                Ty ft;
+                llvm::Value* p = classFieldPtr(v, ci.fields[i], ft);
+                str = cat(str, toStr(loadShared(p, ft)));
+            }
+            return cat(str, lit(")"));
+        }
+        llvm::Value* id = b->CreateLoad(i64(), v.v);
+        llvm::Value* nm = b->CreateLoad(ptrTy(), b->CreateGEP(classNames->getValueType(), classNames, {ci64(0), id}));
+        return cat(cat(lit("{instance of "), TV(nm, Ty::strT())), lit("}"));
+    }
+
+    // x is T
+    TV emitIs(const IsExpr* is) {
+        TV v = emitExpr(is->object.get());
+        const std::string& tn = is->typeName;
+        if (v.t.k == Ty::Class && classes.count(tn)) {
+            if (isSubclass(v.t.name, tn)) return {b->getTrue(), Ty::boolT()};
+            if (!isSubclass(tn, v.t.name)) return {b->getFalse(), Ty::boolT()};
+            llvm::Value* id = b->CreateLoad(i64(), v.v);
+            llvm::Value* acc = b->getFalse();
+            for (auto& c : classFamily(tn)) acc = b->CreateOr(acc, b->CreateICmpEQ(id, ci64(classes[c].id)));
+            return {acc, Ty::boolT()};
+        }
+        if (tn == "None" && v.t.k == Ty::Option) return {b->CreateNot(isGood(v)), Ty::boolT()};
+        bool match = false;
+        static const std::map<std::string, Ty::K> kinds = {
+            {"int", Ty::Int}, {"float", Ty::Float}, {"string", Ty::Str}, {"str", Ty::Str}, {"bool", Ty::Bool},
+            {"list", Ty::Array}, {"map", Ty::Map}};
+        auto k = kinds.find(tn);
+        if (k != kinds.end()) match = v.t.k == k->second;
+        else if (structs.count(tn) || enums.count(tn) || classes.count(tn)) match = v.t.name == tn;
+        return {b->getInt1(match), Ty::boolT()};
+    }
+
+    // Shallow copy of an object (fields retained), as its static class.
+    TV cloneObject(const TV& o) {
+        auto& ci = fixedClass(o.t.name);
+        uint64_t size = mod->getDataLayout().getTypeAllocSize(ci.llty);
+        TV copy = own(TV(call("yen_obj_new", ptrTy(), {i64(), i64(), ptrTy()},
+                              {ci64((int64_t)size), ci64(ci.id), classDropFn(o.t.name)}), o.t));
+        for (size_t i = 0; i < ci.fields.size(); ++i) {
+            Ty ft = ci.types[i];
+            llvm::Value* src = b->CreateStructGEP(ci.llty, o.v, (unsigned)i + 2);
+            storeReplacing(b->CreateStructGEP(ci.llty, copy.v, (unsigned)i + 2), loadShared(src, ft));
+        }
+        return copy;
+    }
+
+    // Operator overloading on classes and structs: a + b calls a.__add(b).
+    static const char* dunderFor(BinaryOp op) {
+        switch (op) {
+            case BinaryOp::Add: return "__add";
+            case BinaryOp::Sub: return "__sub";
+            case BinaryOp::Mul: return "__mul";
+            case BinaryOp::Div: return "__div";
+            case BinaryOp::Mod: return "__mod";
+            case BinaryOp::Equal: case BinaryOp::NotEqual: return "__eq";
+            case BinaryOp::Less: return "__lt";
+            case BinaryOp::Greater: return "__gt";
+            default: return nullptr;
+        }
+    }
+
+    const FunctionStmt* userOperator(const Ty& t, BinaryOp op, std::string& owner) {
+        const char* d = dunderFor(op);
+        if (!d) return nullptr;
+        if (t.k == Ty::Class) {
+            auto m = findMethod(t.name, d);
+            owner = m.first;
+            return m.second;
+        }
+        if (t.k == Ty::Struct) {
+            auto& si = structInfo(t.name);
+            auto it = si.methods.find(d);
+            owner = t.name;
+            return it == si.methods.end() ? nullptr : it->second;
+        }
+        return nullptr;
+    }
+
+    // ======================================================================
     // CALLS
     // ======================================================================
     // Evaluates call arguments for a user function, honoring named arguments,
@@ -3095,6 +3761,7 @@ public:
                 (v->name == "Some" || v->name == "Ok" || v->name == "Err"))
                 return emitWrapCtor(v->name, c, hint);
             if (!shadowed && structs.count(v->name)) return emitConstructor(v->name, c);
+            if (!shadowed && classes.count(v->name)) return emitNew(v->name, c);
             if (!shadowed && functions.count(v->name)) {
                 const FunctionStmt* fn = functions[v->name];
                 std::vector<TV> args = evalArgs(fn, c);
@@ -3114,6 +3781,13 @@ public:
                 VarRef dummy;
                 if (enums.count(ov->name) && !lookupVar(ov->name, dummy))
                     return emitEnumCtor(ov->name, g->name, c);
+                if (classes.count(ov->name) && !lookupVar(ov->name, dummy)) {
+                    auto& ci = classes[ov->name];
+                    auto sm = ci.statics.find(g->name);
+                    if (sm == ci.statics.end()) fail("class `" + ov->name + "` has no static method `" + g->name + "`");
+                    std::vector<TV> args = evalArgs(sm->second, c);
+                    return callInstance(sm->second, ov->name, nullptr, args, /*isStatic=*/true);
+                }
                 if (structs.count(ov->name) && !lookupVar(ov->name, dummy)) {
                     auto& si = structs[ov->name];
                     auto m = si.methods.find(g->name);
@@ -3121,6 +3795,18 @@ public:
                     std::vector<TV> args = evalArgs(m->second, c);
                     return callInstance(m->second, ov->name, nullptr, args, /*isStatic=*/true);
                 }
+            }
+            if (typeOfNow(g->object.get()).k == Ty::Class) {
+                TV o = emitExpr(g->object.get());
+                auto m = findMethod(o.t.name, g->name);
+                if (!m.second && g->name == "clone") return cloneObject(o);
+                bool anyImpl = m.second != nullptr;
+                for (auto& sub : classFamily(o.t.name)) anyImpl = anyImpl || findMethod(sub, g->name).second;
+                if (!anyImpl) fail("class `" + o.t.name + "` has no method `" + g->name + "`");
+                const FunctionStmt* sig = m.second;
+                if (!sig) for (auto& sub : classFamily(o.t.name)) if (!sig) sig = findMethod(sub, g->name).second;
+                std::vector<TV> args = evalArgs(sig, c);
+                return callClassMethod(o, g->name, args);
             }
             LV obj = emitLValue(g->object.get());
             if (obj.t.k == Ty::Struct) {
@@ -3144,6 +3830,22 @@ public:
             std::vector<TV> args;
             for (auto& a : c->arguments) args.push_back(emitExpr(a.get(), o.t.k == Ty::Array ? o.t.elem.get() : nullptr));
             return builtinMethod(o, g->name, args, c);
+        }
+        if (auto* sup = dynamic_cast<const SuperExpr*>(c->callee.get())) {
+            if (!cur || !cur->thisPtr || !classes.count(cur->structName))
+                fail("`super` can only be used inside a class method");
+            const std::string& parent = classes[cur->structName].parent;
+            if (parent.empty()) fail("class `" + cur->structName + "` has no parent class");
+            auto m = findMethod(parent, sup->methodName);
+            if (!m.second || !m.second->body)
+                fail("parent class `" + parent + "` has no method `" + sup->methodName + "`");
+            std::vector<TV> args = evalArgs(m.second, c);
+            if (sup->methodName == "init") {
+                std::vector<Ty> tys;
+                for (auto& a : args) tys.push_back(a.t);
+                fixClass(parent, &tys);
+            }
+            return callInstance(m.second, m.first, cur->thisPtr, args);  // static (non-virtual) call
         }
         TV f = emitExpr(c->callee.get());
         if (!f.t.isCallable()) fail("a value of type `" + f.t.str() + "` is not callable");
@@ -4022,6 +4724,19 @@ public:
             auto* key = dynamic_cast<const LiteralExpr*>(st->index.get());
             if (!key || !key->value.holds_alternative<std::string>()) fail("invalid field assignment");
             std::string field = key->value.get<std::string>();
+            if (typeOfNow(st->object.get()).k == Ty::Class) {
+                TV obj = emitExpr(st->object.get());
+                auto setter = findAccessor(obj.t.name, field, true);
+                if (setter.second) {
+                    std::vector<TV> as{emitExpr(st->value.get())};
+                    callInstance(setter.second, setter.first, obj.v, as);
+                    return;
+                }
+                Ty ft;
+                llvm::Value* p = classFieldPtr(obj, field, ft);
+                storeReplacing(p, emitAs(st->value.get(), ft, "field `" + field + "`"));
+                return;
+            }
             LV base = emitLValue(st->object.get());
             if (base.t.k != Ty::Struct) fail("cannot set field `" + field + "` on `" + base.t.str() + "`");
             if (!base.owningRoot)
@@ -4552,6 +5267,20 @@ public:
             // Top-level variables become globals so functions can use them.
             Env genv;
             genv.scopes.emplace_back();
+            // Static class fields are globals named `Class.field`.
+            for (auto& cname : classOrder) {
+                for (auto& [fname, init] : classes[cname].decl->staticFields) {
+                    curLine = classes[cname].decl->location.line;
+                    Ty t = inferExpr(init.get(), genv);
+                    if (!t.known()) fail("cannot infer the type of static field `" + cname + "." + fname + "`");
+                    std::string gname = cname + "." + fname;
+                    auto* gv = new llvm::GlobalVariable(*mod, llType(t), false, llvm::GlobalValue::InternalLinkage,
+                                                        llvm::Constant::getNullValue(llType(t)), gname);
+                    globals[gname] = GlobalVar{gv, t, true};
+                    globalTypes[gname] = t;
+                    staticInits.push_back({gname, init.get()});
+                }
+            }
             for (const Statement* s : mainStmts) {
                 curLine = s->location.line;
                 std::string name;
@@ -4623,6 +5352,11 @@ public:
             }
 
             if (hasMain) {
+                for (auto& [gname, init] : staticInits) {
+                    size_t mark = cur->temps.size();
+                    storeReplacing(globals[gname].gv, emitAs(init, globals[gname].t, "static field `" + gname + "`"));
+                    flushTemps(mark);
+                }
                 for (const Statement* s : mainStmts) emitStmt(s);
                 if (!terminated()) {
                     popScope();

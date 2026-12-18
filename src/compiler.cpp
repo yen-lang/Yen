@@ -562,9 +562,26 @@ Value Interpreter::evalExpr(const Expression* expr) {
             while (!cn.empty()) {
                 auto cIt = classes.find(cn);
                 if (cIt != classes.end()) {
-                    for (const auto& field : cIt->second->fields) {
+                    const auto& cls = *cIt->second;
+                    for (size_t fi = 0; fi < cls.fields.size(); ++fi) {
+                        const auto& field = cls.fields[fi];
                         if (instance->fields.find(field) == instance->fields.end()) {
-                            instance->fields[field] = Value();
+                            bool hasDefault = fi < cls.fieldDefaults.size() && cls.fieldDefaults[fi];
+                            std::string ann = fi < cls.fieldTypes.size() ? cls.fieldTypes[fi] : "";
+                            Value init;  // untyped fields start as null
+                            if (hasDefault) init = evalExpr(cls.fieldDefaults[fi].get());
+                            else if (!ann.empty()) {
+                                // Typed fields start at their type's zero value (as in yenc).
+                                if (ann[0] == '[') init = Value(std::vector<Value>{});
+                                else if (ann[0] == '{') init = Value(std::unordered_map<std::string, Value>{});
+                                else if (ann == "string" || ann == "str") init = Value(std::string());
+                                else if (ann == "bool") init = Value(false);
+                                else if (ann == "float" || ann == "f64" || ann == "f32") init = Value(0.0);
+                                else if (ann.find("Option") == 0 || ann.find("Result") == 0) init = Value();
+                                else if (std::isalpha((unsigned char)ann[0]) &&
+                                         (ann[0] == 'i' || ann[0] == 'u')) init = Value(0);
+                            }
+                            instance->fields[field] = init;
                         }
                     }
                     cn = cIt->second->parentName;

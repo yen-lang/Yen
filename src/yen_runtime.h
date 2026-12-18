@@ -582,6 +582,27 @@ void yen_map_release(YenMap* m, YenSlotFn drop) {
     yen_rc_free(m);
 }
 
+/* ------------------------------------------------------------- objects */
+
+/* Class instances: refcounted blocks whose first two words are the class id
+   and the class's drop function (releases the fields of the real class). */
+typedef void (*YenDropFn)(void* obj);
+
+void* yen_obj_new(int64_t size, int64_t classId, YenDropFn drop) {
+    void* o = yen_rc_alloc((size_t)size);
+    memset(o, 0, (size_t)size);
+    ((int64_t*)o)[0] = classId;
+    ((YenDropFn*)o)[1] = drop;
+    return o;
+}
+
+void yen_obj_release(void* o) {
+    if (!yen_rc_dec(o)) return;
+    YenDropFn drop = ((YenDropFn*)o)[1];
+    if (drop) drop(o);
+    yen_rc_free(o);
+}
+
 /* ------------------------------------------------------------- misc / io */
 
 void yen_print(const char* s) { fputs(s, stdout); fputc('\n', stdout); }

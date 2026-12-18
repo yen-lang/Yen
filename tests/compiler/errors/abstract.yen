@@ -1,0 +1,7 @@
+class Shape {
+    func area();
+}
+class Square extends Shape {
+    let side = 2;
+}
+let s = Square();

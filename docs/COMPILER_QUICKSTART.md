@@ -125,6 +125,43 @@ print v.len();
 - `impl Trait for Struct { ... }` checks required trait methods and pulls in
   trait default methods.
 
+### Classes
+
+Classes are reference types: objects live on the heap (reference counted),
+and every variable holding one shares it, exactly as in the interpreter.
+
+```yen
+class Animal {
+    let name;
+    let sound = "...";
+    func init(name) { this.name = name; }
+    func speak() { return this.name + " says " + this.sound; }
+}
+
+class Dog extends Animal {
+    func init(name) { super.init(name); this.sound = "Woof!"; }
+    func speak() { return super.speak() + "!"; }
+}
+
+let pets = [Dog("Rex"), Animal("Generic")];   // [Animal]
+for p in pets { print p.speak(); }            // dynamic dispatch
+print pets[0] is Dog;                          // true
+```
+
+- Field types come from annotations (`let name: string;`), defaults
+  (`let count = 0;`) or what `init` assigns for the arguments of the first
+  construction. Fields whose type can't be determined that way need an
+  annotation; the error says which.
+- Supported: `extends`, `super.init`/`super.method()`, overriding with dynamic
+  dispatch (generic methods included: dispatch is a switch over the program's
+  classes), subclass-to-base conversion (`[Dog(..), Cat(..)]` is `[Animal]`),
+  `is`, `static let`/`static func`, `get`/`set` properties, `priv` (checked at
+  compile time), abstract methods (`func area();`, checked at construction),
+  `data class` (positional constructor, printing, `==` by value), `toString()`,
+  operator overloading (`__add`, `__sub`, `__mul`, `__div`, `__mod`, `__eq`,
+  `__lt`, `__gt`; structs too), `clone()`, and traits (`class X impl T`).
+- Not yet: `lazy` fields, iterable protocol, `__cmp`.
+
 ### Closures and higher-order functions
 
 Lambdas capture the variables they use **by value** (a snapshot, as in the
@@ -372,7 +409,7 @@ importing file, then to the working directory.
 These features still need the interpreter. `yenc` reports a clear error when
 it meets them:
 
-- `class` (use `struct` + methods), inheritance
+- `lazy` class fields, the iterable protocol, `__cmp`
 - `try`/`catch` (use `Result` and `?`; `throw` panics), `go`
 - tuples (`zip`, `enumerate`), spread `...`, destructuring `let [a, b] = ...`
 - maps with mixed value types (all values of a map share one type)
