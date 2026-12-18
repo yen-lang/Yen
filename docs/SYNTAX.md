@@ -449,6 +449,19 @@ go (|x| { print x; })(42);  // closures can be started too
 wait_all();                 // wait for every goroutine
 ```
 
+Shared state between goroutines uses an atomic counter or a mutex:
+
+```yen
+let hits = atomic(0);        // hits.inc(), .add(n), .get(), .set(v), .cas(old, new)
+let lock = mutex();          // lock.lock(), .unlock(), .try_lock()
+func work(hits: Atomic, lock: Mutex, log: [string]) {
+    hits.inc();
+    lock.lock();
+    defer lock.unlock();
+    log.push("done");
+}
+```
+
 `chan(0)` is unbuffered: `send` waits for a receiver. With `yenc`, each
 goroutine is a native thread; reference counts become atomic once the first
 goroutine starts, and `YENC_SANITIZE=thread` builds with ThreadSanitizer.

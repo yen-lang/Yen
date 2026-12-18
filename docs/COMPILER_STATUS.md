@@ -48,6 +48,8 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
   `io_read_lines`, `fs_*`), OS (`os_exec`, `os_cwd`, `env_get`, ...), paths
   (`path_*`), extra strings (`str_pad_left`, `str_count`, ...), time
 - Goroutines and typed channels: `go f(args)`, `go closure(args)`,
+  `atomic(n)` (`Atomic`: get/set/add/sub/inc/dec/cas) and `mutex()` (`Mutex`:
+  lock/unlock/try_lock),
   `chan<T>(cap)` / `Chan<T>`, `send`/`recv`/`try_recv`/`close_chan` (also as
   methods), `for v in ch`, `wait_all()`, `sleep(ms)`; native threads with
   atomic reference counts once threads exist

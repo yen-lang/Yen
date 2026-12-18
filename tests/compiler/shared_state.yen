@@ -1,0 +1,27 @@
+import 'async';
+
+let hits = atomic(0);
+let lock = mutex();
+var log: [string] = [];
+
+func work(id: int, n: int, hits: Atomic, lock: Mutex, log: [string]) {
+    for i in 0..n {
+        hits.inc();
+    }
+    lock.lock();
+    defer lock.unlock();
+    log.push("worker ${id} done");
+}
+
+for w in 0..8 {
+    go work(w, 10000, hits, lock, log);
+}
+wait_all();
+print hits.get();
+print len(log);
+print hits.cas(80000, 1);
+print hits;
+hits.add(41);
+print hits.get();
+print lock.try_lock();
+lock.unlock();

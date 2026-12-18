@@ -740,6 +740,29 @@ void yen_go(void (*fn)(void*), void* env) {
     pthread_attr_destroy(&attr);
 }
 
+/* Shared state between goroutines: an atomic integer and a mutex, both
+   reference-counted heap objects. */
+typedef struct { int64_t v; } YenAtomic;
+YenAtomic* yen_atomic_new(int64_t v) { YenAtomic* a = (YenAtomic*)yen_rc_alloc(sizeof(YenAtomic)); a->v = v; return a; }
+int64_t yen_atomic_add(YenAtomic* a, int64_t d) { return __atomic_add_fetch(&a->v, d, __ATOMIC_SEQ_CST); }
+int64_t yen_atomic_get(YenAtomic* a) { return __atomic_load_n(&a->v, __ATOMIC_SEQ_CST); }
+void yen_atomic_set(YenAtomic* a, int64_t v) { __atomic_store_n(&a->v, v, __ATOMIC_SEQ_CST); }
+int8_t yen_atomic_cas(YenAtomic* a, int64_t expected, int64_t desired) {
+    return __atomic_compare_exchange_n(&a->v, &expected, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+void yen_atomic_release(YenAtomic* a) { if (yen_rc_dec(a)) yen_rc_free(a); }
+
+typedef struct { pthread_mutex_t m; } YenMutex;
+YenMutex* yen_mutex_new(void) { YenMutex* m = (YenMutex*)yen_rc_alloc(sizeof(YenMutex)); pthread_mutex_init(&m->m, NULL); return m; }
+void yen_mutex_lock(YenMutex* m) { pthread_mutex_lock(&m->m); }
+void yen_mutex_unlock(YenMutex* m) { pthread_mutex_unlock(&m->m); }
+int8_t yen_mutex_try_lock(YenMutex* m) { return pthread_mutex_trylock(&m->m) == 0; }
+void yen_mutex_release(YenMutex* m) {
+    if (!yen_rc_dec(m)) return;
+    pthread_mutex_destroy(&m->m);
+    yen_rc_free(m);
+}
+
 /* Blocks until every goroutine has finished. */
 void yen_wait_all(void) {
     pthread_mutex_lock(&yen_go_mtx);

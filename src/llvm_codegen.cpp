@@ -65,7 +65,7 @@ namespace yen {
 struct ClosureInfo;
 
 struct Ty {
-    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple, Chan, Ptr };
+    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple, Chan, Ptr, Atomic, Mutex };
     K k = Unknown;
     int bits = 64;
     bool sign = true;
@@ -95,6 +95,8 @@ struct Ty {
     static Ty tupleT(std::vector<Ty> es) { Ty t; t.k = Tuple; t.elems = std::move(es); return t; }
     static Ty chanT(const Ty& e) { Ty t; t.k = Chan; t.elem = std::make_shared<Ty>(e); return t; }
     static Ty ptrT() { Ty t; t.k = Ptr; return t; }
+    static Ty atomicT() { Ty t; t.k = Atomic; return t; }
+    static Ty mutexT() { Ty t; t.k = Mutex; return t; }
 
     bool known() const;
     bool isInt() const { return k == Int; }
@@ -163,6 +165,8 @@ std::string Ty::str() const {
         case Map: return "{string: " + sub(elem) + "}";
         case Chan: return "Chan<" + sub(elem) + ">";
         case Ptr: return "ptr";
+        case Atomic: return "Atomic";
+        case Mutex: return "Mutex";
         case Closure: {
             std::string r = "closure#" + std::to_string(clo->id);
             if (!clo->types.empty()) {
@@ -605,7 +609,7 @@ public:
             case Ty::Result: return llvm::StructType::get(*ctx, {i1(), llType(*t.elem), llType(*t.err)});
             case Ty::Map: return ptrTy();
             case Ty::Chan: return ptrTy();
-            case Ty::Ptr: return ptrTy();
+            case Ty::Ptr: case Ty::Atomic: case Ty::Mutex: return ptrTy();
             case Ty::Closure: {
                 std::vector<llvm::Type*> caps;
                 for (auto& c : t.clo->types) caps.push_back(llType(c));
@@ -994,7 +998,7 @@ public:
             {"float", Ty::floatT(64)}, {"f64", Ty::floatT(64)}, {"float64", Ty::floatT(64)}, {"double", Ty::floatT(64)},
             {"f32", Ty::floatT(32)}, {"float32", Ty::floatT(32)},
             {"bool", Ty::boolT()}, {"string", Ty::strT()}, {"str", Ty::strT()}, {"void", Ty::voidT()},
-            {"ptr", Ty::ptrT()},
+            {"ptr", Ty::ptrT()}, {"Atomic", Ty::atomicT()}, {"Mutex", Ty::mutexT()},
         };
         auto it = prims.find(s);
         if (it != prims.end()) return it->second;
@@ -1443,7 +1447,8 @@ public:
     // ======================================================================
     bool hasRC(const Ty& t) {
         switch (t.k) {
-            case Ty::Str: case Ty::Array: case Ty::Map: case Ty::Class: case Ty::Chan: return true;
+            case Ty::Str: case Ty::Array: case Ty::Map: case Ty::Class: case Ty::Chan: case Ty::Atomic: case Ty::Mutex:
+                return true;
             case Ty::Option: return hasRC(*t.elem);
             case Ty::Result: return hasRC(*t.elem) || hasRC(*t.err);
             case Ty::Struct: {
@@ -1504,6 +1509,12 @@ public:
                 break;
             case Ty::Chan:
                 call(retain ? "yen_retain" : "yen_chan_release", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
+                break;
+            case Ty::Atomic:
+                call(retain ? "yen_retain" : "yen_atomic_release", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
+                break;
+            case Ty::Mutex:
+                call(retain ? "yen_retain" : "yen_mutex_release", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
                 break;
             case Ty::Struct: {
                 auto& si = structInfo(t.name);
@@ -3021,6 +3032,8 @@ public:
             name == "mem_free" || name.rfind("mem_set_", 0) == 0)
             return Ty::voidT();
         if (name == "null_ptr" || name == "mem_alloc") return Ty::ptrT();
+        if (name == "atomic") return Ty::atomicT();
+        if (name == "mutex") return Ty::mutexT();
         if (auto sf = stdFns().find(name); sf != stdFns().end()) return stdRetType(sf->second.ret);
         if (name == "json_to_string" || name == "json_stringify") return Ty::strT();
         if (name == "is_null") return Ty::boolT();
@@ -3513,6 +3526,17 @@ public:
     Ty builtinMethodType(const Ty& o, const std::string& m, const std::vector<Ty>& args) {
         auto arg = [&](size_t i) { return i < args.size() ? args[i] : Ty::unknown(); };
         if (o.k == Ty::Chan) return chanBuiltinType(m, o);
+        if (o.k == Ty::Atomic) {
+            if (m == "add" || m == "sub" || m == "get" || m == "inc" || m == "dec") return Ty::intT();
+            if (m == "cas" || m == "compare_and_swap") return Ty::boolT();
+            if (m == "set") return Ty::voidT();
+            return Ty::unknown();
+        }
+        if (o.k == Ty::Mutex) {
+            if (m == "try_lock") return Ty::boolT();
+            if (m == "lock" || m == "unlock") return Ty::voidT();
+            return Ty::unknown();
+        }
         if (o.k == Ty::Option || o.k == Ty::Result) {
             if (m == "is_some" || m == "is_none" || m == "is_ok" || m == "is_err") return Ty::boolT();
             if (m == "unwrap" || m == "expect" || m == "unwrap_or") return *o.elem;
@@ -3915,6 +3939,9 @@ public:
             }
             case Ty::Class: return classToStr(v);
             case Ty::Ptr: return rtStr("yen_ptr_to_str", {ptrTy()}, {v.v});
+            case Ty::Atomic:
+                return toStr(TV(call("yen_atomic_get", i64(), {ptrTy()}, {v.v}), Ty::intT()));
+            case Ty::Mutex: return lit("Mutex");
             case Ty::Tuple: {
                 TV str = lit("(");
                 for (size_t i = 0; i < v.t.elems.size(); ++i) {
@@ -5781,6 +5808,17 @@ public:
             std::vector<TV> rest(a.begin() + 1, a.end());
             if (chanBuiltin(name, a[0], rest, out)) return true;
         }
+        if (name == "atomic") {
+            if (a.size() > 1 || (a.size() == 1 && !a[0].t.isInt())) fail("`atomic` takes an optional integer");
+            llvm::Value* v0 = a.empty() ? (llvm::Value*)ci64(0) : intCast(a[0].v, a[0].t, Ty::intT());
+            out = own(TV(call("yen_atomic_new", ptrTy(), {i64()}, {v0}), Ty::atomicT()));
+            return true;
+        }
+        if (name == "mutex") {
+            if (!a.empty()) fail("`mutex` takes no arguments");
+            out = own(TV(call("yen_mutex_new", ptrTy(), {}, {}), Ty::mutexT()));
+            return true;
+        }
         if (name == "wait_all") {
             if (!a.empty()) fail("`wait_all` takes no arguments");
             call("yen_wait_all", llvm::Type::getVoidTy(*ctx), {}, {});
@@ -6048,6 +6086,45 @@ public:
 
     TV builtinMethod(const TV& o, const std::string& m, std::vector<TV> args, const CallExpr* c) {
         (void)c;
+        auto needM = [&](size_t n) {
+            if (args.size() != n) fail("`." + m + "()` takes " + std::to_string(n) + " argument(s)");
+        };
+        if (o.t.k == Ty::Atomic) {
+            auto intArg = [&](size_t i) {
+                if (i >= args.size() || !args[i].t.isInt()) fail("`." + m + "()` needs an integer argument");
+                return intCast(args[i].v, args[i].t, Ty::intT());
+            };
+            if (m == "get") { needM(0); return {call("yen_atomic_get", i64(), {ptrTy()}, {o.v}), Ty::intT()}; }
+            if (m == "add" || m == "sub") {
+                needM(1);
+                llvm::Value* d = m == "add" ? intArg(0) : b->CreateNeg(intArg(0));
+                return {call("yen_atomic_add", i64(), {ptrTy(), i64()}, {o.v, d}), Ty::intT()};
+            }
+            if (m == "inc" || m == "dec") {
+                needM(0);
+                return {call("yen_atomic_add", i64(), {ptrTy(), i64()}, {o.v, ci64(m == "inc" ? 1 : -1)}), Ty::intT()};
+            }
+            if (m == "set") {
+                needM(1);
+                call("yen_atomic_set", llvm::Type::getVoidTy(*ctx), {ptrTy(), i64()}, {o.v, intArg(0)});
+                return {nullptr, Ty::voidT()};
+            }
+            if (m == "cas" || m == "compare_and_swap") {
+                needM(2);
+                return {fromI8(call("yen_atomic_cas", i8(), {ptrTy(), i64(), i64()}, {o.v, intArg(0), intArg(1)})),
+                        Ty::boolT()};
+            }
+            fail("atomics have no method `" + m + "` (use get, set, add, sub, inc, dec, cas)");
+        }
+        if (o.t.k == Ty::Mutex) {
+            needM(0);
+            if (m == "lock" || m == "unlock") {
+                call(m == "lock" ? "yen_mutex_lock" : "yen_mutex_unlock", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {o.v});
+                return {nullptr, Ty::voidT()};
+            }
+            if (m == "try_lock") return {fromI8(call("yen_mutex_try_lock", i8(), {ptrTy()}, {o.v})), Ty::boolT()};
+            fail("mutexes have no method `" + m + "` (use lock, unlock, try_lock)");
+        }
         if (o.t.k == Ty::Chan) {
             TV out;
             if (chanBuiltin(m, o, args, out)) return out;

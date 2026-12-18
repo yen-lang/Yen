@@ -126,6 +126,8 @@ namespace Async {
     void goroutineStarted();
     void goroutineFinished();
     void waitAll();
+    bool isSyncHandle(int id);  // atomic(n) / mutex() handles
+    Value callSyncMethod(int id, const std::string& method, std::vector<Value>& args);
 }
 
 namespace DateTime {

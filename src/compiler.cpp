@@ -1341,6 +1341,10 @@ Value Interpreter::evalExpr(const Expression* expr) {
                 static const std::set<std::string> chanMethods = {"send", "recv", "try_recv", "close", "len"};
                 if (chanMethods.count(method) && YenNative::Async::isChannel(n))
                     return YenNative::Async::callMethod(n, method, primArgs);
+                static const std::set<std::string> syncMethods = {"get", "set", "add", "sub", "inc", "dec", "cas",
+                    "compare_and_swap", "lock", "unlock", "try_lock"};
+                if (syncMethods.count(method) && YenNative::Async::isSyncHandle(n))
+                    return YenNative::Async::callSyncMethod(n, method, primArgs);
                 throw std::runtime_error("Unknown int method: " + method);
             }
             if (object.holds_alternative<double>()) {

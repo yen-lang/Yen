@@ -3037,8 +3037,64 @@ namespace Async {
     }
     Value wait_all_fn(std::vector<Value>&) { waitAll(); return Value(); }
 
+    // atomic(n) / mutex(): handles (ints) like channels, from the same id space.
+    static std::unordered_map<int, std::shared_ptr<std::atomic<long long>>> atomics;
+    static std::unordered_map<int, std::shared_ptr<std::mutex>> mutexes;
+
+    Value atomic_fn(std::vector<Value>& args) {
+        int id = nextChannelId++;
+        auto a = std::make_shared<std::atomic<long long>>(args.empty() ? 0 : toInt(args[0]));
+        std::lock_guard<std::mutex> lock(registryMutex);
+        atomics[id] = a;
+        return id;
+    }
+    Value mutex_fn(std::vector<Value>&) {
+        int id = nextChannelId++;
+        std::lock_guard<std::mutex> lock(registryMutex);
+        mutexes[id] = std::make_shared<std::mutex>();
+        return id;
+    }
+
+    bool isSyncHandle(int id) {
+        std::lock_guard<std::mutex> lock(registryMutex);
+        return atomics.count(id) || mutexes.count(id);
+    }
+
+    Value callSyncMethod(int id, const std::string& method, std::vector<Value>& args) {
+        std::shared_ptr<std::atomic<long long>> a;
+        std::shared_ptr<std::mutex> m;
+        {
+            std::lock_guard<std::mutex> lock(registryMutex);
+            if (atomics.count(id)) a = atomics[id];
+            if (mutexes.count(id)) m = mutexes[id];
+        }
+        auto arg = [&](size_t i) { return i < args.size() ? (long long)toInt(args[i]) : 0LL; };
+        if (a) {
+            if (method == "get") return Value(static_cast<int>(a->load()));
+            if (method == "set") { a->store(arg(0)); return Value(); }
+            if (method == "add") return Value(static_cast<int>(a->fetch_add(arg(0)) + arg(0)));
+            if (method == "sub") return Value(static_cast<int>(a->fetch_sub(arg(0)) - arg(0)));
+            if (method == "inc") return Value(static_cast<int>(a->fetch_add(1) + 1));
+            if (method == "dec") return Value(static_cast<int>(a->fetch_sub(1) - 1));
+            if (method == "cas" || method == "compare_and_swap") {
+                long long expected = arg(0);
+                return Value(a->compare_exchange_strong(expected, arg(1)));
+            }
+            throw std::runtime_error("Unknown atomic method: " + method);
+        }
+        if (m) {
+            if (method == "lock") { m->lock(); return Value(); }
+            if (method == "unlock") { m->unlock(); return Value(); }
+            if (method == "try_lock") return Value(m->try_lock());
+            throw std::runtime_error("Unknown mutex method: " + method);
+        }
+        throw std::runtime_error("Unknown handle method: " + method);
+    }
+
     void registerFunctions(std::unordered_map<std::string, Value>& globals) {
         globals["wait_all"] = NativeFunction{wait_all_fn, 0};
+        globals["atomic"] = NativeFunction{atomic_fn, -1};
+        globals["mutex"] = NativeFunction{mutex_fn, 0};
         globals["chan"] = NativeFunction{chan_fn, -1};
         globals["send"] = NativeFunction{send_fn, 2};
         globals["recv"] = NativeFunction{recv_fn, 1};
