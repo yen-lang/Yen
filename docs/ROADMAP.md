@@ -36,7 +36,7 @@ dispatch that works with generic methods, `super`, statics, properties,
 Done: **explicit generics**: `func first<T>(xs: [T]) -> T`, generic structs
 `struct Pair<A, B>` with methods, inferred or explicit type arguments.
 
-- Generic classes and enums (`enum Tree<T>`), trait bounds (`T: Display`)
+- Generic classes, trait bounds (`T: Display`); done: generic enums (`enum Tree<T>`)
 - **Trait bounds and dynamic dispatch**: `impl Display` statically, `dyn Display`
   through vtables
 

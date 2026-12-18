@@ -564,6 +564,7 @@ struct EnumStmt : Statement {
     std::vector<std::vector<std::string>> variantParams;
     // Optional parameter types, parallel to variantParams ("" = untyped)
     std::vector<std::vector<std::string>> variantParamTypes;
+    std::vector<std::string> typeParams;  // enum Either<L, R> { ... }
     EnumStmt(const std::string& n, const std::vector<std::string>& v) : name(n), values(v) {}
     DEFINE_ACCEPT();
 };

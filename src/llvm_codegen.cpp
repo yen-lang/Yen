@@ -249,6 +249,12 @@ public:
         std::vector<llvm::StructType*> variantTys;
         llvm::StructType* llty = nullptr;
         bool resolved = false;
+        // Generics, as for structs: `enum Either<L, R>` is a template and
+        // `Either<int, string>` an instantiation.
+        std::vector<std::string> typeParams;
+        bool generic = false;
+        std::string base;
+        std::map<std::string, Ty> typeArgs;
         int variantIndex(const std::string& v) const {
             for (size_t i = 0; i < variants.size(); ++i) if (variants[i] == v) return (int)i;
             return -1;
@@ -705,6 +711,108 @@ public:
         return name;
     }
 
+    // `Either` + [int, string] -> "Either<int, string>", laid out on first use.
+    std::string instantiateEnum(const std::string& baseName, const std::vector<Ty>& args) {
+        auto& g = enums[baseName];
+        if (args.size() != g.typeParams.size())
+            fail("`" + baseName + "` takes " + std::to_string(g.typeParams.size()) + " type argument(s), got " +
+                 std::to_string(args.size()));
+        std::string name = baseName + "<";
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (!args[i].known()) fail("cannot instantiate `" + baseName + "` with an unknown type");
+            name += (i ? ", " : "") + args[i].str();
+        }
+        name += ">";
+        if (enums.count(name)) return name;
+        EnumInfo ei;
+        ei.decl = g.decl;
+        ei.variants = g.variants;
+        ei.fieldNames = g.fieldNames;
+        ei.hasData = g.hasData;
+        ei.base = baseName;
+        for (size_t i = 0; i < args.size(); ++i) ei.typeArgs[g.typeParams[i]] = args[i];
+        if (ei.hasData) ei.llty = llvm::StructType::create(*ctx, "enum." + name);
+        auto& inst = enums[name];
+        inst = std::move(ei);
+        {
+            std::vector<llvm::Constant*> names;
+            for (auto& v : inst.variants) names.push_back(strConst(baseName + "." + v));
+            auto* at = llvm::ArrayType::get(ptrTy(), names.size());
+            inst.names = new llvm::GlobalVariable(*mod, at, true, llvm::GlobalValue::PrivateLinkage,
+                                                  llvm::ConstantArray::get(at, names), "enum." + name);
+        }
+        if (!inst.hasData) { inst.resolved = true; return name; }
+        TypeParamScope scope(typeParamStack, inst.typeArgs);
+        uint64_t maxSize = 0;
+        for (size_t v = 0; v < inst.variants.size(); ++v) {
+            std::vector<Ty> tys;
+            std::vector<llvm::Type*> fs;
+            for (size_t f = 0; f < inst.fieldNames[v].size(); ++f) {
+                const auto& types = inst.decl->variantParamTypes;
+                std::string ft = v < types.size() && f < types[v].size() ? types[v][f] : "";
+                if (ft.empty()) fail("generic enum `" + baseName + "`: field `" + inst.fieldNames[v][f] + "` needs a type");
+                Ty t = parseType(ft);
+                if (t.k == Ty::Enum && t.name == name)
+                    fail("type `" + name + "` contains itself by value; use an array field to make it indirect");
+                tys.push_back(t);
+                fs.push_back(llType(t));
+            }
+            inst.fieldTypes.push_back(tys);
+            auto* st = llvm::StructType::get(*ctx, fs);
+            inst.variantTys.push_back(st);
+            maxSize = std::max<uint64_t>(maxSize, mod->getDataLayout().getTypeAllocSize(st));
+        }
+        inst.llty->setBody({i64(), llvm::ArrayType::get(i64(), (maxSize + 7) / 8)});
+        inst.resolved = true;
+        return name;
+    }
+
+    // The printed name of an enum: the template's name for instantiations.
+    std::string enumDisplay(const std::string& name) {
+        auto it = enums.find(name);
+        return it != enums.end() && !it->second.base.empty() ? it->second.base : name;
+    }
+
+    // Which instantiation `Enum.Variant(args)` builds ("" if unknown and !forEmit).
+    std::string enumCtorName(const std::string& en, const std::string& variant, const CallExpr* c,
+                             const std::vector<Ty>& args, const Ty* hint, bool forEmit) {
+        auto& g = enums[en];
+        if (!g.generic) return en;
+        if (hint && hint->k == Ty::Enum && enums.count(hint->name) && enums[hint->name].base == en) return hint->name;
+        int idx = g.variantIndex(variant);
+        std::map<std::string, Ty> bound;
+        if (idx >= 0 && c) {
+            const auto& names = g.fieldNames[idx];
+            const auto& types = g.decl->variantParamTypes;
+            for (size_t i = 0; i < args.size(); ++i) {
+                std::string nm = i < c->argumentNames.size() ? c->argumentNames[i] : "";
+                size_t k = i;
+                if (!nm.empty()) {
+                    auto it = std::find(names.begin(), names.end(), nm);
+                    k = it == names.end() ? names.size() : (size_t)(it - names.begin());
+                }
+                if ((size_t)idx < types.size() && k < types[idx].size()) unifyAnn(types[idx][k], args[i], g.typeParams, bound);
+            }
+        }
+        std::vector<Ty> targs;
+        for (auto& tp : g.typeParams) {
+            auto b2 = bound.find(tp);
+            if (b2 == bound.end()) {
+                if (!forEmit) return "";
+                fail("cannot infer the type parameter `" + tp + "` of `" + en + "." + variant +
+                     "`; annotate the variable (e.g. `let x: " + en + "<int> = ...`)");
+            }
+            targs.push_back(b2->second);
+        }
+        return instantiateEnum(en, targs);
+    }
+
+    // The enum a variant pattern refers to, given the matched value's type.
+    std::string patternEnum(const std::string& written, const Ty& subj) {
+        if (subj.k == Ty::Enum && enums.count(subj.name) && enums[subj.name].base == written) return subj.name;
+        return written;
+    }
+
     // Binds type parameters by matching an annotation against a concrete type.
     void unifyAnn(const std::string& annIn, const Ty& t, const std::vector<std::string>& tps,
                   std::map<std::string, Ty>& out) {
@@ -734,6 +842,18 @@ public:
             for (size_t i = 0; !rest.empty() && i < t.elems.size(); ++i) {
                 auto [a, r] = splitTop(rest, ',');
                 unifyAnn(a, t.elems[i], tps, out);
+                rest = r;
+            }
+            return;
+        }
+        if (auto lt = ann.find('<'); lt != std::string::npos && ann.back() == '>' && t.k == Ty::Enum) {
+            auto& ei = enums[t.name];
+            if (ei.base != ann.substr(0, lt)) return;
+            std::string rest = ann.substr(lt + 1, ann.size() - lt - 2);
+            auto& g = enums[ei.base];
+            for (size_t i = 0; !rest.empty() && i < g.typeParams.size(); ++i) {
+                auto [a, r] = splitTop(rest, ',');
+                unifyAnn(a, ei.typeArgs[g.typeParams[i]], tps, out);
                 rest = r;
             }
             return;
@@ -885,7 +1005,10 @@ public:
         if (auto lt = s.find('<'); lt != std::string::npos && s.back() == '>') {
             std::string baseName = s.substr(0, lt);
             auto g = structs.find(baseName);
-            if (g == structs.end() || !g->second.generic) fail("`" + baseName + "` is not a generic type");
+            auto ge = enums.find(baseName);
+            bool isStruct = g != structs.end() && g->second.generic;
+            bool isEnum = ge != enums.end() && ge->second.generic;
+            if (!isStruct && !isEnum) fail("`" + baseName + "` is not a generic type");
             std::vector<Ty> args;
             std::string rest = s.substr(lt + 1, s.size() - lt - 2);
             while (!rest.empty()) {
@@ -893,11 +1016,14 @@ public:
                 args.push_back(parseType(a));
                 rest = r;
             }
+            if (isEnum) return Ty::enumT(instantiateEnum(baseName, args));
             return Ty::structT(instantiateStruct(baseName, args));
         }
         if (structs.count(s) && structs[s].generic)
             fail("generic struct `" + s + "` needs type arguments (e.g. `" + s + "<int>`)");
         if (structs.count(s)) return Ty::structT(s);
+        if (enums.count(s) && enums[s].generic)
+            fail("generic enum `" + s + "` needs type arguments (e.g. `" + s + "<int>`)");
         if (enums.count(s)) return Ty::enumT(s);
         if (classes.count(s)) return Ty::classT(s);
         fail("unknown type `" + s + "`");
@@ -1654,7 +1780,9 @@ public:
                 ei.fieldNames.push_back(i < en->variantParams.size() ? en->variantParams[i] : std::vector<std::string>{});
                 if (!ei.fieldNames.back().empty()) ei.hasData = true;
             }
-            if (ei.hasData) ei.llty = llvm::StructType::create(*ctx, "enum." + en->name);
+            ei.typeParams = en->typeParams;
+            ei.generic = !en->typeParams.empty();
+            if (ei.hasData && !ei.generic) ei.llty = llvm::StructType::create(*ctx, "enum." + en->name);
             enums[en->name] = ei;
         } else if (auto* ex = dynamic_cast<const ExternBlock*>(s)) {
             pendingExterns.push_back(ex);
@@ -1867,7 +1995,7 @@ public:
         }
         // Variant field types of enums with data.
         for (auto& [name, ei] : enums) {
-            if (!ei.hasData) continue;
+            if (!ei.hasData || ei.generic) continue;
             curLine = ei.decl->location.line;
             for (size_t v = 0; v < ei.variants.size(); ++v) {
                 std::vector<Ty> tys;
@@ -1926,7 +2054,7 @@ public:
             visiting.erase(n);
         };
         for (auto& [name, si] : structs) if (!si.generic && si.base.empty()) resolve(name);
-        for (auto& [name, ei] : enums) if (ei.hasData) resolve(name);
+        for (auto& [name, ei] : enums) if (ei.hasData && !ei.generic) resolve(name);
 
         // impl blocks: attach methods (and trait defaults) to structs.
         prepareClasses();
@@ -1968,6 +2096,7 @@ public:
 
         // Enum name tables for printing.
         for (auto& [name, ei] : enums) {
+            if (ei.generic) continue;
             std::vector<llvm::Constant*> names;
             for (auto& v : ei.variants) {
                 names.push_back(strConst(name + "." + v));  // immortal YEN strings
@@ -2454,7 +2583,10 @@ public:
         if (auto* sl = dynamic_cast<const SliceExpr*>(e)) return inferExpr(sl->object.get(), env);
         if (auto* g = dynamic_cast<const GetExpr*>(e)) {
             if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
-                if (enums.count(ov->name) && !lookupEnv(env, ov->name).known()) return Ty::enumT(ov->name);
+                if (enums.count(ov->name) && !lookupEnv(env, ov->name).known()) {
+                    std::string en = enumCtorName(ov->name, g->name, nullptr, {}, nullptr, false);
+                    return en.empty() ? Ty::unknown() : Ty::enumT(en);
+                }
             }
             Ty o = inferExpr(g->object.get(), env);
             if (o.k == Ty::Tuple) {
@@ -2530,7 +2662,10 @@ public:
             std::vector<Ty> args;
             for (auto& a : c->arguments) args.push_back(inferExpr(a.get(), env));
             if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
-                if (enums.count(ov->name) && !lookupEnv(env, ov->name).known()) return Ty::enumT(ov->name);
+                if (enums.count(ov->name) && !lookupEnv(env, ov->name).known()) {
+                    std::string en = enumCtorName(ov->name, g->name, c, args, nullptr, false);
+                    return en.empty() ? Ty::unknown() : Ty::enumT(en);
+                }
             }
             // Static method: Type.method()
             if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
@@ -2771,7 +2906,7 @@ public:
             if (subj.k == Ty::Result && vp->variant == "Err") return {*subj.err};
             return {};
         }
-        auto it = enums.find(vp->enumName);
+        auto it = enums.find(patternEnum(vp->enumName, subj));
         if (it == enums.end() || !it->second.hasData) return {};
         int idx = it->second.variantIndex(vp->variant);
         if (idx < 0 || idx >= (int)it->second.fieldTypes.size()) return {};
@@ -3827,7 +3962,7 @@ public:
             sw->addCase(llvm::cast<llvm::ConstantInt>(ci64((int64_t)i)), bb);
             b->SetInsertPoint(bb);
             TV str = branchStr([&] {
-                TV r = lit(v.t.name + "." + ei.variants[i]);
+                TV r = lit(enumDisplay(v.t.name) + "." + ei.variants[i]);
                 auto fields = enumFields(v, (int)i);
                 if (!fields.empty()) {
                     r = cat(r, lit("("));
@@ -4209,7 +4344,7 @@ public:
             if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
                 VarRef dummy;
                 if (enums.count(ov->name) && !lookupVar(ov->name, dummy))
-                    return emitEnumCtor(ov->name, g->name, nullptr);
+                    return emitEnumCtor(ov->name, g->name, nullptr, hint);
                 if (classes.count(ov->name) && !lookupVar(ov->name, dummy)) {
                     VarRef st;
                     if (!lookupVar(ov->name + "." + g->name, st))
@@ -4724,7 +4859,16 @@ public:
         return out;
     }
 
-    TV emitEnumCtor(const std::string& en, const std::string& variant, const CallExpr* c) {
+    TV emitEnumCtor(const std::string& enIn, const std::string& variant, const CallExpr* c, const Ty* hint = nullptr) {
+        std::string en = enIn;
+        if (enums[en].generic) {
+            std::vector<Ty> argTys;
+            if (c) {
+                Env env = envFromCurrent();
+                for (auto& a : c->arguments) argTys.push_back(inferExpr(a.get(), env));
+            }
+            en = enumCtorName(en, variant, c, argTys, hint, true);
+        }
         auto& ei = enums[en];
         int idx = ei.variantIndex(variant);
         if (idx < 0) fail("enum `" + en + "` has no variant `" + variant + "`");
@@ -5341,7 +5485,7 @@ public:
             if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
                 VarRef dummy;
                 if (enums.count(ov->name) && !lookupVar(ov->name, dummy))
-                    return emitEnumCtor(ov->name, g->name, c);
+                    return emitEnumCtor(ov->name, g->name, c, hint);
                 if (classes.count(ov->name) && !lookupVar(ov->name, dummy)) {
                     auto& ci = classes[ov->name];
                     auto sm = ci.statics.find(g->name);
@@ -6889,10 +7033,11 @@ public:
                 if (v == "Some" || v == "Ok") fields.push_back(payload(subj));
                 else if (v == "Err") fields.push_back(errPayload(subj));
             } else {
-                if (subj.t.k != Ty::Enum || subj.t.name != vp->enumName)
+                std::string en = patternEnum(vp->enumName, subj.t);
+                if (subj.t.k != Ty::Enum || subj.t.name != en)
                     fail("pattern `" + vp->enumName + "." + vp->variant + "` does not match a value of type `" +
                          subj.t.str() + "`");
-                auto& ei = enums[vp->enumName];
+                auto& ei = enums[en];
                 int idx = ei.variantIndex(vp->variant);
                 if (idx < 0) fail("enum `" + vp->enumName + "` has no variant `" + vp->variant + "`");
                 condOrFail(b->CreateICmpEQ(enumTag(subj), ci64(idx)), failBB);
@@ -6947,7 +7092,7 @@ public:
         if (t.k == Ty::Option) required = {"Some", "None"};
         else if (t.k == Ty::Result) required = {"Ok", "Err"};
         else if (t.k == Ty::Bool) required = {"true", "false"};
-        else if (t.k == Ty::Enum) { required = enums[t.name].variants; prefix = t.name + "."; }
+        else if (t.k == Ty::Enum) { required = enums[t.name].variants; prefix = enumDisplay(t.name) + "."; }
         else return;
         std::set<std::string> covered;
         for (auto& arm : m->arms)

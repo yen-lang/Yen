@@ -1,0 +1,50 @@
+enum Either<L, R> {
+    Left(value: L),
+    Right(value: R),
+}
+
+enum Tree<T> {
+    Leaf,
+    Node(value: T, children: [Tree<T>]),
+}
+
+func parse_num(s: string) -> Either<string, int> {
+    if (str_is_numeric(s)) {
+        return Either.Right(int(s));
+    }
+    return Either.Left("not a number: " + s);
+}
+
+func describe(e: Either<string, int>) -> string {
+    match (e) {
+        Either.Left(msg) => { return "error(" + msg + ")"; }
+        Either.Right(n) => { return "value(" + str(n * 2) + ")"; }
+    }
+}
+
+func sum_tree(t: Tree<int>) -> int {
+    match (t) {
+        Tree.Leaf => { return 0; }
+        Tree.Node(v, kids) => {
+            var total = v;
+            for k in kids { total += sum_tree(k); }
+            return total;
+        }
+    }
+}
+
+print describe(parse_num("21"));
+print describe(parse_num("abc"));
+print parse_num("5");
+
+let leaf: Tree<int> = Tree.Leaf;
+let t = Tree.Node(1, [Tree.Node(2, [leaf]), Tree.Node(3, [])]);
+print sum_tree(t);
+
+let words: Tree<string> = Tree.Node("root", [Tree.Node("kid", [])]);
+match (words) {
+    Tree.Node(w, ks) => { print w + " has " + str(len(ks)) + " child"; }
+    Tree.Leaf => { print "empty"; }
+}
+let eithers: [Either<int, string>] = [Either.Left(1), Either.Right("x")];
+print len(eithers);

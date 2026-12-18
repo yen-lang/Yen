@@ -370,8 +370,23 @@ let names: Stack<string> = Stack([]); // or from the annotation
 print largest([3, 9, 2]);            // 9
 ```
 
-`yenc` compiles each instantiation (`Stack<int>`, `Stack<string>`) to its
-own native type, like C++ templates and Rust generics.
+Enums can be generic too:
+
+```yen
+enum Either<L, R> { Left(value: L), Right(value: R) }
+enum Tree<T> { Leaf, Node(value: T, children: [Tree<T>]) }
+
+func parse_num(s: string) -> Either<string, int> {
+    if (str_is_numeric(s)) { return Either.Right(int(s)); }
+    return Either.Left("not a number: " + s);
+}
+
+let t = Tree.Node(1, [Tree.Node(2, []), Tree.Node(3, [])]);   // Tree<int>
+let leaf: Tree<int> = Tree.Leaf;                               // from the annotation
+```
+
+`yenc` compiles each instantiation (`Stack<int>`, `Stack<string>`,
+`Tree<int>`) to its own native type, like C++ templates and Rust generics.
 
 ## JSON
 

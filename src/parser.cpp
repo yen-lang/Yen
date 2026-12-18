@@ -841,6 +841,7 @@ std::unique_ptr<Statement> Parser::externBlock() {
 std::unique_ptr<Statement> Parser::enumStatement() {
     consume(TokenType::Identifier, "Expected enum name.");
     std::string enumName = tokens[current - 1].lexeme;
+    std::vector<std::string> typeParams = parseTypeParams();
 
     consume(TokenType::LBrace, "Expected '{' after enum name.");
 
@@ -870,6 +871,7 @@ std::unique_ptr<Statement> Parser::enumStatement() {
 
     consume(TokenType::RBrace, "Expected '}' after enum values.");
     auto stmt = std::make_unique<EnumStmt>(enumName, values);
+    stmt->typeParams = typeParams;
     stmt->variantParams = std::move(variantParams);
     stmt->variantParamTypes = std::move(variantParamTypes);
     return stmt;

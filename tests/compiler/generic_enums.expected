@@ -1,0 +1,6 @@
+value(42)
+error(not a number: abc)
+Either.Right(5)
+6
+root has 1 child
+2

@@ -1,0 +1,5 @@
+enum Either<L, R> { Left(value: L), Right(value: R) }
+let e: Either<int, string> = Either.Left(1);
+match (e) {
+    Either.Left(n) => { print n; }
+}
