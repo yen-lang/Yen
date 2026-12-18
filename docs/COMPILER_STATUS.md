@@ -40,6 +40,13 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Enums with data (tagged unions), nested patterns, guards, struct patterns,
   and exhaustiveness checking for enums, `Option`, `Result` and `bool`
 - String-keyed maps `{string: V}` (insertion ordered)
+- Tuples `(a, b)` with `t.0` access, tuple types `(int, string)`, multiple
+  return values, `let (a, b) = ...`, `let [a, b] = array`, `for (i, x) in
+  enumerate(xs)`, `zip`, and `for (key, value) in map`
+- `throw`, `try`/`catch`/`finally`, multi-catch `catch (A | B as e)` and
+  `try`/`finally` (see "Errors" below)
+- Types of empty literals inferred from later uses: `var xs = []; xs.push(1);`
+  makes `xs` an `[int]`; also `m[k] = v`, `m.set(k, v)` and `x = Some(...)`
 - Classes: inheritance, dynamic dispatch, `super`, statics, properties,
   `priv`, abstract methods, data classes, operator overloading, `is`, `clone`
 - Integer overflow checks (`-O0`/`--overflow-checks`), `checked_*`/`wrapping_*`
@@ -49,6 +56,21 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - `extern "C"` calls, `export` functions, library objects (`-c`), LLVM IR output
 - `import` of other `.yen` files
 - Panics with source lines (exit code 101)
+
+## Errors
+
+`throw` raises a string. Errors propagate like in Swift: a function that can
+let an error escape (found by a whole-program analysis) returns normally with
+a thread-local error set, and each caller tests it after the call. Functions
+that never throw pay nothing. On the way out, temporaries and variables are
+released and `finally` blocks and `defer`s run, so error paths do not leak.
+
+Inside a `try` block, or in a function that may throw, runtime errors become
+catchable errors: index out of bounds, division by zero, integer overflow
+(with checks on), `unwrap`/`expect` failures, `panic(...)`, failed `int(s)` /
+`float(s)` conversions and missing map keys. Anywhere else they are panics
+(exit code 101), as in Rust. An error that escapes a closure, or reaches the
+top level, is a panic that reports the line of the `throw`.
 
 ## Known differences from the interpreter
 
@@ -65,6 +87,12 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
   interpreter.
 - `None` prints as `None` in `yenc` and as `null` in the interpreter.
 - Maps iterate in insertion order in `yenc`; the interpreter's order is unspecified.
+- Tuples print as `(1, a)` in `yenc` and as lists (`[1, a]`) in the interpreter,
+  where they are lists at run time.
+- Runtime error messages caught by `catch` are worded differently
+  (`attempt to divide by zero` in `yenc`, `Division by zero.` in the interpreter).
+  A runtime error in a function that cannot throw is a panic in `yenc` even
+  inside a caller's `try`; the interpreter catches it.
 - The function form `find(xs, f)` returns an `Option` in `yenc` but the bare
   item (or null) in the interpreter. The method form `xs.find(f)` returns an
   `Option` in both.
@@ -75,8 +103,8 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 
 ## Not supported yet
 
-`try`/`catch`, `go`, tuples, spread, destructuring, mixed-type maps, `lazy`
-class fields, and most interpreter-only modules. `yenc` stops with an explicit
+`go`, spread, object destructuring (`let {a, b} = obj`), mixed-type maps,
+`lazy` class fields, and most interpreter-only modules. `yenc` stops with an explicit
 error naming the feature. See [ROADMAP.md](ROADMAP.md).
 
 ## Testing

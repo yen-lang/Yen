@@ -37,8 +37,11 @@ dispatch that works with generic methods, `super`, statics, properties,
   generic structs `struct Pair<A, B>`
 - **Trait bounds and dynamic dispatch**: `impl Display` statically, `dyn Display`
   through vtables
-- **Tuples** (`zip`, `enumerate`, multiple return values) and destructuring
-- Lower `try`/`catch` onto `Result` so existing interpreter code compiles
+
+Done: **tuples** (`(a, b)`, `t.0`, `(int, string)` types, multiple return
+values, `zip`/`enumerate`, `for (k, v) in map`) and **destructuring**;
+**`throw`/`try`/`catch`/`finally`** with Swift-style zero-cost propagation
+for non-throwing code; **inference from later uses** for `[]`, `{}`, `None`.
 
 ## Phase 3: memory safety without a GC
 

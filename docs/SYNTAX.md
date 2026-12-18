@@ -341,6 +341,49 @@ match (shape) {
 }
 ```
 
+## Tuples and Destructuring
+
+A tuple groups a fixed number of values of different types:
+
+```yen
+func divmod(a: int, b: int) -> (int, int) {
+    return (a / b, a % b);
+}
+
+let (q, r) = divmod(17, 5);        // destructuring
+let person = ("Ana", 31);
+print person.0;                    // Ana
+let [x, y, z] = [10, 20, 30];      // arrays destructure too
+let (_, rest) = divmod(9, 4);      // `_` skips a value
+
+for (i, name) in enumerate(["a", "b"]) { print "${i}: ${name}"; }
+for (k, v) in zip(keys, values) { print k + "=" + str(v); }
+for (name, age) in ages { print name + " is " + str(age); }   // maps
+```
+
+## Errors: throw, try, catch, finally
+
+```yen
+func parse_age(s: string) -> int {
+    let n = int(s);                 // a bad string raises an error here
+    if (n < 0) { throw "ValueError: negative age"; }
+    return n;
+}
+
+try {
+    print parse_age("-4");
+} catch (ValueError | TypeError as e) {   // matches by name in the message
+    print "bad input: " + e;
+} finally {
+    print "always runs";
+}
+
+try { risky(); } finally { cleanup(); }   // no catch: the error keeps going
+```
+
+With `yenc`, functions that cannot throw cost nothing, and error paths
+release memory and run `finally`/`defer` blocks.
+
 ## Higher-Order Methods
 
 ```yen

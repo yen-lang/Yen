@@ -155,6 +155,16 @@ std::string Parser::parseTypeName() {
         consume(TokenType::RBrace, "Expected '}' after map type.");
         return "{" + key + ": " + value + "}";
     }
+    // Tuple type: (T, U, ...)
+    if (match(TokenType::LParen)) {
+        std::string t = "(";
+        do {
+            if (t.size() > 1) t += ", ";
+            t += parseTypeName();
+        } while (match(TokenType::Comma));
+        consume(TokenType::RParen, "Expected ')' after tuple type.");
+        return t + ")";
+    }
     // Option<T>, Result<T, E>
     if (match(TokenType::Option)) {
         consume(TokenType::Less, "Expected '<' after Option.");
@@ -462,14 +472,18 @@ std::unique_ptr<Statement> Parser::assignStatement() {
 // ============================================================================
 
 std::unique_ptr<Statement> Parser::letStatement(bool isMutable) {
-    // Destructuring let: let [a, b, c] = expr;
-    if (match(TokenType::LBracket)) {
+    // Destructuring let: let [a, b, c] = expr;  or  let (a, b) = tuple;
+    if (check(TokenType::LBracket) || check(TokenType::LParen)) {
+        bool paren = match(TokenType::LParen);
+        if (!paren) advance();
         std::vector<std::string> names;
         do {
+            if (match(TokenType::Underscore)) { names.push_back("_"); continue; }
             consume(TokenType::Identifier, "Expected variable name in destructuring.");
             names.push_back(tokens[current - 1].lexeme);
         } while (match(TokenType::Comma));
-        consume(TokenType::RBracket, "Expected ']' after destructuring names.");
+        consume(paren ? TokenType::RParen : TokenType::RBracket,
+                paren ? "Expected ')' after destructuring names." : "Expected ']' after destructuring names.");
         consume(TokenType::Assign, "Expected '=' after destructuring pattern.");
         auto initializer = expression();
         consume(TokenType::Semicolon, "Expected ';' after destructuring declaration.");
@@ -547,8 +561,8 @@ std::unique_ptr<Statement> Parser::blockStatement() {
 }
 
 std::unique_ptr<Statement> Parser::forStatement() {
-    // Check for destructuring: for [a, b] in expr { ... }
-    if (check(TokenType::LBracket)) {
+    // Check for destructuring: for [a, b] in expr { ... }  /  for (a, b) in ...
+    if (check(TokenType::LBracket) || check(TokenType::LParen)) {
         return forDestructureStatement();
     }
 
@@ -562,13 +576,15 @@ std::unique_ptr<Statement> Parser::forStatement() {
 }
 
 std::unique_ptr<Statement> Parser::forDestructureStatement() {
-    consume(TokenType::LBracket, "Expected '[' for destructuring in for loop.");
+    bool paren = match(TokenType::LParen);
+    if (!paren) consume(TokenType::LBracket, "Expected '[' for destructuring in for loop.");
     std::vector<std::string> vars;
     do {
+        if (match(TokenType::Underscore)) { vars.push_back("_"); continue; }
         consume(TokenType::Identifier, "Expected variable name in for destructuring.");
         vars.push_back(tokens[current - 1].lexeme);
     } while (match(TokenType::Comma));
-    consume(TokenType::RBracket, "Expected ']' after destructuring variables.");
+    consume(paren ? TokenType::RParen : TokenType::RBracket, "Expected closing bracket after destructuring variables.");
     consume(TokenType::In, "Expected 'in' after destructuring pattern.");
     auto iterable = expression();
     consume(TokenType::LBrace, "Expected '{' to start for loop body.");
@@ -1194,7 +1210,14 @@ std::unique_ptr<Statement> Parser::tryCatchStatement() {
     consume(TokenType::LBrace, "Expected '{' after 'try'.");
     auto tryBlock = blockStatement();
 
-    consume(TokenType::Catch, "Expected 'catch' after try block.");
+    // try { ... } finally { ... }: no handler, errors keep propagating.
+    if (match(TokenType::Finally)) {
+        consume(TokenType::LBrace, "Expected '{' after 'finally'.");
+        auto fin = blockStatement();
+        return std::make_unique<TryCatchStmt>(std::move(tryBlock), "", nullptr, std::move(fin));
+    }
+
+    consume(TokenType::Catch, "Expected 'catch' or 'finally' after try block.");
     consume(TokenType::LParen, "Expected '(' after 'catch'.");
     consume(TokenType::Identifier, "Expected identifier in catch clause.");
     std::string firstIdent = tokens[current - 1].lexeme;
@@ -1618,8 +1641,11 @@ std::unique_ptr<Expression> Parser::primary() {
         return lambdaExpr;
     }
 
-    // Number literals with isInteger flag
-    if (match(TokenType::Int)) {
+    // Number literals with isInteger flag. The type keywords `int` and
+    // `float` share these token types: they fall through to identifiers.
+    bool typeKeyword = (check(TokenType::Int) && peek().lexeme == "int") ||
+                       (check(TokenType::Float) && peek().lexeme == "float");
+    if (!typeKeyword && match(TokenType::Int)) {
         std::string numStr = tokens[current - 1].lexeme;
         double value;
         if (numStr.size() > 2 && numStr[0] == '0' && numStr[1] == 'b') {
@@ -1634,7 +1660,7 @@ std::unique_ptr<Expression> Parser::primary() {
         auto numExpr = std::make_unique<NumberExpr>(value, true);
         return finishAccessAndCall(std::move(numExpr));
     }
-    if (match(TokenType::Float)) {
+    if (!typeKeyword && match(TokenType::Float)) {
         std::string numStr = tokens[current - 1].lexeme;
         auto numExpr = std::make_unique<NumberExpr>(std::stod(numStr), false);
         return finishAccessAndCall(std::move(numExpr));
@@ -1705,9 +1731,21 @@ std::unique_ptr<Expression> Parser::primary() {
         return finishAccessAndCall(std::move(expr));
     }
 
-    // Parenthesized expression
+    // Parenthesized expression, or a tuple: (a, b)
     if (match(TokenType::LParen)) {
         auto expr = expression();
+        if (match(TokenType::Comma)) {
+            std::vector<std::unique_ptr<Expression>> elems;
+            elems.push_back(std::move(expr));
+            if (!check(TokenType::RParen)) {
+                do {
+                    if (check(TokenType::RParen)) break;  // trailing comma
+                    elems.push_back(expression());
+                } while (match(TokenType::Comma));
+            }
+            consume(TokenType::RParen, "Expected ')' after tuple elements.");
+            return finishAccessAndCall(std::make_unique<TupleExpr>(std::move(elems)));
+        }
         consume(TokenType::RParen, "Expected ')' after expression.");
         return finishAccessAndCall(std::move(expr));
     }
@@ -1841,6 +1879,10 @@ std::unique_ptr<Expression> Parser::finishAccessAndCall(std::unique_ptr<Expressi
             auto field = previous().lexeme;
             expr = std::make_unique<OptionalGetExpr>(std::move(expr), field);
         } else if (match(TokenType::Dot)) {
+            if (match(TokenType::Int)) {  // tuple element: t.0
+                expr = std::make_unique<GetExpr>(std::move(expr), previous().lexeme);
+                continue;
+            }
             consume(TokenType::Identifier, "Expected property name after '.'.");
             auto field = previous().lexeme;
             expr = std::make_unique<GetExpr>(std::move(expr), field);

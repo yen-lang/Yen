@@ -677,6 +677,61 @@ int8_t yen_write_file(const char* path, const char* data, int8_t append) {
     fclose(f);
     return ok;
 }
+
+/* ---- errors (throw / catch) ----
+ * The pending error of the current thread: a +1 YEN string, or NULL.
+ * Generated code tests it after calls to functions that may throw. */
+_Thread_local void* yen_err = 0;
+_Thread_local int64_t yen_err_line = 0;
+
+static void yen_raise_c(const char* msg) {
+    if (yen_err) yen_release_str(yen_err);
+    yen_err = yen_str_from_c(msg);
+}
+
+char* yen_bounds_msg(int64_t index, int64_t len) {
+    char buf[160];
+    snprintf(buf, sizeof buf, "index out of bounds: the len is %lld but the index is %lld",
+             (long long)len, (long long)index);
+    return yen_str_from_c(buf);
+}
+
+int64_t yen_str_to_i64_e(const char* s) {
+    char* end;
+    while (isspace((unsigned char)*s)) s++;
+    long long v = strtoll(s, &end, 10);
+    if (end == s) {
+        char buf[256];
+        snprintf(buf, sizeof buf, "cannot convert string '%.200s' to int", s);
+        yen_raise_c(buf);
+        return 0;
+    }
+    return (int64_t)v;
+}
+
+double yen_str_to_f64_e(const char* s) {
+    char* end;
+    double v = strtod(s, &end);
+    if (end == s) {
+        char buf[256];
+        snprintf(buf, sizeof buf, "cannot convert string '%.200s' to float", s);
+        yen_raise_c(buf);
+        return 0;
+    }
+    return v;
+}
+
+/* Like yen_map_get_or_panic, but raises a catchable error (and returns
+ * NULL, which the caller never dereferences). */
+void* yen_map_get_e(YenMap* m, const char* k) {
+    void* p = yen_map_get(m, k);
+    if (!p) {
+        char buf[300];
+        snprintf(buf, sizeof buf, "key not found: \"%.250s\"", k);
+        yen_raise_c(buf);
+    }
+    return p;
+}
 )YENRT";
 
 #endif // YEN_RUNTIME_H

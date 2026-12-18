@@ -358,6 +358,13 @@ struct NullCoalesceExpr : Expression {
     void accept(Visitor& v) override { /* handled directly in interpreter */ }
 };
 
+// Tuple literal: (a, b, c). Fixed size, each element with its own type.
+struct TupleExpr : Expression {
+    std::vector<std::unique_ptr<Expression>> elements;
+    explicit TupleExpr(std::vector<std::unique_ptr<Expression>> e) : elements(std::move(e)) {}
+    void accept(Visitor& v) override { /* handled directly */ }
+};
+
 // Spread expression: ...expr (used in list literals and function calls)
 struct SpreadExpr : Expression {
     std::unique_ptr<Expression> expression;

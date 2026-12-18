@@ -65,7 +65,7 @@ namespace yen {
 struct ClosureInfo;
 
 struct Ty {
-    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class };
+    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple };
     K k = Unknown;
     int bits = 64;
     bool sign = true;
@@ -74,6 +74,7 @@ struct Ty {
     std::shared_ptr<Ty> err;            // Result error type
     std::shared_ptr<ClosureInfo> clo;   // Closure: lambda + captured variable types
     const FunctionStmt* fn = nullptr;   // FnRef: a named function used as a value
+    std::vector<Ty> elems;              // Tuple element types
 
     static Ty unknown() { return Ty(); }
     static Ty voidT() { Ty t; t.k = Void; return t; }
@@ -91,6 +92,7 @@ struct Ty {
     static Ty mapT(const Ty& v) { Ty t; t.k = Map; t.elem = std::make_shared<Ty>(v); return t; }
     static Ty fnRefT(const FunctionStmt* f) { Ty t; t.k = FnRef; t.fn = f; return t; }
     static Ty classT(const std::string& n) { Ty t; t.k = Class; t.name = n; return t; }
+    static Ty tupleT(std::vector<Ty> es) { Ty t; t.k = Tuple; t.elems = std::move(es); return t; }
 
     bool known() const;
     bool isInt() const { return k == Int; }
@@ -119,6 +121,9 @@ bool Ty::known() const {
         case Closure:
             for (auto& t : clo->types) if (!t.known()) return false;
             return true;
+        case Tuple:
+            for (auto& t : elems) if (!t.known()) return false;
+            return true;
         default: return true;
     }
 }
@@ -133,6 +138,7 @@ bool Ty::operator==(const Ty& o) const {
         case Result: return *elem == *o.elem && *err == *o.err;
         case Closure: return clo->lam == o.clo->lam && clo->types == o.clo->types;
         case FnRef: return fn == o.fn;
+        case Tuple: return elems == o.elems;
         default: return true;
     }
 }
@@ -163,6 +169,11 @@ std::string Ty::str() const {
             return r;
         }
         case FnRef: return "fn " + fn->name;
+        case Tuple: {
+            std::string r = "(";
+            for (size_t i = 0; i < elems.size(); ++i) r += (i ? ", " : "") + elems[i].str();
+            return r + ")";
+        }
     }
     return "?";
 }
@@ -234,7 +245,7 @@ public:
         }
     };
     struct ExternFn { llvm::Function* fn; std::vector<Ty> params; Ty ret; bool vararg; };
-    struct FnInstance { llvm::Function* fn; std::vector<Ty> params; Ty ret; bool hasThis; };
+    struct FnInstance { llvm::Function* fn; std::vector<Ty> params; Ty ret; bool hasThis; bool throws = false; };
 
     std::map<std::string, const FunctionStmt*> functions;
     std::set<const FunctionStmt*> exported;
@@ -309,6 +320,11 @@ public:
         llvm::Value* thisPtr = nullptr;
         bool isMain = false;
         std::string displayName;
+        // Error handling (Swift-style): a throwing function returns normally
+        // with the thread-local `yen_err` set; callers test it after the call.
+        bool throws = false;
+        struct TryCtx { llvm::BasicBlock* catchBB; size_t depth; size_t tempMark; llvm::Value* errSlot; };
+        std::vector<TryCtx> tries;
     };
     FnCtx* cur = nullptr;
 
@@ -579,6 +595,11 @@ public:
             }
             case Ty::FnRef: return llvm::StructType::get(*ctx, {});
             case Ty::Class: return ptrTy();
+            case Ty::Tuple: {
+                std::vector<llvm::Type*> es;
+                for (auto& e : t.elems) es.push_back(llType(e));
+                return llvm::StructType::get(*ctx, es);
+            }
             case Ty::Struct: {
                 auto& si = structInfo(t.name);
                 return si.llty;
@@ -589,6 +610,15 @@ public:
     }
 
     uint64_t sizeOf(const Ty& t) { return mod->getDataLayout().getTypeAllocSize(llType(t)); }
+
+    size_t tupleIndex(const Ty& t, const std::string& field) {
+        if (field.empty() || !std::isdigit((unsigned char)field[0]))
+            fail("tuples have no field `" + field + "`; use `.0`, `.1`, ...");
+        size_t i = std::stoul(field);
+        if (i >= t.elems.size())
+            fail("tuple index " + field + " is out of range for `" + t.str() + "`");
+        return i;
+    }
 
     StructInfo& structInfo(const std::string& name) {
         auto it = structs.find(name);
@@ -601,8 +631,8 @@ public:
         int depth = 0;
         for (size_t i = 0; i < s.size(); ++i) {
             char c = s[i];
-            if (c == '<' || c == '[' || c == '{') depth++;
-            else if (c == '>' || c == ']' || c == '}') depth--;
+            if (c == '<' || c == '[' || c == '{' || c == '(') depth++;
+            else if (c == '>' || c == ']' || c == '}' || c == ')') depth--;
             else if (c == sep && depth == 0) {
                 std::string a = s.substr(0, i), b = s.substr(i + 1);
                 while (!b.empty() && b[0] == ' ') b.erase(0, 1);
@@ -613,6 +643,17 @@ public:
     }
 
     Ty parseType(const std::string& s) {
+        if (s.size() >= 2 && s.front() == '(' && s.back() == ')') {
+            std::vector<Ty> es;
+            std::string rest = s.substr(1, s.size() - 2);
+            while (!rest.empty()) {
+                auto [a, r] = splitTop(rest, ',');
+                es.push_back(parseType(a));
+                rest = r;
+            }
+            if (es.size() < 2) fail("a tuple type needs at least two elements: `" + s + "`");
+            return Ty::tupleT(es);
+        }
         if (s.size() >= 2 && s.front() == '[' && s.back() == ']')
             return Ty::arrayT(parseType(s.substr(1, s.size() - 2)));
         if (s.size() >= 2 && s.front() == '{' && s.back() == '}') {
@@ -700,8 +741,137 @@ public:
     void panicWith(const std::function<TV()>& build) {
         size_t mark = cur->temps.size();
         TV msg = build();
-        emitPanic(msg.v);
+        if (catchable()) raise(msg);
+        else emitPanic(msg.v);
         cur->temps.resize(mark);
+    }
+
+    // ======================================================================
+    // ERRORS (throw / try / catch)
+    //
+    // `throw` stores a +1 string in the thread-local `yen_err` and jumps to
+    // the innermost `catch` of the function, or returns early from a
+    // throwing function (callers test `yen_err` after each call), releasing
+    // temporaries and variables like `return` does. Inside a `try` block or
+    // a throwing function, runtime errors (bounds, division by zero,
+    // overflow, unwrap, failed conversions, missing keys) are raised the
+    // same way; elsewhere they are panics.
+    // ======================================================================
+    llvm::GlobalVariable* errGlobal = nullptr;
+    llvm::GlobalVariable* errGV() {
+        if (!errGlobal) {
+            errGlobal = new llvm::GlobalVariable(*mod, ptrTy(), false, llvm::GlobalValue::ExternalLinkage, nullptr,
+                                                 "yen_err", nullptr, llvm::GlobalValue::GeneralDynamicTLSModel);
+        }
+        return errGlobal;
+    }
+
+    llvm::GlobalVariable* errLineGlobal = nullptr;
+    llvm::GlobalVariable* errLineGV() {  // source line of the pending error (for uncaught panics)
+        if (!errLineGlobal) {
+            errLineGlobal = new llvm::GlobalVariable(*mod, i64(), false, llvm::GlobalValue::ExternalLinkage, nullptr,
+                                                     "yen_err_line", nullptr, llvm::GlobalValue::GeneralDynamicTLSModel);
+        }
+        return errLineGlobal;
+    }
+    void markErrorLine() { b->CreateStore(lineConst(), errLineGV()); }
+
+    bool catchable() const { return cur && (!cur->tries.empty() || cur->throws); }
+
+    // The error is in `yen_err`: leave for the handler.
+    void emitErrorJump() {
+        auto* gv = errGV();
+        llvm::Value* e = b->CreateLoad(ptrTy(), gv, "err");
+        auto* null = llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx));
+        if (!cur->tries.empty()) {
+            FnCtx::TryCtx t = cur->tries.back();
+            b->CreateStore(null, gv);
+            b->CreateStore(e, t.errSlot);
+            emitReleaseTempsAbove(t.tempMark);
+            unwindTo(t.depth);
+            if (!terminated()) b->CreateBr(t.catchBB);
+        } else if (cur->throws) {
+            b->CreateStore(null, gv);
+            emitReleaseTempsAbove(0);
+            unwindTo(0);
+            if (terminated()) return;
+            b->CreateStore(e, gv);
+            if (cur->ret.k == Ty::Void) b->CreateRetVoid();
+            else b->CreateRet(llvm::Constant::getNullValue(llType(cur->ret)));
+        } else {
+            unwindTo(0);  // `finally` blocks and defers still run
+            if (terminated()) return;
+            auto* f = rt("yen_panic", llvm::Type::getVoidTy(*ctx), {ptrTy(), i64()});
+            f->setDoesNotReturn();
+            b->CreateCall(f, {e, b->CreateLoad(i64(), errLineGV())});
+            b->CreateUnreachable();
+        }
+    }
+
+    // Raises `msg` (a string value; borrowed or owned).
+    void raise(TV msg) {
+        msg = take(msg);
+        b->CreateStore(msg.v, errGV());
+        markErrorLine();
+        emitErrorJump();
+    }
+
+    // After a call that may set `yen_err`.
+    void checkError() {
+        if (!cur) return;
+        llvm::Value* e = b->CreateLoad(ptrTy(), errGV());
+        auto* errBB = newBB("raised");
+        auto* okBB = newBB("noerr");
+        b->CreateCondBr(b->CreateICmpNE(e, llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx))), errBB, okBB,
+                        llvm::MDBuilder(*ctx).createBranchWeights(1, 1 << 20));
+        b->SetInsertPoint(errBB);
+        emitErrorJump();
+        b->SetInsertPoint(okBB);
+    }
+
+    void emitTryCatch(const TryCatchStmt* tc) {
+        pushScope();  // owns `finally`, which runs on every way out
+        if (tc->finallyBlock) cur->scopes.back().defers.push_back(tc->finallyBlock.get());
+        auto* catchBB = newBB("catch");
+        auto* endBB = newBB("try.end");
+        llvm::Value* errSlot = entryAlloca(ptrTy(), "caught");
+        cur->tries.push_back({catchBB, cur->scopes.size(), cur->temps.size(), errSlot});
+        emitStmt(tc->tryBlock.get());
+        cur->tries.pop_back();
+        if (!terminated()) b->CreateBr(endBB);
+
+        b->SetInsertPoint(catchBB);
+        llvm::Value* e = b->CreateLoad(ptrTy(), errSlot, "e");
+        if (!tc->catchBlock) {  // try/finally: propagate (finally runs while unwinding)
+            b->CreateStore(e, errGV());
+            emitErrorJump();
+            b->SetInsertPoint(endBB);
+            popScope();
+            return;
+        }
+        if (!tc->errorTypes.empty()) {
+            // catch (A | B as e): the message must mention one of the names.
+            llvm::Value* hit = b->getFalse();
+            for (auto& t : tc->errorTypes)
+                hit = b->CreateOr(hit, fromI8(call("yen_str_contains", i8(), {ptrTy(), ptrTy()}, {e, strConst(t)})));
+            auto* yes = newBB("catch.match");
+            auto* no = newBB("catch.rethrow");
+            b->CreateCondBr(hit, yes, no);
+            b->SetInsertPoint(no);
+            b->CreateStore(e, errGV());
+            emitErrorJump();
+            b->SetInsertPoint(yes);
+        }
+        pushScope();
+        own(TV(e, Ty::strT()));                         // the catch variable owns the message
+        TV ev(e, Ty::strT());
+        ev.owned = true;
+        defineLocal(tc->errorVar, ev, false);
+        emitStmt(tc->catchBlock.get());
+        popScope();
+        if (!terminated()) b->CreateBr(endBB);
+        b->SetInsertPoint(endBB);
+        popScope();
     }
 
     void emitPanic(llvm::Value* msg) {
@@ -717,7 +887,8 @@ public:
         auto* ok = llvm::BasicBlock::Create(*ctx, "ok", cur->fn);
         b->CreateCondBr(cond, bad, ok, llvm::MDBuilder(*ctx).createBranchWeights(1, 1 << 20));
         b->SetInsertPoint(bad);
-        emitPanic(strConst(msg));
+        if (catchable()) raise(lit(msg));
+        else emitPanic(strConst(msg));
         b->SetInsertPoint(ok);
     }
 
@@ -757,6 +928,9 @@ public:
             }
             case Ty::Closure:
                 for (auto& c : t.clo->types) if (hasRC(c)) return true;
+                return false;
+            case Ty::Tuple:
+                for (auto& c : t.elems) if (hasRC(c)) return true;
                 return false;
             default: return false;
         }
@@ -808,6 +982,10 @@ public:
             case Ty::Closure:
                 for (size_t i = 0; i < t.clo->types.size(); ++i)
                     sub(t.clo->types[i], b->CreateExtractValue(v, {(unsigned)i}));
+                break;
+            case Ty::Tuple:
+                for (size_t i = 0; i < t.elems.size(); ++i)
+                    sub(t.elems[i], b->CreateExtractValue(v, {(unsigned)i}));
                 break;
             case Ty::Option: case Ty::Result: {
                 auto* good = llvm::BasicBlock::Create(*ctx, "good", f);
@@ -1128,6 +1306,143 @@ public:
         fail("cannot find module `" + path + "`");
     }
 
+    // ---- which functions may throw (a fixpoint over the call graph)
+    // A function throws when its body can let an error escape: a `throw`, or
+    // a call to a throwing function or method, outside a catch-all `try`.
+    // Lambdas do not throw: an error escaping a closure is a panic.
+    std::set<const FunctionStmt*> throwingFns;
+    std::set<std::string> throwingMethods;  // method names with a throwing implementation
+    bool throwingOperators = false;
+
+    bool exprThrows(const Expression* e) {
+        if (!e) return false;
+        if (auto* x = dynamic_cast<const CallExpr*>(e)) {
+            if (auto* v = dynamic_cast<const VariableExpr*>(x->callee.get())) {
+                auto f = functions.find(v->name);
+                if (f != functions.end() && throwingFns.count(f->second)) return true;
+                if (classes.count(v->name) && throwingMethods.count("init")) return true;
+            } else if (auto* g = dynamic_cast<const GetExpr*>(x->callee.get())) {
+                if (throwingMethods.count(g->name)) return true;
+            } else if (auto* sp = dynamic_cast<const SuperExpr*>(x->callee.get())) {
+                if (throwingMethods.count(sp->methodName)) return true;
+            }
+            if (exprThrows(x->callee.get())) return true;
+            for (auto& a : x->arguments) if (exprThrows(a.get())) return true;
+            return false;
+        }
+        if (auto* x = dynamic_cast<const GetExpr*>(e))
+            return throwingMethods.count(x->name) || exprThrows(x->object.get());  // getters
+        if (auto* x = dynamic_cast<const BinaryExpr*>(e))
+            return throwingOperators || exprThrows(x->left.get()) || exprThrows(x->right.get());
+        if (auto* x = dynamic_cast<const UnaryExpr*>(e)) return throwingOperators || exprThrows(x->right.get());
+        if (auto* x = dynamic_cast<const IndexExpr*>(e)) return exprThrows(x->listExpr.get()) || exprThrows(x->indexExpr.get());
+        if (auto* x = dynamic_cast<const SliceExpr*>(e))
+            return exprThrows(x->object.get()) || exprThrows(x->start.get()) || exprThrows(x->end.get());
+        if (auto* x = dynamic_cast<const ListExpr*>(e)) {
+            for (auto& a : x->elements) if (exprThrows(a.get())) return true;
+            return false;
+        }
+        if (auto* x = dynamic_cast<const MapExpr*>(e)) {
+            for (auto& [k, v] : x->pairs) if (exprThrows(k.get()) || exprThrows(v.get())) return true;
+            return false;
+        }
+        if (auto* x = dynamic_cast<const TernaryExpr*>(e))
+            return exprThrows(x->condition.get()) || exprThrows(x->thenExpr.get()) || exprThrows(x->elseExpr.get());
+        if (auto* x = dynamic_cast<const CastExpr*>(e)) return exprThrows(x->expression.get());
+        if (auto* x = dynamic_cast<const InterpolatedStringExpr*>(e)) {
+            for (auto& part : interpParts(x)) if (exprThrows(part.second.get())) return true;
+            return false;
+        }
+        if (auto* x = dynamic_cast<const PipeExpr*>(e)) {
+            if (auto* v = dynamic_cast<const VariableExpr*>(x->function.get())) {
+                auto f = functions.find(v->name);
+                if (f != functions.end() && throwingFns.count(f->second)) return true;
+            }
+            return exprThrows(x->value.get()) || exprThrows(x->function.get());
+        }
+        if (auto* x = dynamic_cast<const NullCoalesceExpr*>(e)) return exprThrows(x->left.get()) || exprThrows(x->right.get());
+        if (auto* x = dynamic_cast<const TryExpr*>(e)) return exprThrows(x->expression.get());
+        if (auto* x = dynamic_cast<const ChainedComparisonExpr*>(e)) {
+            for (auto& o : x->operands) if (exprThrows(o.get())) return true;
+            return false;
+        }
+        if (auto* x = dynamic_cast<const RangeExpr*>(e)) return exprThrows(x->start.get()) || exprThrows(x->end.get());
+        if (auto* x = dynamic_cast<const SpreadExpr*>(e)) return exprThrows(x->expression.get());
+        return false;
+    }
+
+    bool stmtThrows(const Statement* s) {
+        if (!s) return false;
+        if (dynamic_cast<const ThrowStmt*>(s)) return true;
+        if (auto* x = dynamic_cast<const TryCatchStmt*>(s)) {
+            if ((!x->catchBlock || !x->errorTypes.empty()) && stmtThrows(x->tryBlock.get())) return true;  // propagates
+            return stmtThrows(x->catchBlock.get()) || stmtThrows(x->finallyBlock.get());
+        }
+        if (auto* x = dynamic_cast<const BlockStmt*>(s)) {
+            for (auto& st : x->statements) if (stmtThrows(st.get())) return true;
+            return false;
+        }
+        if (auto* x = dynamic_cast<const PrintStmt*>(s)) return exprThrows(x->expression.get());
+        if (auto* x = dynamic_cast<const LetStmt*>(s)) return exprThrows(x->expression.get());
+        if (auto* x = dynamic_cast<const ConstStmt*>(s)) return exprThrows(x->expression.get());
+        if (auto* x = dynamic_cast<const AssignStmt*>(s)) return exprThrows(x->expression.get());
+        if (auto* x = dynamic_cast<const CompoundAssignStmt*>(s)) return throwingOperators || exprThrows(x->expression.get());
+        if (auto* x = dynamic_cast<const SetStmt*>(s))
+            return exprThrows(x->object.get()) || exprThrows(x->index.get()) || exprThrows(x->value.get());
+        if (auto* x = dynamic_cast<const IndexAssignStmt*>(s))
+            return exprThrows(x->listExpr.get()) || exprThrows(x->indexExpr.get()) || exprThrows(x->valueExpr.get());
+        if (auto* x = dynamic_cast<const IfStmt*>(s))
+            return exprThrows(x->condition.get()) || stmtThrows(x->thenBranch.get()) || stmtThrows(x->elseBranch.get());
+        if (auto* x = dynamic_cast<const WhileStmt*>(s)) return exprThrows(x->condition.get()) || stmtThrows(x->body.get());
+        if (auto* x = dynamic_cast<const DoWhileStmt*>(s)) return exprThrows(x->condition.get()) || stmtThrows(x->body.get());
+        if (auto* x = dynamic_cast<const LoopStmt*>(s)) return stmtThrows(x->body.get());
+        if (auto* x = dynamic_cast<const ForStmt*>(s)) return exprThrows(x->iterable.get()) || stmtThrows(x->body.get());
+        if (auto* x = dynamic_cast<const ForDestructureStmt*>(s)) return exprThrows(x->iterable.get()) || stmtThrows(x->body.get());
+        if (auto* x = dynamic_cast<const DestructureLetStmt*>(s)) return exprThrows(x->expression.get());
+        if (auto* x = dynamic_cast<const RepeatStmt*>(s)) return exprThrows(x->count.get()) || stmtThrows(x->body.get());
+        if (auto* x = dynamic_cast<const ReturnStmt*>(s)) return exprThrows(x->value.get());
+        if (auto* x = dynamic_cast<const ExpressionStmt*>(s)) return exprThrows(x->expression.get());
+        if (auto* x = dynamic_cast<const MatchStmt*>(s)) {
+            if (exprThrows(x->expr.get())) return true;
+            for (auto& arm : x->arms) {
+                if (auto* g = dynamic_cast<const GuardedPattern*>(arm.pattern.get()))
+                    if (exprThrows(g->guard.get())) return true;
+                if (stmtThrows(arm.body.get())) return true;
+            }
+            return false;
+        }
+        if (auto* x = dynamic_cast<const SwitchStmt*>(s)) {
+            if (exprThrows(x->expr.get())) return true;
+            for (auto& [v, b] : x->cases) if (exprThrows(v.get()) || stmtThrows(b.get())) return true;
+            return stmtThrows(x->defaultCase.get());
+        }
+        if (auto* x = dynamic_cast<const DeferStmt*>(s)) return stmtThrows(x->statement.get());
+        if (auto* x = dynamic_cast<const AssertStmt*>(s)) return exprThrows(x->condition.get());
+        return false;
+    }
+
+    void computeThrows() {
+        std::vector<const FunctionStmt*> all;
+        for (auto& [n, f] : functions) all.push_back(f);
+        for (auto& [n, si] : structs) for (auto& [m, f] : si.methods) all.push_back(f);
+        for (auto& [n, ci] : classes) {
+            for (auto& [m, f] : ci.methods) all.push_back(f);
+            for (auto& [m, f] : ci.getters) all.push_back(f);
+            for (auto& [m, f] : ci.setters) all.push_back(f);
+            for (auto& [m, f] : ci.statics) all.push_back(f);
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (auto* f : all) {
+                if (!f || !f->body || throwingFns.count(f) || !stmtThrows(f->body.get())) continue;
+                throwingFns.insert(f);
+                throwingMethods.insert(f->name);
+                if (f->name.rfind("__", 0) == 0) throwingOperators = true;
+                changed = true;
+            }
+        }
+    }
+
     void resolveDeclarations() {
         // Struct field types (may reference other structs).
         for (auto& [name, si] : structs) {
@@ -1433,6 +1748,12 @@ public:
             case Ty::Option: return Ty::optionT(merge(*a.elem, *b.elem));
             case Ty::Map: return Ty::mapT(merge(*a.elem, *b.elem));
             case Ty::Result: return Ty::resultT(merge(*a.elem, *b.elem), merge(*a.err, *b.err));
+            case Ty::Tuple: {
+                if (a.elems.size() != b.elems.size()) return a;
+                std::vector<Ty> es;
+                for (size_t i = 0; i < a.elems.size(); ++i) es.push_back(merge(a.elems[i], b.elems[i]));
+                return Ty::tupleT(es);
+            }
             case Ty::Class: {
                 std::string c = commonAncestor(a.name, b.name);
                 return c.empty() ? a : Ty::classT(c);
@@ -1630,6 +1951,11 @@ public:
             return Ty::optionT(Ty::unknown());  // None
         }
         if (dynamic_cast<const BoolExpr*>(e)) return Ty::boolT();
+        if (auto* tu = dynamic_cast<const TupleExpr*>(e)) {
+            std::vector<Ty> ts;
+            for (auto& el : tu->elements) ts.push_back(inferExpr(el.get(), env));
+            return Ty::tupleT(ts);
+        }
         if (auto* lam = dynamic_cast<const LambdaExpr*>(e))
             return closureType(lam, [&](const std::string& n) { return lookupEnvLocal(env, n); });
         if (auto* tr = dynamic_cast<const TryExpr*>(e)) {
@@ -1713,6 +2039,11 @@ public:
                 if (enums.count(ov->name) && !lookupEnv(env, ov->name).known()) return Ty::enumT(ov->name);
             }
             Ty o = inferExpr(g->object.get(), env);
+            if (o.k == Ty::Tuple) {
+                if (g->name.empty() || !std::isdigit((unsigned char)g->name[0])) return Ty::unknown();
+                size_t i = std::stoul(g->name);
+                return i < o.elems.size() ? o.elems[i] : Ty::unknown();
+            }
             if (o.k == Ty::Enum && enums[o.name].hasData) {
                 auto& ei = enums[o.name];
                 for (size_t v = 0; v < ei.fieldNames.size(); ++v)
@@ -1924,7 +2255,15 @@ public:
         }
         if (auto* bl = dynamic_cast<const BlockStmt*>(s)) {
             env.scopes.emplace_back();
-            for (auto& st : bl->statements) inferStmt(st.get(), env);
+            for (size_t i = 0; i < bl->statements.size(); ++i) {
+                inferStmt(bl->statements[i].get(), env);
+                auto* l = dynamic_cast<const LetStmt*>(bl->statements[i].get());
+                if (l && !l->typeAnnotation) {
+                    Ty t = literalShape(l->expression.get(), env.scopes.back()[l->name]);
+                    if (incompleteType(t))
+                        env.scopes.back()[l->name] = refineFromUses(l->name, t, restOf(bl->statements, i + 1), env);
+                }
+            }
             env.scopes.pop_back();
         } else if (auto* l = dynamic_cast<const LetStmt*>(s)) {
             env.scopes.back()[l->name] = l->typeAnnotation ? parseType(*l->typeAnnotation)
@@ -1952,6 +2291,17 @@ public:
             env.scopes.back()[f->var] = forVarType(f->iterable.get(), env);
             inferStmt(f->body.get(), env);
             env.scopes.pop_back();
+        } else if (auto* fd = dynamic_cast<const ForDestructureStmt*>(s)) {
+            env.scopes.emplace_back();
+            Ty it = inferExpr(fd->iterable.get(), env);
+            Ty et = it.k == Ty::Map ? Ty::tupleT({Ty::strT(), *it.elem}) : forVarType(fd->iterable.get(), env);
+            auto ts = destructTypes(et, fd->vars.size(), false);
+            for (size_t i = 0; i < fd->vars.size() && i < ts.size(); ++i) env.scopes.back()[fd->vars[i]] = ts[i];
+            inferStmt(fd->body.get(), env);
+            env.scopes.pop_back();
+        } else if (auto* dl = dynamic_cast<const DestructureLetStmt*>(s)) {
+            auto ts = destructTypes(inferExpr(dl->expression.get(), env), dl->names.size(), false);
+            for (size_t i = 0; i < dl->names.size() && i < ts.size(); ++i) env.scopes.back()[dl->names[i]] = ts[i];
         } else if (auto* m = dynamic_cast<const MatchStmt*>(s)) {
             Ty subj = inferExpr(m->expr.get(), env);
             for (auto& arm : m->arms) {
@@ -1999,6 +2349,34 @@ public:
         return it->second.fieldTypes[idx];
     }
 
+    // Element types bound by `let (a, b) = v` / `let [a, b] = v`.
+    std::vector<Ty> destructTypes(const Ty& t, size_t n, bool strict) {
+        if (t.k == Ty::Tuple) {
+            if (n > t.elems.size()) {
+                if (strict) fail("cannot destructure " + std::to_string(n) + " names from `" + t.str() + "`");
+                return {};
+            }
+            return std::vector<Ty>(t.elems.begin(), t.elems.begin() + (long)n);
+        }
+        if (t.k == Ty::Array) return std::vector<Ty>(n, *t.elem);
+        if (strict) fail("cannot destructure a value of type `" + t.str() + "` (needs a tuple or an array)");
+        return {};
+    }
+
+    // Binds `names` to the elements of a tuple or (bounds-checked) array.
+    void bindDestructure(const std::vector<std::string>& names, const TV& v, bool mut) {
+        auto ts = destructTypes(v.t, names.size(), true);
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (names[i] == "_") continue;
+            if (v.t.k == Ty::Tuple) {
+                defineLocal(names[i], TV(b->CreateExtractValue(v.v, {(unsigned)i}), ts[i]), mut);
+            } else {
+                llvm::Value* p = elemPtr(v, ci64((int64_t)i));
+                defineLocal(names[i], TV(b->CreateLoad(llType(ts[i]), p), ts[i]), mut);
+            }
+        }
+    }
+
     Ty forVarType(const Expression* it, Env& env) {
         if (auto* r = dynamic_cast<const RangeExpr*>(it)) {
             return unifyNumeric(inferExpr(r->start.get(), env), inferExpr(r->end.get(), env),
@@ -2031,7 +2409,7 @@ public:
             {"find", "find"}, {"any", "any"}, {"all", "all"}, {"sort_by", "sort_by"}, {"flat_map", "flat_map"},
             {"take", "take"}, {"drop", "drop"}, {"count", "count"}, {"map_keys", "keys"},
             {"map_values", "values"}, {"map_has", "has"}, {"map_remove", "remove"}, {"map_size", "len"},
-            {"map_set", "set"}, {"map_get", "get_or"},
+            {"map_set", "set"}, {"map_get", "get_or"}, {"enumerate", "enumerate"}, {"zip", "zip"},
         };
         return m;
     }
@@ -2104,6 +2482,8 @@ public:
                 return r.k == Ty::Unknown ? r : Ty::arrayT(r);
             }
             if (m == "flat_map") return callResultType(arg(0), {et});
+            if (m == "enumerate") return Ty::arrayT(Ty::tupleT({Ty::intT(), et}));
+            if (m == "zip") return arg(0).k == Ty::Array ? Ty::arrayT(Ty::tupleT({et, *arg(0).elem})) : Ty::unknown();
             if (m == "filter" || m == "sort_by" || m == "take" || m == "drop") return o;
             if (m == "reduce") return arg(0);
             if (m == "find") return Ty::optionT(et);
@@ -2152,6 +2532,168 @@ public:
     Ty typeOfNow(const Expression* e) {
         Env env = envFromCurrent();
         return inferExpr(e, env);
+    }
+
+    // ---- inference from later uses
+    // `var xs = [];`, `let m = {};` and `var best = None;` get their element
+    // type from the first later statement that fixes it: `xs.push(e)`,
+    // `m[k] = v`, `m.set(k, v)`, `best = Some(e)`, `xs = expr`, `xs += [e]`.
+    static bool incompleteType(const Ty& t) {
+        return (t.k == Ty::Array || t.k == Ty::Map || t.k == Ty::Option) && !t.known();
+    }
+
+    // `[]` and `{}` infer as unknown: give them their shape.
+    static Ty literalShape(const Expression* e, const Ty& t) {
+        if (t.k != Ty::Unknown) return t;
+        if (auto* li = dynamic_cast<const ListExpr*>(e); li && li->elements.empty()) return Ty::arrayT(Ty::unknown());
+        if (auto* mp = dynamic_cast<const MapExpr*>(e); mp && mp->pairs.empty()) return Ty::mapT(Ty::unknown());
+        return t;
+    }
+
+    static bool isVarNamed(const Expression* e, const std::string& name) {
+        auto* v = dynamic_cast<const VariableExpr*>(e);
+        return v && v->name == name;
+    }
+
+    Ty useInExpr(const Expression* e, const std::string& name, Env& env) {
+        auto* c = dynamic_cast<const CallExpr*>(e);
+        if (!c) return Ty::unknown();
+        auto* g = dynamic_cast<const GetExpr*>(c->callee.get());
+        if (g && isVarNamed(g->object.get(), name) && !c->arguments.empty()) {
+            const std::string& m = g->name;
+            if (m == "push" || m == "append" || m == "add" || m == "insert")
+                return Ty::arrayT(inferExpr(c->arguments.back().get(), env));
+            if (m == "set" && c->arguments.size() == 2) return Ty::mapT(inferExpr(c->arguments[1].get(), env));
+        }
+        return Ty::unknown();
+    }
+
+    Ty useIn(const Statement* s, const std::string& name, Env& env) {
+        if (!s) return Ty::unknown();
+        if (auto* x = dynamic_cast<const ExpressionStmt*>(s)) return useInExpr(x->expression.get(), name, env);
+        if (auto* x = dynamic_cast<const AssignStmt*>(s))
+            return x->name == name ? inferExpr(x->expression.get(), env) : Ty::unknown();
+        if (auto* x = dynamic_cast<const IndexAssignStmt*>(s)) {
+            if (!isVarNamed(x->listExpr.get(), name)) return Ty::unknown();
+            Ty v = literalShape(x->valueExpr.get(), inferExpr(x->valueExpr.get(), env));
+            return inferExpr(x->indexExpr.get(), env).k == Ty::Str ? Ty::mapT(v) : Ty::arrayT(v);
+        }
+        if (auto* x = dynamic_cast<const CompoundAssignStmt*>(s)) {
+            if (x->name != name) return Ty::unknown();
+            Ty t = inferExpr(x->expression.get(), env);
+            return t.k == Ty::Array ? t : Ty::unknown();
+        }
+        auto inScope = [&](const std::function<Ty()>& f) {
+            env.scopes.emplace_back();
+            Ty t = f();
+            env.scopes.pop_back();
+            return t;
+        };
+        if (auto* x = dynamic_cast<const BlockStmt*>(s)) {
+            return inScope([&] {
+                auto stmts = restOf(x->statements, 0);
+                Ty acc = Ty::unknown();  // partial knowledge, e.g. {string: [?]}
+                for (size_t i = 0; i < stmts.size(); ++i) {
+                    Ty t = useIn(stmts[i], name, env);
+                    if (t.known()) return t;
+                    if (t.k != Ty::Unknown) {
+                        acc = merge(acc, t);
+                        env.scopes.back()[name] = merge(lookupEnvLocal(env, name), acc);
+                    }
+                    if (auto* l = dynamic_cast<const LetStmt*>(stmts[i]); l && l->name == name) break;  // shadowed
+                    inferRefining(stmts, i, env);
+                }
+                return acc;
+            });
+        }
+        if (auto* x = dynamic_cast<const IfStmt*>(s)) {
+            Ty t = inScope([&] { return useIn(x->thenBranch.get(), name, env); });
+            if (t.known()) return t;
+            return merge(t, inScope([&] { return useIn(x->elseBranch.get(), name, env); }));
+        }
+        if (auto* x = dynamic_cast<const WhileStmt*>(s)) return inScope([&] { return useIn(x->body.get(), name, env); });
+        if (auto* x = dynamic_cast<const DoWhileStmt*>(s)) return inScope([&] { return useIn(x->body.get(), name, env); });
+        if (auto* x = dynamic_cast<const LoopStmt*>(s)) return inScope([&] { return useIn(x->body.get(), name, env); });
+        if (auto* x = dynamic_cast<const RepeatStmt*>(s)) {
+            return inScope([&] {
+                if (!x->varName.empty()) env.scopes.back()[x->varName] = inferExpr(x->count.get(), env);
+                return useIn(x->body.get(), name, env);
+            });
+        }
+        if (auto* x = dynamic_cast<const ForStmt*>(s)) {
+            if (x->var == name) return Ty::unknown();
+            return inScope([&] {
+                env.scopes.back()[x->var] = forVarType(x->iterable.get(), env);
+                return useIn(x->body.get(), name, env);
+            });
+        }
+        if (auto* x = dynamic_cast<const ForDestructureStmt*>(s)) {
+            return inScope([&] {
+                Ty it = inferExpr(x->iterable.get(), env);
+                Ty et = it.k == Ty::Map ? Ty::tupleT({Ty::strT(), *it.elem}) : forVarType(x->iterable.get(), env);
+                auto ts = destructTypes(et, x->vars.size(), false);
+                for (size_t i = 0; i < x->vars.size() && i < ts.size(); ++i) env.scopes.back()[x->vars[i]] = ts[i];
+                return useIn(x->body.get(), name, env);
+            });
+        }
+        if (auto* x = dynamic_cast<const TryCatchStmt*>(s)) {
+            Ty t = inScope([&] { return useIn(x->tryBlock.get(), name, env); });
+            if (!t.known() && x->catchBlock)
+                t = inScope([&] {
+                    env.scopes.back()[x->errorVar] = Ty::strT();
+                    return useIn(x->catchBlock.get(), name, env);
+                });
+            if (!t.known()) t = inScope([&] { return useIn(x->finallyBlock.get(), name, env); });
+            return t;
+        }
+        if (auto* x = dynamic_cast<const MatchStmt*>(s)) {
+            Ty subj = inferExpr(x->expr.get(), env);
+            for (auto& arm : x->arms) {
+                Ty t = inScope([&] {
+                    bindPatternTypes(arm.pattern.get(), subj, env);
+                    return useIn(arm.body.get(), name, env);
+                });
+                if (t.known()) return t;
+            }
+        }
+        return Ty::unknown();
+    }
+
+    // Infers statement i of a sequence, completing a `let` of an empty literal.
+    void inferRefining(const std::vector<const Statement*>& stmts, size_t i, Env& env) {
+        inferStmt(stmts[i], env);
+        auto* l = dynamic_cast<const LetStmt*>(stmts[i]);
+        if (!l || l->typeAnnotation) return;
+        Ty t = literalShape(l->expression.get(), env.scopes.back()[l->name]);
+        if (!incompleteType(t)) return;
+        std::vector<const Statement*> rest(stmts.begin() + (long)i + 1, stmts.end());
+        env.scopes.back()[l->name] = refineFromUses(l->name, t, rest, env);
+    }
+
+    // Completes `t` (the type of `name`, declared just before `rest`).
+    Ty refineFromUses(const std::string& name, const Ty& t0, const std::vector<const Statement*>& rest, Env env) {
+        if (!incompleteType(t0)) return t0;
+        Ty t = t0;
+        env.scopes.emplace_back();
+        env.scopes.back()[name] = t;
+        for (size_t i = 0; i < rest.size(); ++i) {
+            Ty u = useIn(rest[i], name, env);
+            if (u.k == t.k) {
+                Ty m = merge(t, u);
+                if (m.known()) return m;
+                t = m;  // partly known (e.g. {string: [?]}): keep looking
+                env.scopes.back()[name] = t;
+            }
+            if (auto* l = dynamic_cast<const LetStmt*>(rest[i]); l && l->name == name) break;
+            inferRefining(rest, i, env);
+        }
+        return t;
+    }
+
+    static std::vector<const Statement*> restOf(const std::vector<std::unique_ptr<Statement>>& v, size_t from) {
+        std::vector<const Statement*> r;
+        for (size_t i = from; i < v.size(); ++i) r.push_back(v[i].get());
+        return r;
     }
 
     // ======================================================================
@@ -2314,6 +2856,14 @@ public:
                 return cat(body, lit("}"));
             }
             case Ty::Class: return classToStr(v);
+            case Ty::Tuple: {
+                TV str = lit("(");
+                for (size_t i = 0; i < v.t.elems.size(); ++i) {
+                    if (i) str = cat(str, lit(", "));
+                    str = cat(str, toStr(TV(b->CreateExtractValue(v.v, {(unsigned)i}), v.t.elems[i])));
+                }
+                return cat(str, lit(")"));
+            }
             case Ty::Struct: {
                 if (structInfo(v.t.name).methods.count("toString"))
                     return toStr(callInstance(structInfo(v.t.name).methods["toString"], v.t.name, pinToSlot(v), {}));
@@ -2403,10 +2953,14 @@ public:
         auto* okBB = llvm::BasicBlock::Create(*ctx, "inb", cur->fn);
         b->CreateCondBr(bad, badBB, okBB, llvm::MDBuilder(*ctx).createBranchWeights(1, 1 << 20));
         b->SetInsertPoint(badBB);
-        auto* f = rt("yen_panic_bounds", llvm::Type::getVoidTy(*ctx), {i64(), i64(), i64()});
-        f->setDoesNotReturn();
-        b->CreateCall(f, {idx, len, lineConst()});
-        b->CreateUnreachable();
+        if (catchable()) {
+            raise(own(TV(call("yen_bounds_msg", ptrTy(), {i64(), i64()}, {idx, len}), Ty::strT())));
+        } else {
+            auto* f = rt("yen_panic_bounds", llvm::Type::getVoidTy(*ctx), {i64(), i64(), i64()});
+            f->setDoesNotReturn();
+            b->CreateCall(f, {idx, len, lineConst()});
+            b->CreateUnreachable();
+        }
         b->SetInsertPoint(okBB);
         return b->CreateInBoundsGEP(llType(*arr.t.elem), arrData(arr.v), idx);
     }
@@ -2461,7 +3015,27 @@ public:
     }
 
     llvm::Value* mapSlotOrPanic(const TV& m, const Expression* keyExpr) {
+        if (catchable()) {
+            llvm::Value* k = mapKey(keyExpr);
+            markErrorLine();
+            llvm::Value* r = call("yen_map_get_e", ptrTy(), {ptrTy(), ptrTy()}, {m.v, k});
+            checkError();
+            return r;
+        }
         return call("yen_map_get_or_panic", ptrTy(), {ptrTy(), ptrTy(), i64()}, {m.v, mapKey(keyExpr), lineConst()});
+    }
+
+    // String to number conversion: a panic, or a catchable error.
+    llvm::Value* parseNumber(llvm::Value* s, bool isFloat) {
+        llvm::Type* t = isFloat ? (llvm::Type*)f64() : (llvm::Type*)i64();
+        const char* base = isFloat ? "yen_str_to_f64" : "yen_str_to_i64";
+        if (catchable()) {
+            markErrorLine();
+            llvm::Value* r = call(std::string(base) + "_e", t, {ptrTy()}, {s});
+            checkError();
+            return r;
+        }
+        return call(base, t, {ptrTy(), i64()}, {s, lineConst()});
     }
 
     llvm::Value* mapPutSlot(const TV& m, llvm::Value* key) {
@@ -2551,6 +3125,16 @@ public:
                 }
                 return acc;
             }
+            case Ty::Tuple: {
+                if (l.t != r.t) fail("cannot compare `" + l.t.str() + "` with `" + r.t.str() + "`");
+                llvm::Value* acc = b->getTrue();
+                for (size_t i = 0; i < l.t.elems.size(); ++i) {
+                    TV a(b->CreateExtractValue(l.v, {(unsigned)i}), l.t.elems[i]);
+                    TV c(b->CreateExtractValue(r.v, {(unsigned)i}), l.t.elems[i]);
+                    acc = b->CreateAnd(acc, emitEq(a, c, nullptr, nullptr));
+                }
+                return acc;
+            }
             default: break;
         }
         fail("`==` is not supported for `" + l.t.str() + "`");
@@ -2616,7 +3200,7 @@ public:
         if (auto* is = dynamic_cast<const InterpolatedStringExpr*>(e)) return emitInterpolated(is);
         if (auto* in = dynamic_cast<const InputExpr*>(e)) {
             TV s = rtStr("yen_read_line", {ptrTy()}, {strConst(in->prompt)});
-            if (in->type == "int") return {call("yen_str_to_i64", i64(), {ptrTy(), i64()}, {s.v, lineConst()}), Ty::intT()};
+            if (in->type == "int") return {parseNumber(s.v, false), Ty::intT()};
             return s;
         }
         if (auto* v = dynamic_cast<const VariableExpr*>(e)) {
@@ -2746,11 +3330,30 @@ public:
                 if (idx < 0) fail("struct `" + lv.t.name + "` has no field `" + g->name + "`");
                 return loadShared(b->CreateStructGEP(si.llty, lv.ptr, idx), si.types[idx], g->name);
             }
+            if (lv.t.k == Ty::Tuple) {
+                size_t idx = tupleIndex(lv.t, g->name);
+                return loadShared(b->CreateStructGEP(llType(lv.t), lv.ptr, (unsigned)idx), lv.t.elems[idx]);
+            }
             if ((lv.t.k == Ty::Array || lv.t.k == Ty::Str) && (g->name == "length" || g->name == "len")) {
                 TV o(b->CreateLoad(llType(lv.t), lv.ptr), lv.t);
                 return builtinMethod(o, g->name, {}, nullptr);
             }
             fail("no field `" + g->name + "` on type `" + lv.t.str() + "`");
+        }
+        if (auto* tu = dynamic_cast<const TupleExpr*>(e)) {
+            std::vector<TV> vs;
+            std::vector<Ty> ts;
+            for (size_t i = 0; i < tu->elements.size(); ++i) {
+                const Ty* eh = hint && hint->k == Ty::Tuple && i < hint->elems.size() ? &hint->elems[i] : nullptr;
+                TV v = eh ? emitAs(tu->elements[i].get(), *eh, "tuple element") : emitExpr(tu->elements[i].get());
+                if (v.t.k == Ty::Void) fail("a tuple element has no value");
+                vs.push_back(take(v));
+                ts.push_back(v.t);
+            }
+            Ty t = Ty::tupleT(ts);
+            llvm::Value* agg = llvm::UndefValue::get(llType(t));
+            for (size_t i = 0; i < vs.size(); ++i) agg = b->CreateInsertValue(agg, vs[i].v, {(unsigned)i});
+            return own(TV(agg, t));
         }
         if (auto* p = dynamic_cast<const PipeExpr*>(e)) {
             auto* fv = dynamic_cast<const VariableExpr*>(p->function.get());
@@ -3009,9 +3612,9 @@ public:
         if (v.t.k == Ty::Enum && to.isInt()) return numCast(TV(v.v, Ty::intT()), to);
         if (v.t.isNum() && to.k == Ty::Bool) return {toBool(v.t.isFloat() ? numCast(v, Ty::intT()) : v, "cast"), to};
         if (v.t.k == Ty::Str && to.isInt())
-            return numCast(TV(call("yen_str_to_i64", i64(), {ptrTy(), i64()}, {v.v, lineConst()}), Ty::intT()), to);
+            return numCast(TV(parseNumber(v.v, false), Ty::intT()), to);
         if (v.t.k == Ty::Str && to.isFloat())
-            return numCast(TV(call("yen_str_to_f64", f64(), {ptrTy(), i64()}, {v.v, lineConst()}), Ty::floatT()), to);
+            return numCast(TV(parseNumber(v.v, true), Ty::floatT()), to);
         fail("cannot cast `" + v.t.str() + "` as `" + to.str() + "`");
     }
 
@@ -3116,6 +3719,11 @@ public:
                     int idx = si.fieldIndex(g->name);
                     if (idx < 0) fail("struct `" + base.t.name + "` has no field `" + g->name + "`");
                     return {b->CreateStructGEP(si.llty, base.ptr, idx), si.types[idx], base.owningRoot, base.rootName};
+                }
+                if (base.t.k == Ty::Tuple) {
+                    size_t idx = tupleIndex(base.t, g->name);
+                    return {b->CreateStructGEP(llType(base.t), base.ptr, (unsigned)idx), base.t.elems[idx],
+                            base.owningRoot, base.rootName};
                 }
                 fail("no field `" + g->name + "` on type `" + base.t.str() + "`");
             }
@@ -3558,6 +4166,7 @@ public:
         std::vector<llvm::Value*> vs{obj.v};
         for (size_t i = 0; i < args.size(); ++i) vs.push_back(implicitConvert(args[i], d.params[i], "argument").v);
         llvm::Value* r = b->CreateCall(d.fn, vs);
+        if (d.throws) checkError();
         if (d.ret.k == Ty::Void) return {nullptr, d.ret};
         return own(TV(r, d.ret));
     }
@@ -3585,12 +4194,14 @@ public:
                                          llvm::Function::InternalLinkage, "yen." + key, mod.get());
         FnInstance& inst = instances[key];
         inst = FnInstance{f, params, ret, true};
+        for (auto& impl : impls) if (impl.second && throwingFns.count(impl.second)) inst.throws = true;
 
         auto saved = saveBuilder();
         FnCtx* savedCtx = cur;
         FnCtx fc;
         fc.fn = f;
         fc.ret = ret;
+        fc.throws = inst.throws;
         fc.displayName = cls + "." + method;
         cur = &fc;
         auto* entry = llvm::BasicBlock::Create(*ctx, "entry", f);
@@ -3942,6 +4553,7 @@ public:
         for (size_t i = 0; i < args.size(); ++i)
             vs.push_back(implicitConvert(args[i], inst.params[i], "argument `" + fn->parameters[i] + "`").v);
         llvm::Value* r = b->CreateCall(inst.fn, vs);
+        if (inst.throws) checkError();
         if (inst.ret.k == Ty::Void) return {nullptr, inst.ret};
         return own(TV(r, inst.ret));  // results are returned +1
     }
@@ -3977,6 +4589,7 @@ public:
                                                         : llvm::Function::InternalLinkage, sym, mod.get());
         FnInstance& inst = instances[key];
         inst = FnInstance{f, params, ret, hasThis};
+        inst.throws = throwingFns.count(fn) && !isExported;  // errors cannot cross the C ABI: they panic
 
         // Emit the body in a fresh context.
         auto saved = saveBuilder();
@@ -3984,6 +4597,7 @@ public:
         FnCtx fc;
         fc.fn = f;
         fc.ret = ret;
+        fc.throws = inst.throws;
         fc.structName = structName;
         fc.displayName = structName.empty() ? fn->name : structName + "." + fn->name;
         cur = &fc;
@@ -4506,6 +5120,39 @@ public:
                 });
                 return res;
             }
+            if (m == "enumerate") {
+                need(0);
+                Ty pt = Ty::tupleT({Ty::intT(), et});
+                TV res = newArray(pt, 0);
+                forEachElement(o, [&](llvm::Value* idx, const TV& el) {
+                    llvm::Value* pair = llvm::UndefValue::get(llType(pt));
+                    pair = b->CreateInsertValue(b->CreateInsertValue(pair, idx, {0}), el.v, {1});
+                    arrPush(res, TV(pair, pt));  // retains the element
+                });
+                return res;
+            }
+            if (m == "zip") {
+                need(1);
+                if (args[0].t.k != Ty::Array) fail("`zip` needs two arrays");
+                const Ty& ut = *args[0].t.elem;
+                Ty pt = Ty::tupleT({et, ut});
+                TV res = newArray(pt, 0);
+                llvm::Value* n = b->CreateSelect(b->CreateICmpSLT(arrLen(o.v), arrLen(args[0].v)), arrLen(o.v),
+                                                 arrLen(args[0].v));
+                forEachElement(o, [&](llvm::Value* idx, const TV& el) {
+                    auto* yes = newBB("zip.pair");
+                    auto* done = newBB("zip.next");
+                    b->CreateCondBr(b->CreateICmpSLT(idx, n), yes, done);
+                    b->SetInsertPoint(yes);
+                    llvm::Value* other = b->CreateLoad(llType(ut), b->CreateInBoundsGEP(llType(ut), arrData(args[0].v), idx));
+                    llvm::Value* pair = llvm::UndefValue::get(llType(pt));
+                    pair = b->CreateInsertValue(b->CreateInsertValue(pair, el.v, {0}), other, {1});
+                    arrPush(res, TV(pair, pt));
+                    b->CreateBr(done);
+                    b->SetInsertPoint(done);
+                });
+                return res;
+            }
             if (m == "take" || m == "drop") {
                 need(1);
                 if (!args[0].t.isInt()) fail("`" + m + "` needs an integer count");
@@ -4680,7 +5327,7 @@ public:
         if (auto* p = dynamic_cast<const PrintStmt*>(s)) return emitPrint(p);
         if (auto* l = dynamic_cast<const LetStmt*>(s)) return emitLet(l->name, l->expression.get(),
                                                                       l->typeAnnotation ? &*l->typeAnnotation : nullptr,
-                                                                      l->isMutable);
+                                                                      l->isMutable, l);
         if (auto* c = dynamic_cast<const ConstStmt*>(s)) return emitLet(c->name, c->expression.get(), &c->typeAnnotation, false);
         if (auto* a = dynamic_cast<const AssignStmt*>(s)) {
             VarRef r;
@@ -4738,6 +5385,16 @@ public:
                 return;
             }
             LV base = emitLValue(st->object.get());
+            if (base.t.k == Ty::Tuple) {
+                VarRef root;
+                if (!base.owningRoot || (lookupVar(base.rootName, root) && !root.mut))
+                    fail("cannot assign to `" + base.rootName + "." + field + "`: `" + base.rootName +
+                         "` is immutable (declare it with `var`)");
+                size_t idx = tupleIndex(base.t, field);
+                TV v = emitAs(st->value.get(), base.t.elems[idx], "tuple element");
+                storeReplacing(b->CreateStructGEP(llType(base.t), base.ptr, (unsigned)idx), v);
+                return;
+            }
             if (base.t.k != Ty::Struct) fail("cannot set field `" + field + "` on `" + base.t.str() + "`");
             if (!base.owningRoot)
                 fail("cannot assign to a field of `" + base.rootName +
@@ -4766,7 +5423,17 @@ public:
         }
         if (auto* bl = dynamic_cast<const BlockStmt*>(s)) {
             pushScope();
-            for (auto& st : bl->statements) emitStmt(st.get());
+            for (size_t i = 0; i < bl->statements.size(); ++i) {
+                auto* l = dynamic_cast<const LetStmt*>(bl->statements[i].get());
+                if (l && !l->typeAnnotation && !terminated()) {
+                    Ty t = literalShape(l->expression.get(), typeOfNow(l->expression.get()));
+                    if (incompleteType(t)) {
+                        Ty r = refineFromUses(l->name, t, restOf(bl->statements, i + 1), envFromCurrent());
+                        if (r.known()) letHints[l] = r;
+                    }
+                }
+                emitStmt(bl->statements[i].get());
+            }
             popScope();
             return;
         }
@@ -4775,6 +5442,12 @@ public:
         if (auto* d = dynamic_cast<const DoWhileStmt*>(s)) return emitWhile(d->condition.get(), d->body.get(), true);
         if (auto* lp = dynamic_cast<const LoopStmt*>(s)) return emitWhile(nullptr, lp->body.get(), false);
         if (auto* f = dynamic_cast<const ForStmt*>(s)) return emitFor(f);
+        if (auto* fd = dynamic_cast<const ForDestructureStmt*>(s)) return emitForDestructure(fd);
+        if (auto* dl = dynamic_cast<const DestructureLetStmt*>(s)) {
+            TV v = emitExpr(dl->expression.get());
+            bindDestructure(dl->names, v, dl->isMutable);
+            return;
+        }
         if (auto* rp = dynamic_cast<const RepeatStmt*>(s)) return emitRepeat(rp);
         if (dynamic_cast<const BreakStmt*>(s) || dynamic_cast<const ContinueStmt*>(s)) {
             bool isBreak = dynamic_cast<const BreakStmt*>(s) != nullptr;
@@ -4804,8 +5477,7 @@ public:
             return;
         }
         if (auto* th = dynamic_cast<const ThrowStmt*>(s)) {
-            TV msg = toStr(emitExpr(th->expression.get()));
-            emitPanic(msg.v);
+            raise(toStr(emitExpr(th->expression.get())));
             return;
         }
         if (auto* f = dynamic_cast<const FunctionStmt*>(s)) {
@@ -4815,8 +5487,7 @@ public:
             functions[f->name] = f;
             return;
         }
-        if (dynamic_cast<const TryCatchStmt*>(s))
-            fail("try/catch is not supported by yenc yet; errors abort with a panic");
+        if (auto* tc = dynamic_cast<const TryCatchStmt*>(s)) return emitTryCatch(tc);
         if (dynamic_cast<const GoStmt*>(s)) fail("`go` is not supported by yenc yet");
         if (dynamic_cast<const StructStmt*>(s) || dynamic_cast<const EnumStmt*>(s) ||
             dynamic_cast<const ImplStmt*>(s) || dynamic_cast<const TraitStmt*>(s))
@@ -4837,11 +5508,21 @@ public:
         call("yen_print", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {toStr(v).v});
     }
 
-    void emitLet(const std::string& name, const Expression* init, const std::string* ann, bool mut) {
+    std::map<const LetStmt*, Ty> letHints;  // types completed from later uses
+
+    void emitLet(const std::string& name, const Expression* init, const std::string* ann, bool mut,
+                 const LetStmt* decl = nullptr) {
         TV v;
+        auto hint = decl ? letHints.find(decl) : letHints.end();
         if (ann) {
             Ty t = parseType(*ann);
             v = emitAs(init, t, "declaration of `" + name + "`");
+        } else if (hint != letHints.end()) {
+            Ty t = hint->second;
+            letHints.erase(hint);
+            v = emitAs(init, t, "declaration of `" + name + "`");
+        } else if (cur->isMain && cur->scopes.size() == 1 && globals.count(name) && globals[name].t.known()) {
+            v = emitAs(init, globals[name].t, "declaration of `" + name + "`");
         } else {
             v = emitExpr(init);
         }
@@ -4970,7 +5651,26 @@ public:
                 return;
             }
         }
-        TV coll = emitExpr(f->iterable.get());
+        emitForIn(f->iterable.get(), f->body.get(), [&](const TV& el) { defineLocal(f->var, el, false); }, false);
+    }
+
+    // for (a, b) in tuples / arrays, and for (key, value) in map.
+    void emitForDestructure(const ForDestructureStmt* fd) {
+        emitForIn(fd->iterable.get(), fd->body.get(),
+                  [&](const TV& el) { bindDestructure(fd->vars, el, false); }, fd->vars.size() == 2);
+    }
+
+    // Iterates an array (or a map's keys, or a string's characters), binding
+    // each element with `bind`. With `mapPairs`, a map yields (key, value).
+    void emitForIn(const Expression* iterable, const Statement* body, const std::function<void(const TV&)>& bind,
+                   bool mapPairs) {
+        TV coll = emitExpr(iterable);
+        TV vals;
+        if (coll.t.k == Ty::Map && mapPairs) {
+            Ty vt = *coll.t.elem;
+            vals = own(TV(call("yen_map_values", ptrTy(), {ptrTy(), ptrTy()}, {coll.v, retainSlotOrNull(vt)}),
+                          Ty::arrayT(vt)));
+        }
         if (coll.t.k == Ty::Map)
             coll = own(TV(call("yen_map_keys", ptrTy(), {ptrTy()}, {coll.v}), Ty::arrayT(Ty::strT())));
         if (coll.t.k == Ty::Str)
@@ -4994,9 +5694,18 @@ public:
         b->SetInsertPoint(bodyBB);
         pushScope();
         llvm::Value* el = b->CreateLoad(llType(et), b->CreateInBoundsGEP(llType(et), arrData(coll.v), idx));
-        defineLocal(f->var, TV(el, et), false);  // retained for the iteration
+        if (vals.v) {
+            const Ty& vt = *vals.t.elem;
+            llvm::Value* val = b->CreateLoad(llType(vt), b->CreateInBoundsGEP(llType(vt), arrData(vals.v), idx));
+            Ty pt = Ty::tupleT({et, vt});
+            llvm::Value* pair = llvm::UndefValue::get(llType(pt));
+            pair = b->CreateInsertValue(b->CreateInsertValue(pair, el, {0}), val, {1});
+            bind(TV(pair, pt));  // borrowed from the key/value arrays
+        } else {
+            bind(TV(el, et));  // retained for the iteration
+        }
         cur->loops.push_back({endBB, stepBB, cur->scopes.size(), cur->temps.size()});
-        emitStmt(f->body.get());
+        emitStmt(body);
         cur->loops.pop_back();
         popScope();
         if (!terminated()) b->CreateBr(stepBB);
@@ -5263,6 +5972,7 @@ public:
             initDebugInfo();
             collect(program, true);
             resolveDeclarations();
+            computeThrows();
 
             // Top-level variables become globals so functions can use them.
             Env genv;
@@ -5290,6 +6000,16 @@ public:
                     name = l->name;
                     mut = l->isMutable;
                     t = l->typeAnnotation ? parseType(*l->typeAnnotation) : inferExpr(l->expression.get(), genv);
+                    if (!l->typeAnnotation) t = literalShape(l->expression.get(), t);
+                    if (!l->typeAnnotation && incompleteType(t)) {
+                        std::vector<const Statement*> rest;
+                        bool after = false;
+                        for (const Statement* m : mainStmts) {
+                            if (after) rest.push_back(m);
+                            if (m == s) after = true;
+                        }
+                        t = refineFromUses(name, t, rest, genv);
+                    }
                 } else if (auto* c = dynamic_cast<const ConstStmt*>(s)) {
                     name = c->name;
                     t = parseType(c->typeAnnotation);

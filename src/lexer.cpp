@@ -352,6 +352,14 @@ void Lexer::identifier() {
 
     auto it = keywords.find(text);
     TokenType type = it != keywords.end() ? it->second : TokenType::Identifier;
+    // `data` is a keyword only in `data class`; elsewhere it is a name.
+    if (type == TokenType::Data) {
+        size_t j = current;
+        while (j < source.size() && (source[j] == ' ' || source[j] == '\t')) j++;
+        bool cls = source.compare(j, 5, "class") == 0 &&
+                   (j + 5 >= source.size() || !(std::isalnum((unsigned char)source[j + 5]) || source[j + 5] == '_'));
+        if (!cls) type = TokenType::Identifier;
+    }
     addToken(type);
 }
 
@@ -378,7 +386,9 @@ void Lexer::number() {
 
     while (std::isdigit(peek())) advance();
 
-    if (peek() == '.' && std::isdigit(peekNext())) {
+    // `t.0.1` is two tuple indices, not the float 0.1.
+    bool afterDot = !tokens.empty() && tokens.back().type == TokenType::Dot;
+    if (!afterDot && peek() == '.' && std::isdigit(peekNext())) {
         isFloat = true;
         advance(); // consume '.'
         while (std::isdigit(peek())) advance();

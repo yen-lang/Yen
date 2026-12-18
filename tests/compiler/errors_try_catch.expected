@@ -1,0 +1,18 @@
+Caught: Something went wrong
+Division error caught: attempt to divide by zero
+Inner: inner error
+Outer: outer error
+6
+bad: ValueError: negative age -4
+parse: cannot convert string 'abc' to int
+finally runs
+index out of bounds: the len is 3 but the index is 10
+key not found: "zz"
+  checked 0
+  checked 1
+1
+  checked 0
+err: not found
+inner finally
+rethrown: IOError: disk
+After try/catch

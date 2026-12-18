@@ -432,8 +432,22 @@ Value Interpreter::evalExpr(const Expression* expr) {
     }
 
     // ---- GetExpr: field access ----
+    if (auto tuple = dynamic_cast<const TupleExpr*>(expr)) {
+        std::vector<Value> result;  // tuples are lists at run time
+        for (const auto& e : tuple->elements) result.push_back(evalExpr(e.get()));
+        return result;
+    }
     if (auto getExpr = dynamic_cast<const GetExpr*>(expr)) {
         Value object = evalExpr(getExpr->object.get());
+
+        // Tuple element: t.0
+        if (!getExpr->name.empty() && std::isdigit((unsigned char)getExpr->name[0]) &&
+            object.holds_alternative<std::vector<Value>>()) {
+            const auto& items = object.get<std::vector<Value>>();
+            size_t i = std::stoul(getExpr->name);
+            if (i >= items.size()) throw std::runtime_error("Tuple index " + getExpr->name + " out of range.");
+            return items[i];
+        }
 
         if (object.holds_alternative<std::shared_ptr<ObjectInstance>>()) {
             auto instance = object.get<std::shared_ptr<ObjectInstance>>();
@@ -1284,6 +1298,21 @@ Value Interpreter::evalExpr(const Expression* expr) {
                 }
                 if (method == "len") return Value(static_cast<int>(list.size()));
                 if (method == "is_empty") return Value(list.empty());
+                if (method == "enumerate") {
+                    std::vector<Value> r;
+                    for (size_t i = 0; i < list.size(); ++i)
+                        r.push_back(Value(std::vector<Value>{Value(static_cast<int>(i)), list[i]}));
+                    return Value(r);
+                }
+                if (method == "zip") {
+                    if (primArgs.empty() || !primArgs[0].holds_alternative<std::vector<Value>>())
+                        throw std::runtime_error("zip() needs a list.");
+                    const auto& other = primArgs[0].get<std::vector<Value>>();
+                    std::vector<Value> r;
+                    for (size_t i = 0; i < std::min(list.size(), other.size()); ++i)
+                        r.push_back(Value(std::vector<Value>{list[i], other[i]}));
+                    return Value(r);
+                }
                 throw std::runtime_error("Unknown list method: " + method);
             }
 
@@ -1844,6 +1873,12 @@ Value Interpreter::evalExpr(const Expression* expr) {
     // ---- BinaryExpr ----
     if (auto bin = dynamic_cast<const BinaryExpr*>(expr)) {
         Value left = evalExpr(bin->left.get());
+        // `&&` and `||` short-circuit: the right side runs only when needed.
+        if ((bin->op == BinaryOp::And || bin->op == BinaryOp::Or) && left.holds_alternative<bool>()) {
+            bool l = left.get<bool>();
+            if (bin->op == BinaryOp::And && !l) return Value(false);
+            if (bin->op == BinaryOp::Or && l) return Value(true);
+        }
         Value right = evalExpr(bin->right.get());
 
         // Operator overloading: check for dunder methods on ClassInstance
@@ -2776,6 +2811,17 @@ void Interpreter::execute(const Statement* stmt) {
             } else {
                 instance->fields[propName] = value;
             }
+        } else if (object.holds_alternative<std::vector<Value>>() && index.holds_alternative<std::string>() &&
+                   !index.get<std::string>().empty() && std::isdigit((unsigned char)index.get<std::string>()[0])) {
+            // Tuple element: t.0 = value (tuples are lists; write back to the variable)
+            auto items = object.get<std::vector<Value>>();
+            size_t i = std::stoul(index.get<std::string>());
+            if (i >= items.size()) throw std::runtime_error("Tuple index " + index.get<std::string>() + " out of range.");
+            items[i] = value;
+            auto* var = dynamic_cast<const VariableExpr*>(set->object.get());
+            if (!var) throw std::runtime_error("Tuple element assignment needs a variable.");
+            if (immutableVars.count(var->name)) throw std::runtime_error("Cannot assign to immutable variable '" + var->name + "'.");
+            variables[var->name] = Value(items);
         } else {
             throw std::runtime_error("Trying to set property on something that is not an object or class instance.");
         }
@@ -3279,6 +3325,14 @@ void Interpreter::execute(const Statement* stmt) {
                 }
             }
 
+            // try/finally without catch: run finally, keep propagating.
+            if (!tryCatch->catchBlock) {
+                if (tryCatch->finallyBlock) {
+                    try { execute(tryCatch->finallyBlock.get()); } catch (...) {}
+                }
+                throw;
+            }
+
             // Bind the error message to the error variable
             variables[tryCatch->errorVar] = errorMsg;
 
@@ -3494,6 +3548,13 @@ void Interpreter::execute(const Statement* stmt) {
     else if (auto forDestructure = dynamic_cast<const ForDestructureStmt*>(stmt)) {
         Value listVal = evalExpr(forDestructure->iterable.get());
 
+        // for (key, value) in map: iterate over [key, value] pairs.
+        if (listVal.holds_alternative<std::unordered_map<std::string, Value>>()) {
+            std::vector<Value> pairs;
+            for (const auto& [k, v] : listVal.get<std::unordered_map<std::string, Value>>())
+                pairs.push_back(Value(std::vector<Value>{Value(k), v}));
+            listVal = Value(pairs);
+        }
         if (!listVal.holds_alternative<std::vector<Value>>()) {
             throw std::runtime_error("For-in destructuring requires a list.");
         }

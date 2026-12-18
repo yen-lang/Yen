@@ -1,0 +1,9 @@
+func check(n: int) {
+    if (n > 3) {
+        throw "too big: " + str(n);
+    }
+}
+check(1);
+print "ok";
+check(7);
+print "unreachable";
