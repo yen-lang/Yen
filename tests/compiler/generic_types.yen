@@ -1,0 +1,65 @@
+struct Pair<A, B> {
+    first: A;
+    second: B;
+    func swap() -> Pair<B, A> {
+        return Pair(this.second, this.first);
+    }
+}
+
+struct Stack<T> {
+    items: [T];
+    func push(item: T) { this.items.push(item); }
+    func pop() -> Option<T> {
+        if (len(this.items) == 0) { return None; }
+        return Some(this.items.pop());
+    }
+    func peek() -> Option<T> {
+        if (len(this.items) == 0) { return None; }
+        return Some(this.items[len(this.items) - 1]);
+    }
+    func size() -> int { return len(this.items); }
+}
+
+func first<T>(xs: [T]) -> Option<T> {
+    if (len(xs) == 0) { return None; }
+    return Some(xs[0]);
+}
+
+func largest<T>(xs: [T]) -> T {
+    var best = xs[0];
+    for x in xs {
+        if (x > best) { best = x; }
+    }
+    return best;
+}
+
+let p = Pair(1, "one");
+print p;
+print p.first + 1;
+let q = p.swap();
+print q.first + "!";
+
+var s = Stack<int>([]);
+s.push(10);
+s.push(20);
+print s.size();
+print s.pop();
+print s.peek();
+
+let words: Stack<string> = Stack([]);
+var w = words;
+w.push("hello");
+print w.peek().unwrap();
+
+print first([3, 4]);
+print first(["x"]);
+print largest([3, 9, 2]);
+print largest(["pear", "apple"]);
+print largest([1.5, 0.5]);
+
+let nested = Pair(Pair(1, 2), [true, false]);
+print nested.first.second;
+let ps: [Pair<string, int>] = [Pair("a", 1), Pair("b", 2)];
+var total = 0;
+for pr in ps { total += pr.second; }
+print total;

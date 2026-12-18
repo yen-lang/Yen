@@ -223,6 +223,12 @@ public:
         llvm::StructType* llty = nullptr;
         std::map<std::string, const FunctionStmt*> methods;
         bool resolved = false;
+        // Generics: a generic declaration (`struct Pair<A, B>`) is a template;
+        // each use (`Pair<int, string>`) is an instantiation with its own layout.
+        std::vector<std::string> typeParams;
+        bool generic = false;
+        std::string base;                    // instantiation: the template's name
+        std::map<std::string, Ty> typeArgs;  // instantiation: A -> int, ...
         int fieldIndex(const std::string& f) const {
             for (size_t i = 0; i < fields.size(); ++i) if (fields[i] == f) return (int)i;
             return -1;
@@ -642,6 +648,185 @@ public:
         return {s, ""};
     }
 
+    // ---- generics
+    // Type parameters in scope while typing a generic instantiation.
+    std::vector<std::map<std::string, Ty>> typeParamStack;
+    struct TypeParamScope {
+        std::vector<std::map<std::string, Ty>>& stack;
+        bool pushed;
+        // Every function instance gets its own (possibly empty) frame: only
+        // the innermost frame is visible, so names never leak across calls.
+        TypeParamScope(std::vector<std::map<std::string, Ty>>& st, std::map<std::string, Ty> m)
+            : stack(st), pushed(true) { stack.push_back(std::move(m)); }
+        ~TypeParamScope() { if (pushed) stack.pop_back(); }
+    };
+
+    // `Pair` + [int, string] -> "Pair<int, string>", laid out on first use.
+    std::string instantiateStruct(const std::string& baseName, const std::vector<Ty>& args) {
+        auto& g = structs[baseName];
+        if (args.size() != g.typeParams.size())
+            fail("`" + baseName + "` takes " + std::to_string(g.typeParams.size()) + " type argument(s), got " +
+                 std::to_string(args.size()));
+        std::string name = baseName + "<";
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (!args[i].known()) fail("cannot instantiate `" + baseName + "` with an unknown type");
+            name += (i ? ", " : "") + args[i].str();
+        }
+        name += ">";
+        if (structs.count(name)) return name;
+        StructInfo si;
+        si.decl = g.decl;
+        si.fields = g.fields;
+        si.methods = g.methods;
+        si.base = baseName;
+        for (size_t i = 0; i < args.size(); ++i) si.typeArgs[g.typeParams[i]] = args[i];
+        si.llty = llvm::StructType::create(*ctx, "struct." + name);
+        auto& inst = structs[name];
+        inst = std::move(si);
+        TypeParamScope scope(typeParamStack, inst.typeArgs);
+        std::vector<llvm::Type*> body;
+        for (size_t i = 0; i < inst.fields.size(); ++i) {
+            const std::string& ft = i < inst.decl->fieldTypes.size() ? inst.decl->fieldTypes[i] : "";
+            if (ft.empty()) fail("generic struct `" + baseName + "`: field `" + inst.fields[i] + "` needs a type");
+            Ty t = parseType(ft);
+            if (t.k == Ty::Struct && t.name == name)
+                fail("type `" + name + "` contains itself by value; use an array field to make it indirect");
+            inst.types.push_back(t);
+            body.push_back(llType(t));
+        }
+        inst.llty->setBody(body);
+        inst.resolved = true;
+        return name;
+    }
+
+    // Binds type parameters by matching an annotation against a concrete type.
+    void unifyAnn(const std::string& annIn, const Ty& t, const std::vector<std::string>& tps,
+                  std::map<std::string, Ty>& out) {
+        std::string ann = annIn;
+        while (!ann.empty() && ann.front() == ' ') ann.erase(0, 1);
+        while (!ann.empty() && ann.back() == ' ') ann.pop_back();
+        if (ann.empty() || !t.known()) return;
+        if (std::find(tps.begin(), tps.end(), ann) != tps.end()) {
+            if (!out.count(ann)) out[ann] = t;
+            return;
+        }
+        auto inner = [&](size_t from, size_t trim) { return ann.substr(from, ann.size() - from - trim); };
+        if (ann.front() == '[' && ann.back() == ']' && t.k == Ty::Array) return unifyAnn(inner(1, 1), *t.elem, tps, out);
+        if (ann.rfind("Option<", 0) == 0 && t.k == Ty::Option) return unifyAnn(inner(7, 1), *t.elem, tps, out);
+        if (ann.rfind("Result<", 0) == 0 && t.k == Ty::Result) {
+            auto [a, b2] = splitTop(inner(7, 1), ',');
+            unifyAnn(a, *t.elem, tps, out);
+            unifyAnn(b2, *t.err, tps, out);
+            return;
+        }
+        if (ann.front() == '{' && ann.back() == '}' && t.k == Ty::Map) {
+            auto [k, v] = splitTop(inner(1, 1), ':');
+            return unifyAnn(v, *t.elem, tps, out);
+        }
+        if (ann.front() == '(' && ann.back() == ')' && t.k == Ty::Tuple) {
+            std::string rest = inner(1, 1);
+            for (size_t i = 0; !rest.empty() && i < t.elems.size(); ++i) {
+                auto [a, r] = splitTop(rest, ',');
+                unifyAnn(a, t.elems[i], tps, out);
+                rest = r;
+            }
+            return;
+        }
+        if (auto lt = ann.find('<'); lt != std::string::npos && ann.back() == '>' && t.k == Ty::Struct) {
+            auto& si = structInfo(t.name);
+            if (si.base != ann.substr(0, lt)) return;
+            std::string rest = ann.substr(lt + 1, ann.size() - lt - 2);
+            auto& g = structs[si.base];
+            for (size_t i = 0; !rest.empty() && i < g.typeParams.size(); ++i) {
+                auto [a, r] = splitTop(rest, ',');
+                unifyAnn(a, si.typeArgs[g.typeParams[i]], tps, out);
+                rest = r;
+            }
+        }
+    }
+
+    // Type parameters visible in an instance of `fn` (method of `structName`).
+    std::map<std::string, Ty> typeArgsFor(const FunctionStmt* fn, const std::string& structName,
+                                          const std::vector<Ty>& args) {
+        std::map<std::string, Ty> m;
+        if (!structName.empty()) {
+            auto it = structs.find(structName);
+            if (it != structs.end()) m = it->second.typeArgs;
+        }
+        if (fn && !fn->typeParams.empty()) {
+            std::map<std::string, Ty> bound;
+            for (size_t i = 0; i < args.size() && i < fn->parameterTypes.size(); ++i)
+                unifyAnn(fn->parameterTypes[i], args[i], fn->typeParams, bound);
+            for (auto& tp : fn->typeParams) {
+                auto b2 = bound.find(tp);
+                if (b2 != bound.end()) m[tp] = b2->second;
+            }
+        }
+        return m;
+    }
+
+    static bool mentionsTypeParam(const std::string& ann, const std::vector<std::string>& tps) {
+        if (tps.empty()) return false;
+        std::string word;
+        for (size_t i = 0; i <= ann.size(); ++i) {
+            char ch = i < ann.size() ? ann[i] : ' ';
+            if (std::isalnum((unsigned char)ch) || ch == '_') { word += ch; continue; }
+            if (!word.empty() && std::find(tps.begin(), tps.end(), word) != tps.end()) return true;
+            word.clear();
+        }
+        return false;
+    }
+
+    bool typeParamsBound(const FunctionStmt* fn, const std::map<std::string, Ty>& m) {
+        for (auto& tp : fn->typeParams) if (!m.count(tp)) return false;
+        return true;
+    }
+
+    // Which instantiation a construction `Name(args)` builds.
+    std::string ctorStruct(const std::string& name, const CallExpr* c, const std::vector<Ty>& args, const Ty* hint,
+                           bool forEmit) {
+        auto& g = structs[name];
+        if (!g.generic) return name;
+        auto* v = dynamic_cast<const VariableExpr*>(c->callee.get());
+        if (v && !v->typeArgs.empty()) return parseType(name + v->typeArgs).name;
+        if (hint && hint->k == Ty::Struct && structs.count(hint->name) && structs[hint->name].base == name)
+            return hint->name;
+        std::map<std::string, Ty> bound;
+        auto init = g.methods.find("init");
+        for (size_t i = 0; i < args.size(); ++i) {
+            std::string nm = i < c->argumentNames.size() ? c->argumentNames[i] : "";
+            std::string ann;
+            if (init != g.methods.end()) {
+                const FunctionStmt* f = init->second;
+                size_t k = i;
+                if (!nm.empty()) {
+                    auto pit = std::find(f->parameters.begin(), f->parameters.end(), nm);
+                    k = pit == f->parameters.end() ? f->parameters.size() : (size_t)(pit - f->parameters.begin());
+                }
+                if (k < f->parameterTypes.size()) ann = f->parameterTypes[k];
+            } else {
+                size_t k = i;
+                if (!nm.empty()) {
+                    auto fit = std::find(g.fields.begin(), g.fields.end(), nm);
+                    k = fit == g.fields.end() ? g.fields.size() : (size_t)(fit - g.fields.begin());
+                }
+                if (k < g.decl->fieldTypes.size()) ann = g.decl->fieldTypes[k];
+            }
+            unifyAnn(ann, args[i], g.typeParams, bound);
+        }
+        std::vector<Ty> targs;
+        for (auto& tp : g.typeParams) {
+            auto b2 = bound.find(tp);
+            if (b2 == bound.end()) {
+                if (!forEmit) return "";
+                fail("cannot infer the type parameter `" + tp + "` of `" + name + "`; write `" + name + "<...>(...)` "
+                     "or annotate the variable (e.g. `let s: " + name + "<int> = ...`)");
+            }
+            targs.push_back(b2->second);
+        }
+        return instantiateStruct(name, targs);
+    }
+
     Ty parseType(const std::string& s) {
         if (s.size() >= 2 && s.front() == '(' && s.back() == ')') {
             std::vector<Ty> es;
@@ -684,6 +869,25 @@ public:
         };
         auto it = prims.find(s);
         if (it != prims.end()) return it->second;
+        if (!typeParamStack.empty()) {
+            auto f = typeParamStack.back().find(s);
+            if (f != typeParamStack.back().end()) return f->second;
+        }
+        if (auto lt = s.find('<'); lt != std::string::npos && s.back() == '>') {
+            std::string baseName = s.substr(0, lt);
+            auto g = structs.find(baseName);
+            if (g == structs.end() || !g->second.generic) fail("`" + baseName + "` is not a generic type");
+            std::vector<Ty> args;
+            std::string rest = s.substr(lt + 1, s.size() - lt - 2);
+            while (!rest.empty()) {
+                auto [a, r] = splitTop(rest, ',');
+                args.push_back(parseType(a));
+                rest = r;
+            }
+            return Ty::structT(instantiateStruct(baseName, args));
+        }
+        if (structs.count(s) && structs[s].generic)
+            fail("generic struct `" + s + "` needs type arguments (e.g. `" + s + "<int>`)");
         if (structs.count(s)) return Ty::structT(s);
         if (enums.count(s)) return Ty::enumT(s);
         if (classes.count(s)) return Ty::classT(s);
@@ -1230,6 +1434,8 @@ public:
             StructInfo si;
             si.decl = st;
             si.fields = st->fields;
+            si.typeParams = st->typeParams;
+            si.generic = !st->typeParams.empty();
             for (auto* m : st->methods) si.methods[m->name] = m;
             si.llty = llvm::StructType::create(*ctx, "struct." + st->name);
             structs[st->name] = std::move(si);
@@ -1446,6 +1652,7 @@ public:
     void resolveDeclarations() {
         // Struct field types (may reference other structs).
         for (auto& [name, si] : structs) {
+            if (si.generic) continue;  // typed per instantiation
             curLine = si.decl->location.line;
             for (size_t i = 0; i < si.fields.size(); ++i) {
                 const std::string& ft = i < si.decl->fieldTypes.size() ? si.decl->fieldTypes[i] : "";
@@ -1515,7 +1722,7 @@ public:
             }
             visiting.erase(n);
         };
-        for (auto& [name, si] : structs) resolve(name);
+        for (auto& [name, si] : structs) if (!si.generic && si.base.empty()) resolve(name);
         for (auto& [name, ei] : enums) if (ei.hasData) resolve(name);
 
         // impl blocks: attach methods (and trait defaults) to structs.
@@ -2086,7 +2293,10 @@ public:
             for (auto& a : c->arguments) args.push_back(inferExpr(a.get(), env));
             if (local.isCallable()) return callResultType(local, args);
             if (local.k == Ty::Unknown && !functions.count(v->name)) {
-                if (structs.count(v->name)) return Ty::structT(v->name);
+                if (structs.count(v->name)) {
+                    std::string sn = ctorStruct(v->name, c, args, nullptr, false);
+                    return sn.empty() ? Ty::unknown() : Ty::structT(sn);
+                }
                 if (classes.count(v->name)) {
                     bool allKnown = true;
                     for (auto& a : args) allKnown = allKnown && a.known();
@@ -2208,6 +2418,9 @@ public:
 
     Ty inferInstanceReturn(const FunctionStmt* fn, const std::string& structName, bool hasThis,
                            const std::vector<Ty>& args, const CallExpr* c) {
+        auto targs = typeArgsFor(fn, structName, args);
+        if (!typeParamsBound(fn, targs)) return Ty::unknown();
+        TypeParamScope tpScope(typeParamStack, targs);
         std::vector<Ty> params;
         if (!paramTypesFor(fn, args, c, params, false)) return Ty::unknown();
         std::string key = instanceKey(fn, structName, hasThis, params);
@@ -2868,7 +3081,7 @@ public:
                 if (structInfo(v.t.name).methods.count("toString"))
                     return toStr(callInstance(structInfo(v.t.name).methods["toString"], v.t.name, pinToSlot(v), {}));
                 auto& si = structInfo(v.t.name);
-                TV str = lit(v.t.name + "(");
+                TV str = lit((si.base.empty() ? v.t.name : si.base) + "(");
                 for (size_t i = 0; i < si.fields.size(); ++i) {
                     str = cat(str, lit((i ? ", " : "") + si.fields[i] + ": "));
                     TV fv(b->CreateExtractValue(v.v, {(unsigned)i}), si.types[i]);
@@ -4328,7 +4541,9 @@ public:
     // ======================================================================
     // Evaluates call arguments for a user function, honoring named arguments,
     // defaults and parameter annotations.
-    std::vector<TV> evalArgs(const FunctionStmt* fn, const CallExpr* c) {
+    // `owner`: the struct whose method is called (its type parameters are
+    // visible in the parameter annotations).
+    std::vector<TV> evalArgs(const FunctionStmt* fn, const CallExpr* c, const std::string& owner = "") {
         size_t n = fn->parameters.size();
         std::vector<const Expression*> slots(n, nullptr);
         size_t pos = 0;
@@ -4352,8 +4567,19 @@ public:
             if (!ex && i < fn->parameterDefaults.size()) ex = fn->parameterDefaults[i].get();
             if (!ex) fail("missing argument `" + fn->parameters[i] + "` in call to `" + fn->name + "`");
             const std::string& ann = i < fn->parameterTypes.size() ? fn->parameterTypes[i] : "";
-            if (!ann.empty()) out.push_back(emitAs(ex, parseType(ann), "argument `" + fn->parameters[i] + "`"));
-            else out.push_back(emitExpr(ex));
+            if (!ann.empty() && !mentionsTypeParam(ann, fn->typeParams)) {
+                Ty pt;
+                {
+                    auto it = owner.empty() ? structs.end() : structs.find(owner);
+                    TypeParamScope sc(typeParamStack, it != structs.end() ? it->second.typeArgs
+                                                                          : (typeParamStack.empty() ? std::map<std::string, Ty>{}
+                                                                                                    : typeParamStack.back()));
+                    pt = parseType(ann);
+                }
+                out.push_back(emitAs(ex, pt, "argument `" + fn->parameters[i] + "`"));
+            } else {
+                out.push_back(emitExpr(ex));
+            }
         }
         return out;
     }
@@ -4371,7 +4597,16 @@ public:
             if (!shadowed && !functions.count(v->name) &&
                 (v->name == "Some" || v->name == "Ok" || v->name == "Err"))
                 return emitWrapCtor(v->name, c, hint);
-            if (!shadowed && structs.count(v->name)) return emitConstructor(v->name, c);
+            if (!shadowed && structs.count(v->name)) {
+                std::string sn = v->name;
+                if (structs[sn].generic) {
+                    std::vector<Ty> argTys;
+                    Env env = envFromCurrent();
+                    for (auto& a : c->arguments) argTys.push_back(inferExpr(a.get(), env));
+                    sn = ctorStruct(v->name, c, argTys, hint, true);
+                }
+                return emitConstructor(sn, c);
+            }
             if (!shadowed && classes.count(v->name)) return emitNew(v->name, c);
             if (!shadowed && functions.count(v->name)) {
                 const FunctionStmt* fn = functions[v->name];
@@ -4429,7 +4664,7 @@ public:
                 llvm::Value* self = obj.ptr;
                 if (!obj.owningRoot && hasRC(obj.t))
                     self = pinToSlot(TV(b->CreateLoad(llType(obj.t), obj.ptr), obj.t));
-                std::vector<TV> args = evalArgs(m->second, c);
+                std::vector<TV> args = evalArgs(m->second, c, obj.t.name);
                 return callInstance(m->second, obj.t.name, self, args);
             }
             bool localVar = false;
@@ -4516,7 +4751,7 @@ public:
         if (init != si.methods.end()) {
             auto* tmp = entryAlloca(si.llty, "new." + sname);
             b->CreateStore(llvm::Constant::getNullValue(si.llty), tmp);
-            std::vector<TV> args = evalArgs(init->second, c);
+            std::vector<TV> args = evalArgs(init->second, c, sname);
             callInstance(init->second, sname, tmp, args);
             return own(TV(b->CreateLoad(si.llty, tmp), st));
         }
@@ -4560,6 +4795,13 @@ public:
 
     FnInstance& getInstance(const FunctionStmt* fn, const std::string& structName, bool hasThis,
                             const std::vector<Ty>& argTys) {
+        auto targs = typeArgsFor(fn, structName, argTys);
+        if (!typeParamsBound(fn, targs)) {
+            std::string got;
+            for (auto& a : argTys) got += (got.empty() ? "" : ", ") + a.str();
+            fail("cannot infer the type parameters of `" + fn->name + "` from arguments (" + got + ")");
+        }
+        TypeParamScope tpScope(typeParamStack, targs);
         std::vector<Ty> params;
         paramTypesFor(fn, argTys, nullptr, params, true);
         std::string key = instanceKey(fn, structName, hasThis, params);
@@ -6027,6 +6269,14 @@ public:
                         if (dynamic_cast<const MapExpr*>(l->expression.get()))
                             fail("cannot infer the value type of `" + name + "`; annotate it (e.g. `let " + name +
                                  ": {string: int} = {};`)");
+                        if (auto* call = dynamic_cast<const CallExpr*>(l->expression.get())) {
+                            auto* cv = dynamic_cast<const VariableExpr*>(call->callee.get());
+                            if (cv && structs.count(cv->name) && structs[cv->name].generic) {
+                                std::vector<Ty> argTys;
+                                for (auto& a : call->arguments) argTys.push_back(inferExpr(a.get(), genv));
+                                ctorStruct(cv->name, call, argTys, nullptr, true);  // explains what is missing
+                            }
+                        }
                     }
                     fail("cannot infer the type of `" + name + "`; add a type annotation");
                 }
@@ -6061,7 +6311,7 @@ public:
             // Eagerly compile fully annotated (and exported) functions so their
             // errors surface even when unused, and exports exist for linking.
             for (auto& [name, fn] : functions) {
-                bool typed = fn->parameterTypes.size() == fn->parameters.size();
+                bool typed = fn->parameterTypes.size() == fn->parameters.size() && fn->typeParams.empty();
                 for (auto& pt : fn->parameterTypes) if (pt.empty()) typed = false;
                 if (typed && fn->body) {
                     getInstance(fn, "", false, {});

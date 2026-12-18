@@ -1188,6 +1188,13 @@ Value Interpreter::evalExpr(const Expression* expr) {
                                 variables[recv->name] = Value(list);
                             }
                         }
+                    } else if (auto field = dynamic_cast<const GetExpr*>(getExpr->object.get())) {
+                        // `this.items.push(x)`: store the list back into the field.
+                        Value owner = evalExpr(field->object.get());
+                        if (owner.holds_alternative<std::shared_ptr<ClassInstance>>())
+                            owner.get<std::shared_ptr<ClassInstance>>()->fields[field->name] = Value(list);
+                        else if (owner.holds_alternative<std::shared_ptr<ObjectInstance>>())
+                            owner.get<std::shared_ptr<ObjectInstance>>()->fields[field->name] = Value(list);
                     }
                 };
                 if (method == "length") return Value(static_cast<int>(list.size()));

@@ -182,7 +182,17 @@ std::string Parser::parseTypeName() {
     }
     if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
         match(TokenType::Bool) || match(TokenType::Str)) {
-        return tokens[current - 1].lexeme;
+        std::string name = tokens[current - 1].lexeme;
+        if (match(TokenType::Less)) {  // generic type: Pair<int, string>
+            name += "<";
+            do {
+                if (name.back() != '<') name += ", ";
+                name += parseTypeName();
+            } while (match(TokenType::Comma));
+            consumeTypeClose();
+            name += ">";
+        }
+        return name;
     }
     error(peek(), "Expected type name.");
     throw std::runtime_error("Expected type name.");
@@ -648,6 +658,7 @@ std::unique_ptr<Statement> Parser::assertStatement() {
 std::unique_ptr<Statement> Parser::functionStatement() {
     consume(TokenType::Identifier, "Expected function name.");
     std::string name = tokens[current - 1].lexeme;
+    std::vector<std::string> typeParams = parseTypeParams();
     consume(TokenType::LParen, "Expected '(' after function name.");
 
     std::vector<std::string> params;
@@ -690,12 +701,16 @@ std::unique_ptr<Statement> Parser::functionStatement() {
 
     // Abstract methods: func name(params); (no body)
     if (match(TokenType::Semicolon)) {
-        return std::make_unique<FunctionStmt>(name, std::move(params), nullptr, std::move(paramTypes), returnType, std::move(paramDefaults));
+        auto decl = std::make_unique<FunctionStmt>(name, std::move(params), nullptr, std::move(paramTypes), returnType, std::move(paramDefaults));
+        decl->typeParams = typeParams;
+        return decl;
     }
 
     consume(TokenType::LBrace, "Expected '{' to open function body.");
     auto body = blockStatement();
-    return std::make_unique<FunctionStmt>(name, std::move(params), std::move(body), std::move(paramTypes), returnType, std::move(paramDefaults));
+    auto fn = std::make_unique<FunctionStmt>(name, std::move(params), std::move(body), std::move(paramTypes), returnType, std::move(paramDefaults));
+    fn->typeParams = typeParams;
+    return fn;
 }
 
 std::unique_ptr<Statement> Parser::returnStatement() {
@@ -910,9 +925,45 @@ std::unique_ptr<Statement> Parser::switchStatement() {
 // Struct and class
 // ============================================================================
 
+std::vector<std::string> Parser::parseTypeParams() {
+    std::vector<std::string> tps;
+    if (!match(TokenType::Less)) return tps;
+    do {
+        consume(TokenType::Identifier, "Expected a type parameter name.");
+        tps.push_back(previous().lexeme);
+    } while (match(TokenType::Comma));
+    consumeTypeClose();
+    return tps;
+}
+
+// At `<` after an identifier: does `<types>(` follow? (generic call or
+// construction such as `Stack<int>()`, not a comparison)
+bool Parser::genericCallAhead() {
+    if (!check(TokenType::Less)) return false;
+    size_t i = current + 1;
+    int depth = 1;
+    while (i < tokens.size()) {
+        TokenType t = tokens[i].type;
+        if (t == TokenType::Less) depth++;
+        else if (t == TokenType::Greater) depth--;
+        else if (t == TokenType::RightShift) depth -= 2;
+        else if (!(t == TokenType::Identifier || t == TokenType::Int || t == TokenType::Float ||
+                   t == TokenType::Bool || t == TokenType::Str || t == TokenType::Comma ||
+                   t == TokenType::LBracket || t == TokenType::RBracket || t == TokenType::LParen ||
+                   t == TokenType::RParen || t == TokenType::LBrace || t == TokenType::RBrace ||
+                   t == TokenType::Colon || t == TokenType::Option || t == TokenType::Result))
+            return false;
+        i++;
+        if (depth == 0) return i < tokens.size() && tokens[i].type == TokenType::LParen;
+        if (depth < 0) return false;
+    }
+    return false;
+}
+
 std::unique_ptr<Statement> Parser::structStatement() {
     consume(TokenType::Identifier, "Expected struct name.");
     std::string name = tokens[current - 1].lexeme;
+    std::vector<std::string> typeParams = parseTypeParams();
     consume(TokenType::LBrace, "Expected '{' after struct name.");
 
     std::vector<std::string> fields;
@@ -946,6 +997,7 @@ std::unique_ptr<Statement> Parser::structStatement() {
 
     consume(TokenType::RBrace, "Expected '}' to close struct.");
     auto stmt = std::make_unique<StructStmt>(name, fields);
+    stmt->typeParams = typeParams;
     stmt->fieldTypes = std::move(fieldTypes);
     if (modern) {
         // Equivalent data class for the interpreter: positional constructor,
@@ -1155,6 +1207,7 @@ std::unique_ptr<Statement> Parser::extendStatement() {
 std::unique_ptr<Statement> Parser::implStatement() {
     consume(TokenType::Identifier, "Expected trait or type name after 'impl'.");
     std::string traitName = tokens[current - 1].lexeme;
+    parseTypeParams();  // impl Stack<T> { ... }: the parameters are the struct's
     std::string className;
     if (check(TokenType::LBrace)) {
         // Inherent impl: impl Point { func ... }
@@ -1727,7 +1780,18 @@ std::unique_ptr<Expression> Parser::primary() {
     if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
         match(TokenType::Bool) || match(TokenType::Str)) {
         std::string name = tokens[current - 1].lexeme;
-        std::unique_ptr<Expression> expr = std::make_unique<VariableExpr>(name);
+        auto var = std::make_unique<VariableExpr>(name);
+        if (genericCallAhead()) {  // Stack<int>(), first<int>(xs)
+            advance();  // '<'
+            std::string args = "<";
+            do {
+                if (args.size() > 1) args += ", ";
+                args += parseTypeName();
+            } while (match(TokenType::Comma));
+            consumeTypeClose();
+            var->typeArgs = args + ">";
+        }
+        std::unique_ptr<Expression> expr = std::move(var);
         return finishAccessAndCall(std::move(expr));
     }
 

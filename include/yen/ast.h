@@ -220,6 +220,7 @@ struct InputExpr : Expression {
 
 struct VariableExpr : Expression {
     std::string name;
+    std::string typeArgs;  // explicit generic arguments: `Stack<int>(...)` -> "<int>"
     VariableExpr(const std::string& n) : name(n) {}
     void accept(Visitor& v) override { v.visit(*this); }
 };
@@ -468,6 +469,7 @@ struct FunctionStmt : Statement {
     std::vector<std::unique_ptr<Expression>> parameterDefaults;  // default values (nullptr = required)
     std::string returnType;
     std::unique_ptr<Statement> body;
+    std::vector<std::string> typeParams;  // func first<T>(...)
 
     FunctionStmt(std::string n, std::vector<std::string> params, std::unique_ptr<Statement> b,
                  std::vector<std::string> paramTypes = {}, std::string retType = "",
@@ -600,6 +602,7 @@ public:
     std::vector<std::string> fieldTypes;
     // Methods declared inside the struct body. Owned by `classForm`.
     std::vector<FunctionStmt*> methods;
+    std::vector<std::string> typeParams;  // struct Pair<A, B> { ... }
     // For typed / method-bearing structs the parser also builds an equivalent
     // data class so the interpreter can run them (positional constructor,
     // methods, `Name(field: value)` printing). Null for legacy structs.

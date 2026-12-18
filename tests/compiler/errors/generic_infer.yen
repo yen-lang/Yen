@@ -1,0 +1,2 @@
+struct Stack<T> { items: [T]; }
+let s = Stack([]);

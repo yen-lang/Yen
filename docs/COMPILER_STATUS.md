@@ -40,6 +40,9 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Enums with data (tagged unions), nested patterns, guards, struct patterns,
   and exhaustiveness checking for enums, `Option`, `Result` and `bool`
 - String-keyed maps `{string: V}` (insertion ordered)
+- Generics: `struct Stack<T>`, `struct Pair<A, B>`, `func first<T>(xs: [T])`,
+  type arguments inferred from constructor arguments or annotations, or
+  explicit (`Stack<int>(...)`); each instantiation is monomorphized
 - Tuples `(a, b)` with `t.0` access, tuple types `(int, string)`, multiple
   return values, `let (a, b) = ...`, `let [a, b] = array`, `for (i, x) in
   enumerate(xs)`, `zip`, and `for (key, value) in map`

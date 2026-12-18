@@ -341,6 +341,38 @@ match (shape) {
 }
 ```
 
+## Generics
+
+Unannotated functions are already generic (specialized per call). Type
+parameters name the types explicitly, and generic structs hold any type:
+
+```yen
+struct Stack<T> {
+    items: [T];
+    func push(item: T) { this.items.push(item); }
+    func pop() -> Option<T> {
+        if (len(this.items) == 0) { return None; }
+        return Some(this.items.pop());
+    }
+}
+
+struct Pair<A, B> { first: A; second: B; }
+
+func largest<T>(xs: [T]) -> T {
+    var best = xs[0];
+    for x in xs { if (x > best) { best = x; } }
+    return best;
+}
+
+let p = Pair(1, "one");              // Pair<int, string>, inferred
+var s = Stack<int>([]);              // explicit type arguments
+let names: Stack<string> = Stack([]); // or from the annotation
+print largest([3, 9, 2]);            // 9
+```
+
+`yenc` compiles each instantiation (`Stack<int>`, `Stack<string>`) to its
+own native type, like C++ templates and Rust generics.
+
 ## Tuples and Destructuring
 
 A tuple groups a fixed number of values of different types:

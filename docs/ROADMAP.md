@@ -33,8 +33,10 @@ Done: **classes** (reference types with inheritance, closed-world dynamic
 dispatch that works with generic methods, `super`, statics, properties,
 `priv`, abstract methods, data classes, operator overloading, `is`).
 
-- **Explicit generics** where inference isn't enough: `func first<T>(xs: [T]) -> T`,
-  generic structs `struct Pair<A, B>`
+Done: **explicit generics**: `func first<T>(xs: [T]) -> T`, generic structs
+`struct Pair<A, B>` with methods, inferred or explicit type arguments.
+
+- Generic classes and enums (`enum Tree<T>`), trait bounds (`T: Display`)
 - **Trait bounds and dynamic dispatch**: `impl Display` statically, `dyn Display`
   through vtables
 
