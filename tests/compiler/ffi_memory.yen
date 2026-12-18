@@ -1,0 +1,23 @@
+struct Rect { x: i32; y: i32; w: i32; h: i32; }
+
+extern "C" {
+    func memcmp(a: *const void, b: *const void, n: i64) -> int;
+    func getenv(name: *const char) -> *const char;
+    func strlen(s: *const char) -> i64;
+}
+
+let p = mem_alloc(16);
+mem_set_i32(p, 0, 42);
+mem_set_f64(p, 8, 2.5);
+print mem_get_i32(p, 0);
+print mem_get_f64(p, 8);
+let r = Rect(1, 2, 3, 4);
+let q = mem_alloc(16);
+mem_set_i32(q, 0, 1); mem_set_i32(q, 4, 2); mem_set_i32(q, 8, 3); mem_set_i32(q, 12, 4);
+print memcmp(r, q, 16) == 0;
+mem_free(p);
+mem_free(q);
+print is_null(null_ptr());
+print strlen("hello");
+print len(os_args());
+for a in os_args() { print a; }

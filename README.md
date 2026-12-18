@@ -106,6 +106,9 @@ print max_of(2.5, 1.0);
 - Zero-cost closures, `Option`/`Result` with `?`, enums with data, exhaustive `match`
 - Rust-style panics with source lines; compile errors with line numbers
 - Performance close to C (see [Compiler Status](docs/COMPILER_STATUS.md)), C FFI both ways
+- Automatic reference counting (no GC, no leaks), `throw`/`try`/`catch`, tuples
+- Generics (`struct Stack<T>`, `func first<T>`), goroutines and typed channels
+- Games and native apps through C libraries: see `examples/snake_sdl.yen` (SDL2)
 
 See the [Compiler Quick Start](docs/COMPILER_QUICKSTART.md) and the
 [Roadmap](docs/ROADMAP.md).

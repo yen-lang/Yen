@@ -837,6 +837,23 @@ void yen_chan_release(YenChan* c) {
     yen_rc_free(c);
 }
 
+/* ---- program arguments and raw pointers ---- */
+static int yen_argc = 0;
+static char** yen_argv = NULL;
+void yen_set_args(int32_t argc, char** argv) { yen_argc = argc; yen_argv = argv; }
+
+YenArray* yen_args(void) {  /* [string] of the command-line arguments (without the program) */
+    YenArray* a = yen_array_new(sizeof(char*), yen_argc);
+    for (int i = 1; i < yen_argc; ++i) *(char**)yen_array_push_slot(a, sizeof(char*)) = yen_str_from_c(yen_argv[i]);
+    return a;
+}
+
+char* yen_ptr_to_str(void* p) {
+    char buf[32];
+    snprintf(buf, sizeof buf, "%p", p);
+    return yen_str_from_c(buf);
+}
+
 /* ---- errors (throw / catch) ----
  * The pending error of the current thread: a +1 YEN string, or NULL.
  * Generated code tests it after calls to functions that may throw. */

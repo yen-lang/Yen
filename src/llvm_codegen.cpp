@@ -65,7 +65,7 @@ namespace yen {
 struct ClosureInfo;
 
 struct Ty {
-    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple, Chan };
+    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple, Chan, Ptr };
     K k = Unknown;
     int bits = 64;
     bool sign = true;
@@ -94,6 +94,7 @@ struct Ty {
     static Ty classT(const std::string& n) { Ty t; t.k = Class; t.name = n; return t; }
     static Ty tupleT(std::vector<Ty> es) { Ty t; t.k = Tuple; t.elems = std::move(es); return t; }
     static Ty chanT(const Ty& e) { Ty t; t.k = Chan; t.elem = std::make_shared<Ty>(e); return t; }
+    static Ty ptrT() { Ty t; t.k = Ptr; return t; }
 
     bool known() const;
     bool isInt() const { return k == Int; }
@@ -161,6 +162,7 @@ std::string Ty::str() const {
         case Result: return "Result<" + sub(elem) + ", " + sub(err) + ">";
         case Map: return "{string: " + sub(elem) + "}";
         case Chan: return "Chan<" + sub(elem) + ">";
+        case Ptr: return "ptr";
         case Closure: {
             std::string r = "closure#" + std::to_string(clo->id);
             if (!clo->types.empty()) {
@@ -597,6 +599,7 @@ public:
             case Ty::Result: return llvm::StructType::get(*ctx, {i1(), llType(*t.elem), llType(*t.err)});
             case Ty::Map: return ptrTy();
             case Ty::Chan: return ptrTy();
+            case Ty::Ptr: return ptrTy();
             case Ty::Closure: {
                 std::vector<llvm::Type*> caps;
                 for (auto& c : t.clo->types) caps.push_back(llType(c));
@@ -871,6 +874,7 @@ public:
             {"float", Ty::floatT(64)}, {"f64", Ty::floatT(64)}, {"float64", Ty::floatT(64)}, {"double", Ty::floatT(64)},
             {"f32", Ty::floatT(32)}, {"float32", Ty::floatT(32)},
             {"bool", Ty::boolT()}, {"string", Ty::strT()}, {"str", Ty::strT()}, {"void", Ty::voidT()},
+            {"ptr", Ty::ptrT()},
         };
         auto it = prims.find(s);
         if (it != prims.end()) return it->second;
@@ -2083,7 +2087,14 @@ public:
 
     Ty externType(const std::string& s) {
         if (s.empty() || s == "void") return Ty::voidT();
-        if (s[0] == '*') return Ty::strT();  // raw pointers travel as opaque `ptr`
+        if (s[0] == '*') {
+            // `*const char` / `*char` are C strings; every other pointer is an
+            // opaque `ptr` (a YEN struct passed to a `*T` parameter goes by address).
+            std::string base = s.substr(1);
+            if (base.rfind("const ", 0) == 0) base = base.substr(6);
+            if (base.rfind("mut ", 0) == 0) base = base.substr(4);
+            return base == "char" ? Ty::strT() : Ty::ptrT();
+        }
         if (s == "char") return Ty::intT(8);
         if (s == "FILE") return Ty::strT();
         if (s == "int") return Ty::intT(32);   // C int
@@ -2867,10 +2878,22 @@ public:
             name == "trim" || name == "str_trim" || name == "str_upper" || name == "str_lower" ||
             name == "str_replace" || name == "io_read_file" || name == "input" || name == "upper" ||
             name == "lower" || name == "replace") return Ty::strT();
-        if (name == "exit" || name == "panic" || name == "time_sleep" || name == "sleep" || name == "wait_all")
+        if (name == "exit" || name == "panic" || name == "time_sleep" || name == "sleep" || name == "wait_all" ||
+            name == "mem_free" || name.rfind("mem_set_", 0) == 0)
             return Ty::voidT();
+        if (name == "null_ptr" || name == "mem_alloc") return Ty::ptrT();
+        if (name == "is_null") return Ty::boolT();
+        if (name.rfind("mem_get_", 0) == 0) return memType(name.substr(8));
+        if (name == "os_args" || name == "args") return Ty::arrayT(Ty::strT());
         if (arg(0).k == Ty::Chan) return chanBuiltinType(name, arg(0));
         return Ty::unknown();
+    }
+
+    Ty memType(const std::string& suffix) {
+        if (suffix == "ptr") return Ty::ptrT();
+        static const std::set<std::string> ok = {"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64"};
+        if (!ok.count(suffix)) fail("unknown memory access type `" + suffix + "` (use i8..u64, f32, f64 or ptr)");
+        return parseType(suffix);
     }
 
     Ty builtinMethodType(const Ty& o, const std::string& m, const std::vector<Ty>& args) {
@@ -3277,6 +3300,7 @@ public:
                 return cat(body, lit("}"));
             }
             case Ty::Class: return classToStr(v);
+            case Ty::Ptr: return rtStr("yen_ptr_to_str", {ptrTy()}, {v.v});
             case Ty::Tuple: {
                 TV str = lit("(");
                 for (size_t i = 0; i < v.t.elems.size(); ++i) {
@@ -3546,6 +3570,7 @@ public:
                 }
                 return acc;
             }
+            case Ty::Ptr: return b->CreateICmpEQ(l.v, r.v);
             case Ty::Tuple: {
                 if (l.t != r.t) fail("cannot compare `" + l.t.str() + "` with `" + r.t.str() + "`");
                 llvm::Value* acc = b->getTrue();
@@ -4936,7 +4961,17 @@ public:
             if (i < ef.params.size()) {
                 const Ty& pt = ef.params[i];
                 if (pt.isNum() && args[i].t.isNum()) vs.push_back(numCast(args[i], pt).v);
-                else vs.push_back(implicitConvert(args[i], pt, "argument of `" + name + "`").v);
+                else if (pt.k == Ty::Ptr && args[i].t.k == Ty::Struct) {
+                    if (hasRC(args[i].t))
+                        fail("struct `" + args[i].t.str() + "` passed to C must have only number and bool fields");
+                    auto* tmp = entryAlloca(llType(args[i].t), "cstruct");
+                    b->CreateStore(args[i].v, tmp);
+                    vs.push_back(tmp);
+                } else if (pt.k == Ty::Ptr && args[i].t.k == Ty::Str) {
+                    vs.push_back(args[i].v);  // a string's characters, read-only
+                } else {
+                    vs.push_back(implicitConvert(args[i], pt, "argument of `" + name + "`").v);
+                }
             } else {
                 // C variadic promotions: ints -> i64 here (callers use %lld), floats -> double.
                 TV a = args[i];
@@ -5134,6 +5169,53 @@ public:
             if (a[i].t.k != Ty::Str) fail("argument " + std::to_string(i + 1) + " of `" + rawName +
                                           "` must be a string, found `" + a[i].t.str() + "`");
         };
+        // Raw memory for C interop: mem_alloc(n) -> ptr, mem_get_T(p, off),
+        // mem_set_T(p, off, v), mem_free(p), null_ptr(), is_null(p).
+        if (name == "null_ptr") {
+            need(0);
+            out = {llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx)), Ty::ptrT()};
+            return true;
+        }
+        if (name == "is_null") {
+            need(1);
+            if (a[0].t.k != Ty::Ptr) fail("`is_null` needs a ptr");
+            out = {b->CreateICmpEQ(a[0].v, llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx))), Ty::boolT()};
+            return true;
+        }
+        if (name == "mem_alloc") {
+            need(1);
+            if (!a[0].t.isInt()) fail("`mem_alloc` needs a byte count");
+            out = {call("calloc", ptrTy(), {i64(), i64()}, {intCast(a[0].v, a[0].t, Ty::intT()), ci64(1)}), Ty::ptrT()};
+            return true;
+        }
+        if (name == "mem_free") {
+            need(1);
+            if (a[0].t.k != Ty::Ptr) fail("`mem_free` needs a ptr");
+            call("free", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {a[0].v});
+            out = {nullptr, Ty::voidT()};
+            return true;
+        }
+        if (name.rfind("mem_get_", 0) == 0 || name.rfind("mem_set_", 0) == 0) {
+            bool set = name[4] == 's';
+            Ty t = memType(name.substr(8));
+            need(set ? 3 : 2);
+            if (a[0].t.k != Ty::Ptr) fail("`" + name + "` needs a ptr as its first argument");
+            if (!a[1].t.isInt()) fail("`" + name + "` needs an integer byte offset");
+            llvm::Value* p = b->CreateGEP(i8(), a[0].v, intCast(a[1].v, a[1].t, Ty::intT()));
+            if (set) {
+                TV v = t.isNum() ? numCast(a[2], t) : implicitConvert(a[2], t, "memory value");
+                b->CreateStore(v.v, p);
+                out = {nullptr, Ty::voidT()};
+            } else {
+                out = {b->CreateLoad(llType(t), p), t};
+            }
+            return true;
+        }
+        if (name == "os_args" || name == "args") {
+            need(0);
+            out = own(TV(call("yen_args", ptrTy(), {}, {}), Ty::arrayT(Ty::strT())));
+            return true;
+        }
         // Native-library aliases.
         static const std::map<std::string, std::string> alias = {
             {"math_sqrt", "sqrt"}, {"math_sin", "sin"}, {"math_cos", "cos"}, {"math_tan", "tan"},
@@ -6524,7 +6606,7 @@ public:
             bool hasMain = !mainStmts.empty();
             FnCtx mc;
             if (hasMain) {
-                auto* mainTy = llvm::FunctionType::get(i32(), false);
+                auto* mainTy = llvm::FunctionType::get(i32(), {i32(), ptrTy()}, false);
                 auto* mainF = llvm::Function::Create(mainTy, llvm::Function::ExternalLinkage, "main", mod.get());
                 mc.fn = mainF;
                 mc.isMain = true;
@@ -6532,6 +6614,7 @@ public:
                 mc.displayName = "main";
                 cur = &mc;
                 b->SetInsertPoint(llvm::BasicBlock::Create(*ctx, "entry", mainF));
+                call("yen_set_args", llvm::Type::getVoidTy(*ctx), {i32(), ptrTy()}, {mainF->getArg(0), mainF->getArg(1)});
                 beginDebugFunction(mc, "main", mainStmts.front()->location.line);
                 pushScope();
             }

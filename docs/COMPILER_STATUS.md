@@ -60,7 +60,9 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - DWARF debug info (`-g`) for `lldb`/`gdb`
 - Automatic reference counting: no leaks, no GC, deterministic frees;
   `YEN_LEAKCHECK=1` and `YENC_SANITIZE=1` for verification
-- `extern "C"` calls, `export` functions, library objects (`-c`), LLVM IR output
+- `extern "C"` calls with C strings, opaque `ptr` values and structs passed by
+  address; raw memory (`mem_alloc`, `mem_get_T`, `mem_set_T`); `os_args()`;
+  `export` functions, library objects (`-c`), LLVM IR output
 - `import` of other `.yen` files
 - Panics with source lines (exit code 101)
 

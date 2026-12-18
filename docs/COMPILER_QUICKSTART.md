@@ -380,6 +380,33 @@ extern "C" {
 puts("hello from libc");
 ```
 
+Pointer parameters: `*const char` / `*char` take a YEN string (a returned C
+string is copied into a YEN string). Every other pointer (`*mut void`,
+`*const T`) is an opaque `ptr`, which the program can store, compare and
+pass back. A struct with only number/bool fields passed to a `*T` parameter
+goes by address, so C sees the same layout:
+
+```yen
+struct Rect { x: i32; y: i32; w: i32; h: i32; }
+extern "C" {
+    func SDL_CreateWindow(title: *const char, x: i32, y: i32, w: i32, h: i32, flags: u32) -> *mut void;
+    func SDL_RenderFillRect(r: *mut void, rect: *const Rect) -> i32;
+}
+SDL_RenderFillRect(renderer, Rect(10, 10, 32, 32));
+```
+
+Raw memory for C buffers: `mem_alloc(bytes) -> ptr` (zeroed), `mem_free(p)`,
+`mem_get_T(p, offset)` / `mem_set_T(p, offset, value)` for `T` in
+`i8`..`u64`, `f32`, `f64`, `ptr`, and `null_ptr()` / `is_null(p)`.
+`os_args()` returns the command-line arguments as `[string]`.
+
+[`examples/snake_sdl.yen`](../examples/snake_sdl.yen) is a complete game
+written this way: Snake on SDL2 in about 250 lines of YEN.
+
+```bash
+yenc examples/snake_sdl.yen -O2 -L/opt/homebrew/lib -lSDL2 -o snake && ./snake
+```
+
 Expose YEN functions to C with `export` (all parameters must be annotated) and
 build an object file:
 
