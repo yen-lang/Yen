@@ -165,9 +165,12 @@ std::string Ty::str() const {
     return "?";
 }
 
+// A typed value. `owned` means the value carries a reference (+1) that the
+// current statement must either store somewhere or release (see "Ownership").
 struct TV {
     llvm::Value* v = nullptr;
     Ty t;
+    bool owned = false;
     TV() = default;
     TV(llvm::Value* v, Ty t) : v(v), t(std::move(t)) {}
 };
@@ -250,13 +253,21 @@ public:
     std::map<const InterpolatedStringExpr*, std::vector<std::pair<std::string, std::unique_ptr<Expression>>>> interpCache;
 
     // ---- per-function emission context
-    struct Var { llvm::Value* ptr; Ty t; bool mut; bool captured = false; };
+    // owning: the variable holds a reference released when its scope ends.
+    // Borrowed variables (unmodified parameters, captures, pattern bindings)
+    // only look at a value someone else keeps alive.
+    struct Var { llvm::Value* ptr; Ty t; bool mut; bool captured = false; bool owning = true; };
     struct Scope {
         std::unordered_map<std::string, Var> vars;
         std::vector<const Statement*> defers;
+        std::vector<std::pair<llvm::Value*, Ty>> owned;  // allocas to release at scope exit
     };
-    struct LoopCtx { llvm::BasicBlock* brk; llvm::BasicBlock* cont; size_t depth; };
+    struct LoopCtx { llvm::BasicBlock* brk; llvm::BasicBlock* cont; size_t depth; size_t tempMark; };
+    // A pending release: a value, or (slot) the current content of an alloca.
+    struct Temp { TV v; llvm::Value* slot = nullptr; };
     struct FnCtx {
+        std::vector<Temp> temps;
+        size_t tempFloor = 0;  // temps below this belong to an enclosing loop body
         llvm::Function* fn = nullptr;
         Ty ret;
         std::vector<Scope> scopes;
@@ -432,8 +443,22 @@ public:
         b->SetInsertPoint(bb);
     }
 
-    llvm::Value* strConst(const std::string& s) {
-        return b->CreateGlobalStringPtr(s, ".str");
+    // String literals are immortal YEN strings: a header with rc = -1 followed
+    // by the characters, so retain/release on them do nothing.
+    std::map<std::string, llvm::Constant*> strConsts;
+    llvm::Constant* strConst(const std::string& s) {
+        auto it = strConsts.find(s);
+        if (it != strConsts.end()) return it->second;
+        auto* chars = llvm::ConstantDataArray::getString(*ctx, s, true);
+        auto* st = llvm::StructType::get(*ctx, {i64(), i64(), chars->getType()});
+        auto* init = llvm::ConstantStruct::get(st, {ci64(-1), ci64(0), chars});
+        auto* gv = new llvm::GlobalVariable(*mod, st, true, llvm::GlobalValue::PrivateLinkage, init, ".str");
+        gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        gv->setAlignment(llvm::Align(16));
+        llvm::Constant* idx[] = {b->getInt32(0), b->getInt32(2), b->getInt32(0)};
+        auto* ptr = llvm::ConstantExpr::getInBoundsGetElementPtr(st, gv, idx);
+        strConsts[s] = ptr;
+        return ptr;
     }
 
     llvm::Function* rt(const std::string& name, llvm::Type* ret, std::vector<llvm::Type*> params,
@@ -449,6 +474,15 @@ public:
     }
 
     llvm::Value* lineConst() { return ci64(curLine); }
+
+    // Panics with a message built in the current (panic-only) block; its
+    // temporaries are dropped from bookkeeping since the program exits.
+    void panicWith(const std::function<TV()>& build) {
+        size_t mark = cur->temps.size();
+        TV msg = build();
+        emitPanic(msg.v);
+        cur->temps.resize(mark);
+    }
 
     void emitPanic(llvm::Value* msg) {
         auto* f = rt("yen_panic", llvm::Type::getVoidTy(*ctx), {ptrTy(), i64()});
@@ -471,6 +505,225 @@ public:
     llvm::Value* fromI8(llvm::Value* v) { return b->CreateICmpNE(v, llvm::ConstantInt::get(i8(), 0)); }
 
     // ======================================================================
+    // OWNERSHIP (automatic reference counting)
+    //
+    // Strings, arrays and maps live on the heap with a reference count.
+    // Aggregates (structs, Option, Result, enums with data, closures) are
+    // values that may contain such references. YEN's types cannot form
+    // reference cycles, so counting frees everything, deterministically.
+    //
+    //  * A TV is `owned` when it carries +1 (call results, new strings,
+    //    constructors, loads from shared memory). Owned values are recorded as
+    //    statement temporaries and released at the end of the statement unless
+    //    `take()` moves them into a variable, field, element or return value.
+    //  * Loads of local variables are borrowed (+0): nothing else can change a
+    //    local while an expression is being evaluated.
+    //  * Every exit from a scope (end, return, break, continue, `?`) releases
+    //    the owning variables of the scopes it leaves.
+    // ======================================================================
+    bool hasRC(const Ty& t) {
+        switch (t.k) {
+            case Ty::Str: case Ty::Array: case Ty::Map: return true;
+            case Ty::Option: return hasRC(*t.elem);
+            case Ty::Result: return hasRC(*t.elem) || hasRC(*t.err);
+            case Ty::Struct: {
+                for (auto& f : structInfo(t.name).types) if (hasRC(f)) return true;
+                return false;
+            }
+            case Ty::Enum: {
+                auto& ei = enums[t.name];
+                for (auto& vt : ei.fieldTypes) for (auto& f : vt) if (hasRC(f)) return true;
+                return false;
+            }
+            case Ty::Closure:
+                for (auto& c : t.clo->types) if (hasRC(c)) return true;
+                return false;
+            default: return false;
+        }
+    }
+
+    std::map<std::string, llvm::Function*> glueFns;
+
+    // void yen.retain.T(T) / void yen.release.T(T)
+    llvm::Function* glue(const Ty& t, bool retain) {
+        std::string name = std::string(retain ? "yen.retain." : "yen.release.") + t.str();
+        auto it = glueFns.find(name);
+        if (it != glueFns.end()) return it->second;
+        auto* f = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx), {llType(t)}, false),
+                                         llvm::Function::InternalLinkage, name, mod.get());
+        glueFns[name] = f;
+        auto savedIP = b->saveIP();
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", f);
+        b->SetInsertPoint(entry);
+        llvm::Value* v = f->getArg(0);
+        auto sub = [&](const Ty& ft, llvm::Value* fv) {
+            if (hasRC(ft)) b->CreateCall(glue(ft, retain), {fv});
+        };
+        auto slotOrNull = [&](const Ty& et) -> llvm::Value* {
+            if (!hasRC(et)) return llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx));
+            return slotFn(et, false);
+        };
+        switch (t.k) {
+            case Ty::Str:
+                call(retain ? "yen_retain" : "yen_release_str", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
+                break;
+            case Ty::Array:
+                if (retain) call("yen_retain", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
+                else call("yen_array_release", llvm::Type::getVoidTy(*ctx), {ptrTy(), i64(), ptrTy()},
+                          {v, ci64(sizeOf(*t.elem)), slotOrNull(*t.elem)});
+                break;
+            case Ty::Map:
+                if (retain) call("yen_retain", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
+                else call("yen_map_release", llvm::Type::getVoidTy(*ctx), {ptrTy(), ptrTy()}, {v, slotOrNull(*t.elem)});
+                break;
+            case Ty::Struct: {
+                auto& si = structInfo(t.name);
+                for (size_t i = 0; i < si.types.size(); ++i)
+                    sub(si.types[i], b->CreateExtractValue(v, {(unsigned)i}));
+                break;
+            }
+            case Ty::Closure:
+                for (size_t i = 0; i < t.clo->types.size(); ++i)
+                    sub(t.clo->types[i], b->CreateExtractValue(v, {(unsigned)i}));
+                break;
+            case Ty::Option: case Ty::Result: {
+                auto* good = llvm::BasicBlock::Create(*ctx, "good", f);
+                auto* bad = llvm::BasicBlock::Create(*ctx, "bad", f);
+                auto* done = llvm::BasicBlock::Create(*ctx, "done", f);
+                b->CreateCondBr(b->CreateExtractValue(v, {0}), good, bad);
+                b->SetInsertPoint(good);
+                sub(*t.elem, b->CreateExtractValue(v, {1}));
+                b->CreateBr(done);
+                b->SetInsertPoint(bad);
+                if (t.k == Ty::Result) sub(*t.err, b->CreateExtractValue(v, {2}));
+                b->CreateBr(done);
+                b->SetInsertPoint(done);
+                break;
+            }
+            case Ty::Enum: {
+                auto& ei = enums[t.name];
+                auto* done = llvm::BasicBlock::Create(*ctx, "done", f);
+                auto* tmp = b->CreateAlloca(ei.llty);
+                b->CreateStore(v, tmp);
+                auto* sw = b->CreateSwitch(b->CreateExtractValue(v, {0}), done);
+                for (size_t vi = 0; vi < ei.variants.size(); ++vi) {
+                    bool any = false;
+                    for (auto& ft : ei.fieldTypes[vi]) any = any || hasRC(ft);
+                    if (!any) continue;
+                    auto* bb = llvm::BasicBlock::Create(*ctx, "variant", f);
+                    sw->addCase(llvm::cast<llvm::ConstantInt>(ci64((int64_t)vi)), bb);
+                    b->SetInsertPoint(bb);
+                    llvm::Value* st = b->CreateLoad(ei.variantTys[vi], b->CreateStructGEP(ei.llty, tmp, 1));
+                    for (size_t fi = 0; fi < ei.fieldTypes[vi].size(); ++fi)
+                        sub(ei.fieldTypes[vi][fi], b->CreateExtractValue(st, {(unsigned)fi}));
+                    b->CreateBr(done);
+                }
+                b->SetInsertPoint(done);
+                break;
+            }
+            default: break;
+        }
+        b->CreateRetVoid();
+        b->restoreIP(savedIP);
+        return f;
+    }
+
+    // void yen.slot.(retain|release).T(ptr): applies the glue to *slot.
+    llvm::Function* slotFn(const Ty& t, bool retain) {
+        std::string name = std::string(retain ? "yen.slot.retain." : "yen.slot.release.") + t.str();
+        auto it = glueFns.find(name);
+        if (it != glueFns.end()) return it->second;
+        auto* f = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx), {ptrTy()}, false),
+                                         llvm::Function::InternalLinkage, name, mod.get());
+        glueFns[name] = f;
+        llvm::Function* g = glue(t, retain);
+        auto savedIP = b->saveIP();
+        b->SetInsertPoint(llvm::BasicBlock::Create(*ctx, "entry", f));
+        b->CreateCall(g, {b->CreateLoad(llType(t), f->getArg(0))});
+        b->CreateRetVoid();
+        b->restoreIP(savedIP);
+        return f;
+    }
+
+    // Slot function for runtime copies (slice, values), or null when not needed.
+    llvm::Value* retainSlotOrNull(const Ty& t) {
+        if (!hasRC(t)) return llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx));
+        return slotFn(t, true);
+    }
+
+    void retainValue(const TV& v) { if (hasRC(v.t)) b->CreateCall(glue(v.t, true), {v.v}); }
+    void releaseValue(const TV& v) { if (hasRC(v.t)) b->CreateCall(glue(v.t, false), {v.v}); }
+
+    // Records a fresh +1 value as a statement temporary.
+    TV own(TV v) {
+        if (!v.v || !hasRC(v.t)) { v.owned = false; return v; }
+        v.owned = true;
+        cur->temps.push_back(Temp{v, nullptr});
+        return v;
+    }
+
+    // Moves a value into storage: an owned temporary is transferred (no
+    // longer released at statement end); a borrowed value is retained.
+    TV take(TV v) {
+        if (!v.v || !hasRC(v.t)) return v;
+        if (v.owned) {
+            for (size_t i = cur->temps.size(); i > 0; --i) {
+                if (cur->temps[i - 1].v.v == v.v && !cur->temps[i - 1].slot) {
+                    if (i - 1 < cur->tempFloor) fail("internal: value moved out of an enclosing loop iteration");
+                    cur->temps.erase(cur->temps.begin() + (long)(i - 1));
+                    return v;
+                }
+            }
+            fail("internal: owned value is not a pending temporary");
+        }
+        retainValue(v);
+        v.owned = true;
+        return v;
+    }
+
+    void emitReleaseTemp(const Temp& t) {
+        if (t.slot) releaseValue(TV(b->CreateLoad(llType(t.v.t), t.slot), t.v.t));
+        else releaseValue(t.v);
+    }
+
+    // Releases temporaries above `mark` and forgets them.
+    void flushTemps(size_t mark) {
+        while (cur->temps.size() > mark) {
+            if (!terminated()) emitReleaseTemp(cur->temps.back());
+            cur->temps.pop_back();
+        }
+    }
+
+    // Emits releases for temporaries above `mark` without forgetting them
+    // (for early exits; the fall-through path still owns them).
+    void emitReleaseTempsAbove(size_t mark) {
+        for (size_t i = cur->temps.size(); i > mark; --i) emitReleaseTemp(cur->temps[i - 1]);
+    }
+
+    // Load from memory others can modify (globals, fields, elements): +1.
+    TV loadShared(llvm::Value* ptr, const Ty& t, const std::string& name = "") {
+        TV v(b->CreateLoad(llType(t), ptr, name), t);
+        if (!hasRC(t)) return v;
+        retainValue(v);
+        return own(v);
+    }
+
+    // Keeps a private copy of a value in an alloca for the rest of the
+    // statement (method receivers that are rvalues or borrowed). The copy is
+    // released from the alloca, so methods may replace its fields.
+    llvm::Value* pinToSlot(TV v) {
+        auto* slot = entryAlloca(llType(v.t), "pinned");
+        if (hasRC(v.t)) {
+            v = take(v);
+            b->CreateStore(v.v, slot);
+            cur->temps.push_back(Temp{TV(v.v, v.t), slot});
+        } else {
+            b->CreateStore(v.v, slot);
+        }
+        return slot;
+    }
+
+    // ======================================================================
     // Scopes & variables
     // ======================================================================
     void pushScope() { cur->scopes.emplace_back(); }
@@ -482,20 +735,28 @@ public:
         }
     }
 
+    void releaseScopeVars(const Scope& s) {
+        for (auto it = s.owned.rbegin(); it != s.owned.rend(); ++it)
+            releaseValue(TV(b->CreateLoad(llType(it->second), it->first), it->second));
+    }
+
     void popScope() {
         Scope pending;
         pending.defers = std::move(cur->scopes.back().defers);
         cur->scopes.back().defers.clear();
         if (!terminated()) emitDefers(pending);
+        if (!terminated()) releaseScopeVars(cur->scopes.back());
         cur->scopes.pop_back();
     }
 
-    // Run defers of every scope deeper than `depth` (for return/break/continue).
-    void emitDefersDownTo(size_t depth) {
+    // For return/break/continue/`?`: run defers and release owning variables
+    // of every scope deeper than `depth`, innermost first.
+    void unwindTo(size_t depth) {
         for (size_t i = cur->scopes.size(); i > depth; --i) {
             Scope copy;
             copy.defers = cur->scopes[i - 1].defers;
             emitDefers(copy);
+            if (!terminated()) releaseScopeVars(cur->scopes[i - 1]);
         }
     }
 
@@ -508,13 +769,26 @@ public:
         return nullptr;
     }
 
-    struct VarRef { llvm::Value* ptr; Ty t; bool mut; bool captured = false; };
+    struct VarRef { llvm::Value* ptr; Ty t; bool mut; bool captured = false; bool owning = true; bool global = false; };
 
     bool lookupVar(const std::string& name, VarRef& out) {
-        if (Var* v = lookupLocal(name)) { out = {v->ptr, v->t, v->mut, v->captured}; return true; }
+        if (Var* v = lookupLocal(name)) { out = {v->ptr, v->t, v->mut, v->captured, v->owning, false}; return true; }
         auto g = globals.find(name);
-        if (g != globals.end()) { out = {g->second.gv, g->second.t, g->second.mut, false}; return true; }
+        if (g != globals.end()) { out = {g->second.gv, g->second.t, g->second.mut, false, true, true}; return true; }
         return false;
+    }
+
+    // Reads a variable: locals are borrowed, globals are shared memory.
+    TV loadVar(const VarRef& r, const std::string& name) {
+        if (r.global) return loadShared(r.ptr, r.t, name);
+        return TV(b->CreateLoad(llType(r.t), r.ptr, name), r.t);
+    }
+
+    // Stores into a variable/field/element slot, releasing the previous value.
+    void storeReplacing(llvm::Value* slot, TV v) {
+        v = take(v);
+        if (hasRC(v.t)) releaseValue(TV(b->CreateLoad(llType(v.t), slot), v.t));
+        b->CreateStore(v.v, slot);
     }
 
     [[noreturn]] void failImmutable(const std::string& name, const VarRef& r) {
@@ -523,11 +797,15 @@ public:
         fail("cannot assign twice to immutable variable `" + name + "` (declare it with `var`)");
     }
 
-    void defineLocal(const std::string& name, const TV& val, bool mut) {
+    void defineLocal(const std::string& name, TV val, bool mut, bool owning = true) {
         if (val.t.k == Ty::Void) fail("cannot bind `" + name + "` to a value of type void");
         llvm::AllocaInst* a = entryAlloca(llType(val.t), name);
+        if (owning && hasRC(val.t)) {
+            val = take(val);
+            cur->scopes.back().owned.push_back({a, val.t});
+        }
         b->CreateStore(val.v, a);
-        cur->scopes.back().vars[name] = Var{a, val.t, mut};
+        cur->scopes.back().vars[name] = Var{a, val.t, mut, false, owning};
     }
 
     // ======================================================================
@@ -712,8 +990,7 @@ public:
         for (auto& [name, ei] : enums) {
             std::vector<llvm::Constant*> names;
             for (auto& v : ei.variants) {
-                auto* gs = b->CreateGlobalString(name + "." + v, ".enum." + name, 0, mod.get());
-                names.push_back(gs);
+                names.push_back(strConst(name + "." + v));  // immortal YEN strings
             }
             auto* at = llvm::ArrayType::get(ptrTy(), names.size());
             ei.names = new llvm::GlobalVariable(*mod, at, true, llvm::GlobalValue::PrivateLinkage,
@@ -1537,22 +1814,41 @@ public:
         fail(what + " must be `bool`, found `" + v.t.str() + "`");
     }
 
-    // ---- to string
-    llvm::Value* toStr(const TV& v) {
+    // ---- strings
+    TV lit(const std::string& text) { return TV(strConst(text), Ty::strT()); }  // immortal, borrowed
+    TV cat(const TV& a, const TV& c) {
+        return own(TV(call("yen_str_concat", ptrTy(), {ptrTy(), ptrTy()}, {a.v, c.v}), Ty::strT()));
+    }
+    TV rtStr(const std::string& fn, std::vector<llvm::Type*> ps, std::vector<llvm::Value*> as) {
+        return own(TV(call(fn, ptrTy(), ps, as), Ty::strT()));
+    }
+
+    // Builds a string inside a branch: temporaries made there are released
+    // before leaving the branch and the result is returned as +1.
+    TV branchStr(const std::function<TV()>& build) {
+        size_t mark = cur->temps.size();
+        TV r = take(build());
+        flushTemps(mark);
+        return r;
+    }
+
+    // Converts any value to a string. The result may be borrowed (for
+    // strings) or an owned temporary.
+    TV toStr(const TV& v) {
         switch (v.t.k) {
-            case Ty::Str: return v.v;
+            case Ty::Str: return v;
             case Ty::Int:
-                if (v.t.sign) return call("yen_i64_to_str", ptrTy(), {i64()}, {intCast(v.v, v.t, Ty::intT())});
-                return call("yen_u64_to_str", ptrTy(), {i64()}, {b->CreateZExt(v.v, i64())});
+                if (v.t.sign) return rtStr("yen_i64_to_str", {i64()}, {intCast(v.v, v.t, Ty::intT())});
+                return rtStr("yen_u64_to_str", {i64()}, {b->CreateZExt(v.v, i64())});
             case Ty::Float:
-                return call("yen_f64_to_str", ptrTy(), {f64()}, {b->CreateFPExt(v.v, f64())});
+                return rtStr("yen_f64_to_str", {f64()}, {b->CreateFPExt(v.v, f64())});
             case Ty::Bool:
-                return call("yen_bool_to_str", ptrTy(), {i8()}, {toI8(v.v)});
+                return rtStr("yen_bool_to_str", {i8()}, {toI8(v.v)});
             case Ty::Enum: {
                 auto& ei = enums[v.t.name];
                 if (ei.hasData) return dataEnumToStr(v);
                 auto* slot = b->CreateGEP(ei.names->getValueType(), ei.names, {ci64(0), v.v});
-                return b->CreateLoad(ptrTy(), slot);
+                return TV(b->CreateLoad(ptrTy(), slot), Ty::strT());  // immortal names
             }
             case Ty::Option: case Ty::Result: {
                 auto* goodBB = newBB("str.good");
@@ -1560,92 +1856,95 @@ public:
                 auto* endBB = newBB("str.end");
                 b->CreateCondBr(isGood(v), goodBB, badBB);
                 b->SetInsertPoint(goodBB);
-                llvm::Value* gs = concat(concat(strConst(v.t.k == Ty::Option ? "Some(" : "Ok("), toStr(payload(v))),
-                                         strConst(")"));
+                TV gs = branchStr([&] {
+                    return cat(cat(lit(v.t.k == Ty::Option ? "Some(" : "Ok("), toStr(payload(v))), lit(")"));
+                });
                 auto* gEnd = b->GetInsertBlock();
                 b->CreateBr(endBB);
                 b->SetInsertPoint(badBB);
-                llvm::Value* bs = v.t.k == Ty::Option
-                    ? strConst("None")
-                    : concat(concat(strConst("Err("), toStr(errPayload(v))), strConst(")"));
+                TV bs = branchStr([&] {
+                    if (v.t.k == Ty::Option) return lit("None");
+                    return cat(cat(lit("Err("), toStr(errPayload(v))), lit(")"));
+                });
                 auto* bEnd = b->GetInsertBlock();
                 b->CreateBr(endBB);
                 b->SetInsertPoint(endBB);
                 auto* phi = b->CreatePHI(ptrTy(), 2);
-                phi->addIncoming(gs, gEnd);
-                phi->addIncoming(bs, bEnd);
-                return phi;
+                phi->addIncoming(gs.v, gEnd);
+                phi->addIncoming(bs.v, bEnd);
+                return own(TV(phi, Ty::strT()));
             }
             case Ty::Map: {
-                TV keys(call("yen_map_keys", ptrTy(), {ptrTy()}, {v.v}), Ty::arrayT(Ty::strT()));
-                TV vals(call("yen_map_values", ptrTy(), {ptrTy()}, {v.v}), Ty::arrayT(*v.t.elem));
+                TV keys = own(TV(call("yen_map_keys", ptrTy(), {ptrTy()}, {v.v}), Ty::arrayT(Ty::strT())));
+                TV vals = own(TV(call("yen_map_values", ptrTy(), {ptrTy(), ptrTy()}, {v.v, retainSlotOrNull(*v.t.elem)}),
+                                 Ty::arrayT(*v.t.elem)));
                 llvm::Value* acc = entryAlloca(ptrTy(), "mapstr");
                 b->CreateStore(strConst("{"), acc);
                 forEachElement(keys, [&](llvm::Value* idx, const TV& k) {
-                    llvm::Value* sep = b->CreateSelect(b->CreateICmpEQ(idx, ci64(0)), strConst(""), strConst(", "));
-                    llvm::Value* s2 = concat(concat(b->CreateLoad(ptrTy(), acc), sep), k.v);
+                    TV sep(b->CreateSelect(b->CreateICmpEQ(idx, ci64(0)), strConst(""), strConst(", ")), Ty::strT());
+                    TV curAcc(b->CreateLoad(ptrTy(), acc), Ty::strT());
                     llvm::Value* vp = b->CreateInBoundsGEP(llType(*v.t.elem), arrData(vals.v), idx);
                     TV val(b->CreateLoad(llType(*v.t.elem), vp), *v.t.elem);
-                    b->CreateStore(concat(concat(s2, strConst(": ")), toStr(val)), acc);
+                    TV next = cat(cat(cat(cat(curAcc, sep), k), lit(": ")), toStr(val));
+                    storeReplacing(acc, next);
                 });
-                return concat(b->CreateLoad(ptrTy(), acc), strConst("}"));
+                TV body = own(TV(b->CreateLoad(ptrTy(), acc), Ty::strT()));
+                return cat(body, lit("}"));
             }
             case Ty::Struct: {
                 auto& si = structInfo(v.t.name);
-                llvm::Value* s = strConst(v.t.name + "(");
+                TV str = lit(v.t.name + "(");
                 for (size_t i = 0; i < si.fields.size(); ++i) {
-                    std::string label = (i ? ", " : "") + si.fields[i] + ": ";
-                    s = concat(s, strConst(label));
+                    str = cat(str, lit((i ? ", " : "") + si.fields[i] + ": "));
                     TV fv(b->CreateExtractValue(v.v, {(unsigned)i}), si.types[i]);
-                    s = concat(s, toStr(fv));
+                    str = cat(str, toStr(fv));
                 }
-                return concat(s, strConst(")"));
+                return cat(str, lit(")"));
             }
             case Ty::Array: {
                 llvm::Value* acc = entryAlloca(ptrTy(), "arrstr");
                 b->CreateStore(strConst("["), acc);
                 forEachElement(v, [&](llvm::Value* idx, const TV& el) {
-                    auto* first = b->CreateICmpEQ(idx, ci64(0));
-                    llvm::Value* cur = b->CreateLoad(ptrTy(), acc);
-                    llvm::Value* sep = b->CreateSelect(first, strConst(""), strConst(", "));
-                    cur = concat(cur, sep);
-                    b->CreateStore(concat(cur, toStr(el)), acc);
+                    TV sep(b->CreateSelect(b->CreateICmpEQ(idx, ci64(0)), strConst(""), strConst(", ")), Ty::strT());
+                    TV curAcc(b->CreateLoad(ptrTy(), acc), Ty::strT());
+                    storeReplacing(acc, cat(cat(curAcc, sep), toStr(el)));
                 });
-                return concat(b->CreateLoad(ptrTy(), acc), strConst("]"));
+                TV body = own(TV(b->CreateLoad(ptrTy(), acc), Ty::strT()));
+                return cat(body, lit("]"));
             }
             default: break;
         }
         fail("cannot convert `" + v.t.str() + "` to string");
     }
 
-    llvm::Value* dataEnumToStr(const TV& v) {
+    TV dataEnumToStr(const TV& v) {
         auto& ei = enums[v.t.name];
         auto* endBB = newBB("enumstr.end");
         auto* acc = entryAlloca(ptrTy(), "enumstr");
+        b->CreateStore(strConst(""), acc);
         auto* sw = b->CreateSwitch(enumTag(v), endBB, (unsigned)ei.variants.size());
         for (size_t i = 0; i < ei.variants.size(); ++i) {
             auto* bb = newBB("enumstr." + ei.variants[i]);
             sw->addCase(llvm::cast<llvm::ConstantInt>(ci64((int64_t)i)), bb);
             b->SetInsertPoint(bb);
-            llvm::Value* str = strConst(v.t.name + "." + ei.variants[i]);
-            auto fields = enumFields(v, (int)i);
-            if (!fields.empty()) {
-                str = concat(str, strConst("("));
-                for (size_t f = 0; f < fields.size(); ++f) {
-                    if (f) str = concat(str, strConst(", "));
-                    str = concat(str, toStr(fields[f]));
+            TV str = branchStr([&] {
+                TV r = lit(v.t.name + "." + ei.variants[i]);
+                auto fields = enumFields(v, (int)i);
+                if (!fields.empty()) {
+                    r = cat(r, lit("("));
+                    for (size_t f = 0; f < fields.size(); ++f) {
+                        if (f) r = cat(r, lit(", "));
+                        r = cat(r, toStr(fields[f]));
+                    }
+                    r = cat(r, lit(")"));
                 }
-                str = concat(str, strConst(")"));
-            }
-            b->CreateStore(str, acc);
+                return r;
+            });
+            b->CreateStore(str.v, acc);
             b->CreateBr(endBB);
         }
         b->SetInsertPoint(endBB);
-        return b->CreateLoad(ptrTy(), acc);
-    }
-
-    llvm::Value* concat(llvm::Value* a, llvm::Value* c) {
-        return call("yen_str_concat", ptrTy(), {ptrTy(), ptrTy()}, {a, c});
+        return own(TV(b->CreateLoad(ptrTy(), acc), Ty::strT()));
     }
 
     // ======================================================================
@@ -1658,8 +1957,17 @@ public:
         return b->CreateLoad(ptrTy(), b->CreateStructGEP(arrayHdrTy, arr, 0), "data");
     }
 
-    llvm::Value* newArray(const Ty& elem, int64_t cap) {
-        return call("yen_array_new", ptrTy(), {i64(), i64()}, {ci64(sizeOf(elem)), ci64(cap)});
+    TV newArray(const Ty& elem, int64_t cap) {
+        return own(TV(call("yen_array_new", ptrTy(), {i64(), i64()}, {ci64(sizeOf(elem)), ci64(cap)}),
+                      Ty::arrayT(elem)));
+    }
+
+    // New array sharing (and retaining) a range of `arr`'s elements.
+    TV arraySlice(const TV& arr, llvm::Value* st, llvm::Value* en, bool hasEnd) {
+        const Ty& et = *arr.t.elem;
+        return own(TV(call("yen_array_slice", ptrTy(), {ptrTy(), i64(), i64(), i64(), i8(), ptrTy()},
+                           {arr.v, ci64(sizeOf(et)), st, en, llvm::ConstantInt::get(i8(), hasEnd),
+                            retainSlotOrNull(et)}), arr.t));
     }
 
     // Address of element `idx` with a bounds check (negative index counts from the end).
@@ -1686,11 +1994,14 @@ public:
 
     void arrPush(const TV& arr, const TV& val) {
         const Ty& et = *arr.t.elem;
-        TV v = implicitConvert(val, et, "push");
+        TV v = take(implicitConvert(val, et, "push"));
         llvm::Value* slot = call("yen_array_push_slot", ptrTy(), {ptrTy(), i64()}, {arr.v, ci64(sizeOf(et))});
         b->CreateStore(v.v, slot);
     }
 
+    // Runs `body` for each element. The element is retained for the
+    // iteration (the body may modify the array) and per-iteration
+    // temporaries are released before the next one.
     void forEachElement(const TV& arr, const std::function<void(llvm::Value*, const TV&)>& body) {
         auto* idxA = entryAlloca(i64(), "i");
         b->CreateStore(ci64(0), idxA);
@@ -1702,9 +2013,14 @@ public:
         llvm::Value* idx = b->CreateLoad(i64(), idxA);
         b->CreateCondBr(b->CreateICmpSLT(idx, arrLen(arr.v)), bodyBB, endBB);
         b->SetInsertPoint(bodyBB);
+        size_t mark = cur->temps.size();
+        size_t savedFloor = cur->tempFloor;
+        cur->tempFloor = mark;
         const Ty& et = *arr.t.elem;
         llvm::Value* p = b->CreateInBoundsGEP(llType(et), arrData(arr.v), idx);
-        body(idx, TV(b->CreateLoad(llType(et), p), et));
+        body(idx, loadShared(p, et));
+        flushTemps(mark);
+        cur->tempFloor = savedFloor;
         b->CreateStore(b->CreateAdd(idx, ci64(1)), idxA);
         b->CreateBr(condBB);
         b->SetInsertPoint(endBB);
@@ -1723,19 +2039,23 @@ public:
         return call("yen_map_get_or_panic", ptrTy(), {ptrTy(), ptrTy(), i64()}, {m.v, mapKey(keyExpr), lineConst()});
     }
 
+    llvm::Value* mapPutSlot(const TV& m, llvm::Value* key) {
+        return call("yen_map_put_slot", ptrTy(), {ptrTy(), ptrTy()}, {m.v, key});
+    }
+
     TV emitMapLiteral(const MapExpr* mp, const Ty* hint) {
         Ty mt = hint && hint->k == Ty::Map ? *hint : typeOfNow(mp);
         if (mt.k != Ty::Map || !mt.known()) {
             if (mp->pairs.empty()) fail("cannot infer the value type of `{}`; annotate it (e.g. `let m: {string: int} = {};`)");
             fail("cannot infer the type of this map literal (all values must have one type)");
         }
-        llvm::Value* m = call("yen_map_new", ptrTy(), {i64()}, {ci64(sizeOf(*mt.elem))});
+        TV m = own(TV(call("yen_map_new", ptrTy(), {i64()}, {ci64(sizeOf(*mt.elem))}), mt));
         for (auto& [k, v] : mp->pairs) {
             llvm::Value* key = mapKey(k.get());
             TV val = emitAs(v.get(), *mt.elem, "map value");
-            b->CreateStore(val.v, call("yen_map_put_slot", ptrTy(), {ptrTy(), ptrTy()}, {m, key}));
+            storeReplacing(mapPutSlot(m, key), val);
         }
-        return {m, mt};
+        return m;
     }
 
     // ======================================================================
@@ -1851,13 +2171,13 @@ public:
         if (auto* bo = dynamic_cast<const BoolExpr*>(e)) return {b->getInt1(bo->value), Ty::boolT()};
         if (auto* is = dynamic_cast<const InterpolatedStringExpr*>(e)) return emitInterpolated(is);
         if (auto* in = dynamic_cast<const InputExpr*>(e)) {
-            llvm::Value* s = call("yen_read_line", ptrTy(), {ptrTy()}, {strConst(in->prompt)});
-            if (in->type == "int") return {call("yen_str_to_i64", i64(), {ptrTy(), i64()}, {s, lineConst()}), Ty::intT()};
-            return {s, Ty::strT()};
+            TV s = rtStr("yen_read_line", {ptrTy()}, {strConst(in->prompt)});
+            if (in->type == "int") return {call("yen_str_to_i64", i64(), {ptrTy(), i64()}, {s.v, lineConst()}), Ty::intT()};
+            return s;
         }
         if (auto* v = dynamic_cast<const VariableExpr*>(e)) {
             VarRef r;
-            if (lookupVar(v->name, r)) return {b->CreateLoad(llType(r.t), r.ptr, v->name), r.t};
+            if (lookupVar(v->name, r)) return loadVar(r, v->name);
             if (functions.count(v->name)) {
                 Ty t = Ty::fnRefT(functions[v->name]);
                 return {llvm::Constant::getNullValue(llType(t)), t};
@@ -1866,8 +2186,7 @@ public:
         }
         if (dynamic_cast<const ThisExpr*>(e)) {
             if (!cur->thisPtr) fail("`this` used outside of a method");
-            Ty t = Ty::structT(cur->structName);
-            return {b->CreateLoad(llType(t), cur->thisPtr, "this"), t};
+            return loadShared(cur->thisPtr, Ty::structT(cur->structName), "this");
         }
         if (auto* bin = dynamic_cast<const BinaryExpr*>(e)) return emitBinary(bin, hint);
         if (auto* cc = dynamic_cast<const ChainedComparisonExpr*>(e)) {
@@ -1909,16 +2228,14 @@ public:
         if (auto* ix = dynamic_cast<const IndexExpr*>(e)) {
             TV o = emitExpr(ix->listExpr.get());
             if (o.t.k == Ty::Map) {
-                llvm::Value* p = mapSlotOrPanic(o, ix->indexExpr.get());
-                return {b->CreateLoad(llType(*o.t.elem), p), *o.t.elem};
+                return loadShared(mapSlotOrPanic(o, ix->indexExpr.get()), *o.t.elem);
             }
             if (o.t.k == Ty::Array) {
-                llvm::Value* p = elemPtr(o, indexValue(ix->indexExpr.get()));
-                return {b->CreateLoad(llType(*o.t.elem), p), *o.t.elem};
+                return loadShared(elemPtr(o, indexValue(ix->indexExpr.get())), *o.t.elem);
             }
             if (o.t.k == Ty::Str) {
                 llvm::Value* idx = indexValue(ix->indexExpr.get());
-                return {call("yen_str_char_at", ptrTy(), {ptrTy(), i64(), i64()}, {o.v, idx, lineConst()}), Ty::strT()};
+                return rtStr("yen_str_char_at", {ptrTy(), i64(), i64()}, {o.v, idx, lineConst()});
             }
             fail("cannot index into a value of type `" + o.t.str() + "`");
         }
@@ -1928,10 +2245,8 @@ public:
             llvm::Value* en = sl->end ? indexValue(sl->end.get()) : ci64(0);
             llvm::Value* has = llvm::ConstantInt::get(i8(), sl->end ? 1 : 0);
             if (o.t.k == Ty::Str)
-                return {call("yen_str_slice", ptrTy(), {ptrTy(), i64(), i64(), i8()}, {o.v, st, en, has}), o.t};
-            if (o.t.k == Ty::Array)
-                return {call("yen_array_slice", ptrTy(), {ptrTy(), i64(), i64(), i64(), i8()},
-                             {o.v, ci64(sizeOf(*o.t.elem)), st, en, has}), o.t};
+                return rtStr("yen_str_slice", {ptrTy(), i64(), i64(), i8()}, {o.v, st, en, has});
+            if (o.t.k == Ty::Array) return arraySlice(o, st, en, sl->end != nullptr);
             fail("cannot slice a value of type `" + o.t.str() + "`");
         }
         if (auto* g = dynamic_cast<const GetExpr*>(e)) {
@@ -1957,14 +2272,15 @@ public:
                 panicIf(b->CreateICmpNE(enumTag(val), ci64(found)),
                         "field `" + g->name + "` read from a `" + lv.t.name + "` that is not `" + lv.t.name + "." +
                         ei.variants[found] + "`");
-                return enumFields(val, found)[fidx];
+                TV fv = enumFields(val, found)[fidx];
+                retainValue(fv);
+                return own(fv);
             }
             if (lv.t.k == Ty::Struct) {
                 auto& si = structInfo(lv.t.name);
                 int idx = si.fieldIndex(g->name);
                 if (idx < 0) fail("struct `" + lv.t.name + "` has no field `" + g->name + "`");
-                llvm::Value* p = b->CreateStructGEP(si.llty, lv.ptr, idx);
-                return {b->CreateLoad(llType(si.types[idx]), p, g->name), si.types[idx]};
+                return loadShared(b->CreateStructGEP(si.llty, lv.ptr, idx), si.types[idx], g->name);
             }
             if ((lv.t.k == Ty::Array || lv.t.k == Ty::Str) && (g->name == "length" || g->name == "len")) {
                 TV o(b->CreateLoad(llType(lv.t), lv.ptr), lv.t);
@@ -2012,7 +2328,9 @@ public:
             if (op == BinaryOp::And) b->CreateCondBr(lb, rhsBB, endBB);
             else b->CreateCondBr(lb, endBB, rhsBB);
             b->SetInsertPoint(rhsBB);
+            size_t mark = cur->temps.size();
             llvm::Value* rb = toBool(emitExpr(bin->right.get()), "operand of `&&`/`||`");
+            flushTemps(mark);
             llvm::BasicBlock* rhsEnd = b->GetInsertBlock();
             b->CreateBr(endBB);
             b->SetInsertPoint(endBB);
@@ -2061,9 +2379,9 @@ public:
             default: break;
         }
         if (op == BinaryOp::Add && (l.t.k == Ty::Str || r.t.k == Ty::Str))
-            return {concat(toStr(l), toStr(r)), Ty::strT()};
+            return cat(toStr(l), toStr(r));
         if (op == BinaryOp::Mul && l.t.k == Ty::Str && r.t.isInt())
-            return {call("yen_str_repeat", ptrTy(), {ptrTy(), i64()}, {l.v, intCast(r.v, r.t, Ty::intT())}), Ty::strT()};
+            return rtStr("yen_str_repeat", {ptrTy(), i64()}, {l.v, intCast(r.v, r.t, Ty::intT())});
         if (!l.t.isNum() || !r.t.isNum())
             fail("unsupported operand types for binary operator: `" + l.t.str() + "` and `" + r.t.str() + "`");
         Ty t = unifyNumeric(l.t, r.t, isIntLiteral(le), isIntLiteral(re), true);
@@ -2140,19 +2458,24 @@ public:
         auto* elseBB = llvm::BasicBlock::Create(*ctx, "tern.else", cur->fn);
         auto* endBB = llvm::BasicBlock::Create(*ctx, "tern.end", cur->fn);
         b->CreateCondBr(c, thenBB, elseBB);
+        // Each branch yields +1 and releases its own temporaries.
         b->SetInsertPoint(thenBB);
+        size_t mark = cur->temps.size();
         TV a = want.known() ? emitAs(t->thenExpr.get(), want, "ternary branch") : emitExpr(t->thenExpr.get());
+        a = take(a);
+        flushTemps(mark);
         auto* aEnd = b->GetInsertBlock();
         b->CreateBr(endBB);
         b->SetInsertPoint(elseBB);
-        TV z = emitAs(t->elseExpr.get(), a.t, "ternary branch");
+        TV z = take(emitAs(t->elseExpr.get(), a.t, "ternary branch"));
+        flushTemps(mark);
         auto* zEnd = b->GetInsertBlock();
         b->CreateBr(endBB);
         b->SetInsertPoint(endBB);
         auto* phi = b->CreatePHI(llType(a.t), 2);
         phi->addIncoming(a.v, aEnd);
         phi->addIncoming(z.v, zEnd);
-        return {phi, a.t};
+        return own(TV(phi, a.t));
     }
 
     TV emitCast(const CastExpr* c) {
@@ -2164,7 +2487,7 @@ public:
 
     TV castValue(const TV& v, const Ty& to) {
         if (v.t == to) return v;
-        if (to.k == Ty::Str) return {toStr(v), to};
+        if (to.k == Ty::Str) return toStr(v);
         if (v.t.isNum() && to.isNum()) return numCast(v, to);
         if (v.t.k == Ty::Bool && to.isNum()) return numCast(TV(b->CreateZExt(v.v, i8()), Ty::intT(8, false)), to);
         if (v.t.k == Ty::Enum && to.isInt()) return numCast(TV(v.v, Ty::intT()), to);
@@ -2188,9 +2511,7 @@ public:
                 fail("cannot infer the element type of `[]`; annotate it (e.g. `let xs: [int] = [];`)");
             fail("cannot infer the element type of this array literal");
         }
-        Ty at = Ty::arrayT(elem);
-        llvm::Value* arr = newArray(elem, (int64_t)li->elements.size());
-        TV a(arr, at);
+        TV a = newArray(elem, (int64_t)li->elements.size());
         for (auto& el : li->elements) {
             if (dynamic_cast<const SpreadExpr*>(el.get())) fail("spread `...` is not supported by yenc yet");
             arrPush(a, emitAs(el.get(), elem, "array element"));
@@ -2200,12 +2521,14 @@ public:
 
     TV emitInterpolated(const InterpolatedStringExpr* is) {
         auto& parts = interpParts(is);
-        llvm::Value* acc = nullptr;
+        TV acc;
+        bool first = true;
         for (auto& [text, expr] : parts) {
-            llvm::Value* piece = expr ? toStr(emitExpr(expr.get())) : strConst(text);
-            acc = acc ? concat(acc, piece) : piece;
+            TV piece = expr ? toStr(emitExpr(expr.get())) : lit(text);
+            acc = first ? piece : cat(acc, piece);
+            first = false;
         }
-        return {acc ? acc : strConst(""), Ty::strT()};
+        return first ? lit("") : acc;
     }
 
     std::vector<std::pair<std::string, std::unique_ptr<Expression>>>& interpParts(const InterpolatedStringExpr* is) {
@@ -2240,18 +2563,19 @@ public:
         return parts;
     }
 
-    // ---- lvalues
-    struct LV { llvm::Value* ptr; Ty t; };
+    // ---- lvalues. `owningRoot` is false when the place lives inside a
+    // borrowed variable (parameter, capture, pattern binding).
+    struct LV { llvm::Value* ptr; Ty t; bool owningRoot = true; std::string rootName; };
 
     LV emitLValue(const Expression* e) {
         if (auto* v = dynamic_cast<const VariableExpr*>(e)) {
             VarRef r;
-            if (lookupVar(v->name, r)) return {r.ptr, r.t};
+            if (lookupVar(v->name, r)) return {r.ptr, r.t, r.owning, v->name};
             fail("cannot find value `" + v->name + "` in this scope");
         }
         if (dynamic_cast<const ThisExpr*>(e)) {
             if (!cur->thisPtr) fail("`this` used outside of a method");
-            return {cur->thisPtr, Ty::structT(cur->structName)};
+            return {cur->thisPtr, Ty::structT(cur->structName), true, "this"};
         }
         if (auto* g = dynamic_cast<const GetExpr*>(e)) {
             bool isEnum = false;
@@ -2265,7 +2589,7 @@ public:
                     auto& si = structInfo(base.t.name);
                     int idx = si.fieldIndex(g->name);
                     if (idx < 0) fail("struct `" + base.t.name + "` has no field `" + g->name + "`");
-                    return {b->CreateStructGEP(si.llty, base.ptr, idx), si.types[idx]};
+                    return {b->CreateStructGEP(si.llty, base.ptr, idx), si.types[idx], base.owningRoot, base.rootName};
                 }
                 fail("no field `" + g->name + "` on type `" + base.t.str() + "`");
             }
@@ -2278,9 +2602,7 @@ public:
         }
         TV v = emitExpr(e);
         if (v.t.k == Ty::Void) fail("expression has no value");
-        auto* tmp = entryAlloca(llType(v.t), "tmp");
-        b->CreateStore(v.v, tmp);
-        return {tmp, v.t};
+        return {pinToSlot(v), v.t};
     }
 
     // ======================================================================
@@ -2289,19 +2611,23 @@ public:
     llvm::BasicBlock* newBB(const std::string& name) { return llvm::BasicBlock::Create(*ctx, name, cur->fn); }
 
     TV noneOf(const Ty& opt) { return {llvm::Constant::getNullValue(llType(opt)), opt}; }
+    // Constructors move their payload in and return an owned temporary.
     TV someOf(const Ty& opt, const TV& v) {
         llvm::Value* agg = llvm::Constant::getNullValue(llType(opt));
         agg = b->CreateInsertValue(agg, b->getTrue(), {0});
-        return {b->CreateInsertValue(agg, implicitConvert(v, *opt.elem, "Some(...)").v, {1}), opt};
+        TV p = take(implicitConvert(v, *opt.elem, "Some(...)"));
+        return own(TV(b->CreateInsertValue(agg, p.v, {1}), opt));
     }
     TV okOf(const Ty& res, const TV& v) {
         llvm::Value* agg = llvm::Constant::getNullValue(llType(res));
         agg = b->CreateInsertValue(agg, b->getTrue(), {0});
-        return {b->CreateInsertValue(agg, implicitConvert(v, *res.elem, "Ok(...)").v, {1}), res};
+        TV p = take(implicitConvert(v, *res.elem, "Ok(...)"));
+        return own(TV(b->CreateInsertValue(agg, p.v, {1}), res));
     }
     TV errOf(const Ty& res, const TV& e) {
         llvm::Value* agg = llvm::Constant::getNullValue(llType(res));
-        return {b->CreateInsertValue(agg, implicitConvert(e, *res.err, "Err(...)").v, {2}), res};
+        TV p = take(implicitConvert(e, *res.err, "Err(...)"));
+        return own(TV(b->CreateInsertValue(agg, p.v, {2}), res));
     }
     llvm::Value* isGood(const TV& v) { return b->CreateExtractValue(v.v, {0}); }  // Some / Ok
     TV payload(const TV& v) { return {b->CreateExtractValue(v.v, {1}), *v.t.elem}; }
@@ -2320,10 +2646,11 @@ public:
         b->CreateStore(ci64(idx), b->CreateStructGEP(ei.llty, tmp, 0));
         if (!fields.empty()) {
             llvm::Value* agg = llvm::UndefValue::get(ei.variantTys[idx]);
-            for (size_t i = 0; i < fields.size(); ++i) agg = b->CreateInsertValue(agg, fields[i].v, {(unsigned)i});
+            for (size_t i = 0; i < fields.size(); ++i)
+                agg = b->CreateInsertValue(agg, take(fields[i]).v, {(unsigned)i});
             b->CreateStore(agg, b->CreateStructGEP(ei.llty, tmp, 1));
         }
-        return {b->CreateLoad(ei.llty, tmp), t};
+        return own(TV(b->CreateLoad(ei.llty, tmp), t));
     }
 
     std::vector<TV> enumFields(const TV& v, int idx) {
@@ -2401,9 +2728,10 @@ public:
         auto* failBB = newBB("try.fail");
         b->CreateCondBr(isGood(v), okBB, failBB, llvm::MDBuilder(*ctx).createBranchWeights(1 << 20, 1));
         b->SetInsertPoint(failBB);
-        TV early = v.t.k == Ty::Option ? noneOf(cur->ret) : errOf(cur->ret, errPayload(v));
-        emitDefersDownTo(0);
-        b->CreateRet(early.v);
+        size_t mark = cur->temps.size();
+        TV early = v.t.k == Ty::Option ? noneOf(cur->ret) : take(errOf(cur->ret, errPayload(v)));
+        cur->temps.resize(mark);
+        emitReturnPath(early);
         b->SetInsertPoint(okBB);
         return payload(v);
     }
@@ -2418,18 +2746,20 @@ public:
         auto* endBB = newBB("coalesce.end");
         b->CreateCondBr(isGood(l), okBB, elseBB);
         b->SetInsertPoint(okBB);
-        TV a = payload(l);
+        TV a = take(payload(l));
         auto* aEnd = b->GetInsertBlock();
         b->CreateBr(endBB);
         b->SetInsertPoint(elseBB);
-        TV z = emitAs(nc->right.get(), a.t, "`??` default");
+        size_t mark = cur->temps.size();
+        TV z = take(emitAs(nc->right.get(), a.t, "`??` default"));
+        flushTemps(mark);
         auto* zEnd = b->GetInsertBlock();
         b->CreateBr(endBB);
         b->SetInsertPoint(endBB);
         auto* phi = b->CreatePHI(llType(a.t), 2);
         phi->addIncoming(a.v, aEnd);
         phi->addIncoming(z.v, zEnd);
-        return {phi, a.t};
+        return own(TV(phi, a.t));
     }
 
     // ======================================================================
@@ -2444,11 +2774,60 @@ public:
         llvm::Value* agg = llvm::Constant::getNullValue(llType(t));
         for (size_t i = 0; i < t.clo->names.size(); ++i) {
             Var* v = lookupLocal(t.clo->names[i]);
-            agg = b->CreateInsertValue(agg, b->CreateLoad(llType(v->t), v->ptr), {(unsigned)i});
+            TV cap = take(TV(b->CreateLoad(llType(v->t), v->ptr), v->t));  // the closure keeps a reference
+            agg = b->CreateInsertValue(agg, cap.v, {(unsigned)i});
         }
         // Without parameters the body has one possible typing: check it now.
         if (lam->parameters.empty()) getLambdaInstance(t, {});
-        return {agg, t};
+        return own(TV(agg, t));
+    }
+
+    // Leaves the current function: `v` must already be +1 (or a non-RC
+    // value). Releases every pending temporary and every scope's variables.
+    void emitReturnPath(const TV& v) {
+        emitReleaseTempsAbove(0);
+        unwindTo(0);
+        if (terminated()) return;
+        if (cur->isMain) b->CreateRet(b->getInt32(0));
+        else if (cur->ret.k == Ty::Void || !v.v) b->CreateRetVoid();
+        else b->CreateRet(v.v);
+    }
+
+    // Does `s` reassign `name` or set one of its fields? Such parameters get
+    // their own reference so the caller's value is never changed or freed.
+    static std::string placeRoot(const Expression* e) {
+        if (auto* v = dynamic_cast<const VariableExpr*>(e)) return v->name;
+        if (auto* g = dynamic_cast<const GetExpr*>(e)) return placeRoot(g->object.get());
+        return "";
+    }
+
+    static bool mutatesVar(const Statement* s, const std::string& name) {
+        if (!s) return false;
+        if (auto* x = dynamic_cast<const AssignStmt*>(s)) return x->name == name;
+        if (auto* x = dynamic_cast<const CompoundAssignStmt*>(s)) return x->name == name;
+        if (auto* x = dynamic_cast<const IncrementStmt*>(s)) return x->name == name;
+        if (auto* x = dynamic_cast<const SetStmt*>(s)) return placeRoot(x->object.get()) == name;
+        if (auto* x = dynamic_cast<const BlockStmt*>(s)) {
+            for (auto& st : x->statements) if (mutatesVar(st.get(), name)) return true;
+            return false;
+        }
+        if (auto* x = dynamic_cast<const IfStmt*>(s))
+            return mutatesVar(x->thenBranch.get(), name) || mutatesVar(x->elseBranch.get(), name);
+        if (auto* x = dynamic_cast<const WhileStmt*>(s)) return mutatesVar(x->body.get(), name);
+        if (auto* x = dynamic_cast<const DoWhileStmt*>(s)) return mutatesVar(x->body.get(), name);
+        if (auto* x = dynamic_cast<const LoopStmt*>(s)) return mutatesVar(x->body.get(), name);
+        if (auto* x = dynamic_cast<const ForStmt*>(s)) return mutatesVar(x->body.get(), name);
+        if (auto* x = dynamic_cast<const RepeatStmt*>(s)) return mutatesVar(x->body.get(), name);
+        if (auto* x = dynamic_cast<const DeferStmt*>(s)) return mutatesVar(x->statement.get(), name);
+        if (auto* x = dynamic_cast<const MatchStmt*>(s)) {
+            for (auto& arm : x->arms) if (mutatesVar(arm.body.get(), name)) return true;
+            return false;
+        }
+        if (auto* x = dynamic_cast<const SwitchStmt*>(s)) {
+            for (auto& c : x->cases) if (mutatesVar(c.second.get(), name)) return true;
+            return mutatesVar(x->defaultCase.get(), name);
+        }
+        return false;
     }
 
     TV callValue(const TV& f, std::vector<TV> args) {
@@ -2470,7 +2849,8 @@ public:
         std::vector<llvm::Value*> vs{env};
         for (auto& a : args) vs.push_back(a.v);
         llvm::Value* r = b->CreateCall(inst.fn, vs);
-        return {inst.ret.k == Ty::Void ? nullptr : r, inst.ret};
+        if (inst.ret.k == Ty::Void) return {nullptr, inst.ret};
+        return own(TV(r, inst.ret));
     }
 
     FnInstance& getLambdaInstance(const Ty& clo, const std::vector<Ty>& argTys) {
@@ -2506,22 +2886,22 @@ public:
         for (size_t i = 0; i < clo.clo->names.size(); ++i) {
             const Ty& ct = clo.clo->types[i];
             llvm::Value* v = b->CreateLoad(llType(ct), b->CreateStructGEP(envTy, env, (unsigned)i));
-            defineLocal(clo.clo->names[i], TV(v, ct), false);
+            // Captures are borrowed from the closure, which outlives the call.
+            defineLocal(clo.clo->names[i], TV(v, ct), false, /*owning=*/false);
             cur->scopes.back().vars[clo.clo->names[i]].captured = true;
         }
         for (size_t i = 0; i < argTys.size(); ++i, ++argIt) {
             argIt->setName(lam->parameters[i]);
-            defineLocal(lam->parameters[i], TV(&*argIt, argTys[i]), true);
+            bool owning = mutatesVar(lam->blockBody.get(), lam->parameters[i]);
+            defineLocal(lam->parameters[i], TV(&*argIt, argTys[i]), true, owning);
         }
         if (lam->body) {
-            if (ret.k == Ty::Void) {
-                emitExpr(lam->body.get());
-                if (!terminated()) b->CreateRetVoid();
-            } else {
-                TV v = emitAs(lam->body.get(), ret, "lambda result");
-                if (!terminated()) b->CreateRet(v.v);
-            }
+            TV v;
+            if (ret.k == Ty::Void) emitExpr(lam->body.get());
+            else v = take(emitAs(lam->body.get(), ret, "lambda result"));
+            emitReturnPath(v);
             cur->scopes.pop_back();
+            cur->temps.clear();
         } else {
             emitStmt(lam->blockBody.get());
             if (!terminated()) {
@@ -2576,7 +2956,7 @@ public:
             VarRef dummy;
             bool shadowed = lookupVar(v->name, dummy);
             if (shadowed && dummy.t.isCallable()) {
-                TV f(b->CreateLoad(llType(dummy.t), dummy.ptr), dummy.t);
+                TV f = loadVar(dummy, v->name);
                 std::vector<TV> args;
                 for (auto& a : c->arguments) args.push_back(emitExpr(a.get()));
                 return callValue(f, args);
@@ -2617,10 +2997,20 @@ public:
                 auto& si = structInfo(obj.t.name);
                 auto m = si.methods.find(g->name);
                 if (m == si.methods.end()) fail("struct `" + obj.t.name + "` has no method `" + g->name + "`");
+                // A borrowed receiver (parameter, capture, binding) gets a private
+                // copy: methods may replace its fields.
+                llvm::Value* self = obj.ptr;
+                if (!obj.owningRoot && hasRC(obj.t))
+                    self = pinToSlot(TV(b->CreateLoad(llType(obj.t), obj.ptr), obj.t));
                 std::vector<TV> args = evalArgs(m->second, c);
-                return callInstance(m->second, obj.t.name, obj.ptr, args);
+                return callInstance(m->second, obj.t.name, self, args);
             }
-            TV o(b->CreateLoad(llType(obj.t), obj.ptr), obj.t);
+            bool localVar = false;
+            if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
+                VarRef r;
+                localVar = lookupVar(ov->name, r) && !r.global;
+            }
+            TV o = localVar ? TV(b->CreateLoad(llType(obj.t), obj.ptr), obj.t) : loadShared(obj.ptr, obj.t);
             std::vector<TV> args;
             for (auto& a : c->arguments) args.push_back(emitExpr(a.get(), o.t.k == Ty::Array ? o.t.elem.get() : nullptr));
             return builtinMethod(o, g->name, args, c);
@@ -2670,7 +3060,10 @@ public:
             }
         }
         llvm::Value* r = b->CreateCall(ef.fn, vs);
-        return {ef.ret.k == Ty::Void ? nullptr : r, ef.ret};
+        if (ef.ret.k == Ty::Void) return {nullptr, ef.ret};
+        // C strings are copied into reference-counted YEN strings.
+        if (ef.ret.k == Ty::Str) return rtStr("yen_str_from_c", {ptrTy()}, {r});
+        return {r, ef.ret};
     }
 
     TV emitConstructor(const std::string& sname, const CallExpr* c) {
@@ -2682,7 +3075,7 @@ public:
             b->CreateStore(llvm::Constant::getNullValue(si.llty), tmp);
             std::vector<TV> args = evalArgs(init->second, c);
             callInstance(init->second, sname, tmp, args);
-            return {b->CreateLoad(si.llty, tmp), st};
+            return own(TV(b->CreateLoad(si.llty, tmp), st));
         }
         std::vector<const Expression*> slots(si.fields.size(), nullptr);
         size_t pos = 0;
@@ -2700,10 +3093,10 @@ public:
         llvm::Value* agg = llvm::UndefValue::get(si.llty);
         for (size_t i = 0; i < slots.size(); ++i) {
             if (!slots[i]) fail("missing field `" + si.fields[i] + "` in `" + sname + "(...)`");
-            TV v = emitAs(slots[i], si.types[i], "field `" + si.fields[i] + "`");
+            TV v = take(emitAs(slots[i], si.types[i], "field `" + si.fields[i] + "`"));
             agg = b->CreateInsertValue(agg, v.v, {(unsigned)i});
         }
-        return {agg, st};
+        return own(TV(agg, st));
     }
 
     TV callInstance(const FunctionStmt* fn, const std::string& structName, llvm::Value* thisPtr,
@@ -2717,7 +3110,8 @@ public:
         for (size_t i = 0; i < args.size(); ++i)
             vs.push_back(implicitConvert(args[i], inst.params[i], "argument `" + fn->parameters[i] + "`").v);
         llvm::Value* r = b->CreateCall(inst.fn, vs);
-        return {inst.ret.k == Ty::Void ? nullptr : r, inst.ret};
+        if (inst.ret.k == Ty::Void) return {nullptr, inst.ret};
+        return own(TV(r, inst.ret));  // results are returned +1
     }
 
     FnInstance& getInstance(const FunctionStmt* fn, const std::string& structName, bool hasThis,
@@ -2741,6 +3135,11 @@ public:
         auto* ft = llvm::FunctionType::get(llType(ret), lps, false);
 
         bool isExported = exported.count(fn) && structName.empty();
+        if (isExported) {
+            for (auto& p : params)
+                if (hasRC(p)) fail("exported function `" + fn->name + "` can only take numbers and bools (C ABI)");
+            if (hasRC(ret)) fail("exported function `" + fn->name + "` can only return numbers and bools (C ABI)");
+        }
         std::string sym = isExported ? fn->name : "yen." + key;
         auto* f = llvm::Function::Create(ft, isExported ? llvm::Function::ExternalLinkage
                                                         : llvm::Function::InternalLinkage, sym, mod.get());
@@ -2767,7 +3166,10 @@ public:
         }
         for (size_t i = 0; i < params.size(); ++i, ++argIt) {
             argIt->setName(fn->parameters[i]);
-            defineLocal(fn->parameters[i], TV(&*argIt, params[i]), true);
+            // Arguments are borrowed from the caller; a parameter the body
+            // reassigns or modifies takes its own reference.
+            bool owning = mutatesVar(fn->body.get(), fn->parameters[i]);
+            defineLocal(fn->parameters[i], TV(&*argIt, params[i]), true, owning);
         }
         emitStmt(fn->body.get());
         if (!terminated()) {
@@ -2859,7 +3261,7 @@ public:
             if (a[0].t.k == Ty::Str) { out = {call("yen_str_len", i64(), {ptrTy()}, {a[0].v}), Ty::intT()}; return true; }
             fail("`len` needs an array or a string, found `" + a[0].t.str() + "`");
         }
-        if (name == "str") { need(1); out = {toStr(a[0]), Ty::strT()}; return true; }
+        if (name == "str") { need(1); out = toStr(a[0]); return true; }
         if (name == "int") { need(1); out = castValue(a[0], Ty::intT()); return true; }
         if (name == "float") { need(1); out = castValue(a[0], Ty::floatT()); return true; }
         if (name == "abs") {
@@ -2925,9 +3327,10 @@ public:
             b->CreateCondBr(bad, badBB, okBB);
             b->SetInsertPoint(badBB);
             std::string op = name == "assert_eq" ? " == " : " != ";
-            llvm::Value* msg = concat(strConst("assertion failed: left" + op + "right (left: "), toStr(a[0]));
-            msg = concat(concat(msg, strConst(", right: ")), concat(toStr(a[1]), strConst(")")));
-            emitPanic(msg);
+            panicWith([&] {
+                TV msg = cat(lit("assertion failed: left" + op + "right (left: "), toStr(a[0]));
+                return cat(cat(msg, lit(", right: ")), cat(toStr(a[1]), lit(")")));
+            });
             b->SetInsertPoint(okBB);
             out = {nullptr, Ty::voidT()};
             return true;
@@ -2985,25 +3388,25 @@ public:
         }
         if (name == "panic") {
             need(1);
-            emitPanic(toStr(a[0]));
+            panicWith([&] { return toStr(a[0]); });
             startDeadBlock();
             out = {nullptr, Ty::voidT()};
             return true;
         }
         if (name == "input") {
-            llvm::Value* prompt = a.empty() ? strConst("") : toStr(a[0]);
-            out = {call("yen_read_line", ptrTy(), {ptrTy()}, {prompt}), Ty::strT()};
+            TV prompt = a.empty() ? lit("") : toStr(a[0]);
+            out = rtStr("yen_read_line", {ptrTy()}, {prompt.v});
             return true;
         }
         if (name == "io_read_file") {
             need(1); needStr(0);
-            out = {call("yen_read_file", ptrTy(), {ptrTy()}, {a[0].v}), Ty::strT()};
+            out = rtStr("yen_read_file", {ptrTy()}, {a[0].v});
             return true;
         }
         if (name == "io_write_file" || name == "io_append_file") {
             need(2); needStr(0);
             llvm::Value* app = llvm::ConstantInt::get(i8(), name == "io_append_file");
-            out = {fromI8(call("yen_write_file", i8(), {ptrTy(), ptrTy(), i8()}, {a[0].v, toStr(a[1]), app})),
+            out = {fromI8(call("yen_write_file", i8(), {ptrTy(), ptrTy(), i8()}, {a[0].v, toStr(a[1]).v, app})),
                    Ty::boolT()};
             return true;
         }
@@ -3037,11 +3440,11 @@ public:
                 auto* okBB = newBB("unwrap.ok");
                 b->CreateCondBr(isGood(o), okBB, badBB, llvm::MDBuilder(*ctx).createBranchWeights(1 << 20, 1));
                 b->SetInsertPoint(badBB);
-                llvm::Value* msg;
-                if (m == "expect") msg = toStr(args[0]);
-                else if (isOpt) msg = strConst("called `unwrap()` on a `None` value");
-                else msg = concat(strConst("called `unwrap()` on an `Err` value: "), toStr(errPayload(o)));
-                emitPanic(msg);
+                panicWith([&] {
+                    if (m == "expect") return toStr(args[0]);
+                    if (isOpt) return lit("called `unwrap()` on a `None` value");
+                    return cat(lit("called `unwrap()` on an `Err` value: "), toStr(errPayload(o)));
+                });
                 b->SetInsertPoint(okBB);
                 return payload(o);
             }
@@ -3076,16 +3479,32 @@ public:
                 need(1);
                 return {b->CreateICmpNE(call("yen_map_get", ptrTy(), {ptrTy(), ptrTy()}, {o.v, key(0)}), nullp), Ty::boolT()};
             }
-            if (m == "keys") { need(0); return {call("yen_map_keys", ptrTy(), {ptrTy()}, {o.v}), Ty::arrayT(Ty::strT())}; }
-            if (m == "values") { need(0); return {call("yen_map_values", ptrTy(), {ptrTy()}, {o.v}), Ty::arrayT(vt)}; }
+            if (m == "keys") { need(0); return own(TV(call("yen_map_keys", ptrTy(), {ptrTy()}, {o.v}), Ty::arrayT(Ty::strT()))); }
+            if (m == "values") {
+                need(0);
+                return own(TV(call("yen_map_values", ptrTy(), {ptrTy(), ptrTy()}, {o.v, retainSlotOrNull(vt)}),
+                              Ty::arrayT(vt)));
+            }
             if (m == "remove") {
                 need(1);
+                if (hasRC(vt)) {
+                    // Drop the removed value.
+                    llvm::Value* p = call("yen_map_get", ptrTy(), {ptrTy(), ptrTy()}, {o.v, key(0)});
+                    auto* hitBB = newBB("remove.hit");
+                    auto* contBB = newBB("remove.cont");
+                    b->CreateCondBr(b->CreateICmpNE(p, nullp), hitBB, contBB);
+                    b->SetInsertPoint(hitBB);
+                    releaseValue(TV(b->CreateLoad(llType(vt), p), vt));
+                    b->CreateStore(llvm::Constant::getNullValue(llType(vt)), p);
+                    b->CreateBr(contBB);
+                    b->SetInsertPoint(contBB);
+                }
                 return {fromI8(call("yen_map_remove", i8(), {ptrTy(), ptrTy()}, {o.v, key(0)})), Ty::boolT()};
             }
             if (m == "set") {
                 need(2);
                 TV v = implicitConvert(args[1], vt, "map value");
-                b->CreateStore(v.v, call("yen_map_put_slot", ptrTy(), {ptrTy(), ptrTy()}, {o.v, key(0)}));
+                storeReplacing(mapPutSlot(o, key(0)), v);
                 return {nullptr, Ty::voidT()};
             }
             if (m == "get" || m == "get_or") {
@@ -3096,19 +3515,30 @@ public:
                 auto* missBB = newBB("mapget.miss");
                 auto* endBB = newBB("mapget.end");
                 b->CreateCondBr(b->CreateICmpNE(p, nullp), hitBB, missBB);
+                // Both branches produce +1 (the result outlives the map slot).
                 b->SetInsertPoint(hitBB);
+                size_t mark = cur->temps.size();
                 TV hit(b->CreateLoad(llType(vt), p), vt);
-                if (m == "get") hit = someOf(rt, hit);
+                hit = m == "get" ? take(someOf(rt, hit)) : take(hit);
+                flushTemps(mark);
+                auto* hitEnd = b->GetInsertBlock();
                 b->CreateBr(endBB);
                 b->SetInsertPoint(missBB);
-                TV miss = m == "get" ? noneOf(rt) : implicitConvert(args[1], vt, "default");
+                TV miss;
+                if (m == "get") {
+                    miss = noneOf(rt);
+                } else {
+                    TV d = implicitConvert(args[1], vt, "default");
+                    d.owned = false;  // the argument stays a statement temporary; retain a copy
+                    miss = take(d);
+                }
                 auto* missEnd = b->GetInsertBlock();
                 b->CreateBr(endBB);
                 b->SetInsertPoint(endBB);
                 auto* phi = b->CreatePHI(llType(rt), 2);
-                phi->addIncoming(hit.v, hitBB);
+                phi->addIncoming(hit.v, hitEnd);
                 phi->addIncoming(miss.v, missEnd);
-                return {phi, rt};
+                return own(TV(phi, rt));
             }
             fail("no method `" + m + "` on `" + o.t.str() + "`");
         }
@@ -3133,16 +3563,18 @@ public:
                 const TV& f = fnArg(0);
                 Ty rt = callResultType(f.t, {et});
                 if (!rt.known()) fail("cannot infer the result type of the function passed to `map`");
-                TV res(newArray(rt, 0), Ty::arrayT(rt));
+                TV res = newArray(rt, 0);
                 forEachElement(o, [&](llvm::Value*, const TV& el) { arrPush(res, callValue(f, {el})); });
                 return res;
             }
             if (m == "filter") {
                 need(1);
                 const TV& f = fnArg(0);
-                TV res(newArray(et, 0), o.t);
+                TV res = newArray(et, 0);
                 forEachElement(o, [&](llvm::Value*, const TV& el) {
-                    ifThen(toBool(callValue(f, {el}), "filter predicate"), [&] { arrPush(res, el); });
+                    TV keep = el;
+                    keep.owned = false;  // pushed conditionally: retain a copy, `el` is released per iteration
+                    ifThen(toBool(callValue(f, {el}), "filter predicate"), [&] { arrPush(res, keep); });
                 });
                 return res;
             }
@@ -3155,14 +3587,16 @@ public:
             if (m == "reduce") {
                 need(2);
                 const TV& f = fnArg(1);
-                auto* acc = entryAlloca(llType(args[0].t), "acc");
-                b->CreateStore(args[0].v, acc);
                 Ty at = args[0].t;
+                auto* acc = entryAlloca(llType(at), "acc");
+                TV init = args[0];
+                init.owned = false;
+                b->CreateStore(take(init).v, acc);  // the accumulator holds its own reference
                 forEachElement(o, [&](llvm::Value*, const TV& el) {
-                    TV cur(b->CreateLoad(llType(at), acc), at);
-                    b->CreateStore(implicitConvert(callValue(f, {cur, el}), at, "reduce accumulator").v, acc);
+                    TV curAcc(b->CreateLoad(llType(at), acc), at);
+                    storeReplacing(acc, implicitConvert(callValue(f, {curAcc, el}), at, "reduce accumulator"));
                 });
-                return {b->CreateLoad(llType(at), acc), at};
+                return own(TV(b->CreateLoad(llType(at), acc), at));
             }
             if (m == "find") {
                 need(1);
@@ -3173,10 +3607,13 @@ public:
                 forEachElement(o, [&](llvm::Value*, const TV& el) {
                     llvm::Value* unset = b->CreateNot(isGood(TV(b->CreateLoad(llType(rt), res), rt)));
                     ifThen(unset, [&] {
-                        ifThen(toBool(callValue(f, {el}), "find predicate"), [&] { b->CreateStore(someOf(rt, el).v, res); });
+                        TV keep = el;
+                        keep.owned = false;
+                        ifThen(toBool(callValue(f, {el}), "find predicate"),
+                               [&] { b->CreateStore(take(someOf(rt, keep)).v, res); });
                     });
                 });
-                return {b->CreateLoad(llType(rt), res), rt};
+                return own(TV(b->CreateLoad(llType(rt), res), rt));
             }
             if (m == "any" || m == "all" || m == "count") {
                 need(1);
@@ -3214,9 +3651,8 @@ public:
                 else if (kt.isFloat()) { kind = 1; keyStore = Ty::floatT(); }
                 else if (kt.k == Ty::Str) { kind = 2; keyStore = Ty::strT(); }
                 else fail("`sort_by` keys must be numbers or strings, found `" + kt.str() + "`");
-                TV copy(call("yen_array_slice", ptrTy(), {ptrTy(), i64(), i64(), i64(), i8()},
-                             {o.v, ci64(sizeOf(et)), ci64(0), ci64(0), llvm::ConstantInt::get(i8(), 0)}), o.t);
-                TV keys(newArray(keyStore, 0), Ty::arrayT(keyStore));
+                TV copy = arraySlice(o, ci64(0), ci64(0), false);
+                TV keys = newArray(keyStore, 0);
                 forEachElement(copy, [&](llvm::Value*, const TV& el) {
                     TV k = callValue(f, {el});
                     arrPush(keys, k.t.isNum() ? numCast(k, keyStore) : k);
@@ -3230,7 +3666,7 @@ public:
                 const TV& f = fnArg(0);
                 Ty rt = callResultType(f.t, {et});
                 if (rt.k != Ty::Array) fail("`flat_map` needs a function that returns an array");
-                TV res(newArray(*rt.elem, 0), rt);
+                TV res = newArray(*rt.elem, 0);
                 forEachElement(o, [&](llvm::Value*, const TV& el) {
                     TV inner = callValue(f, {el});
                     forEachElement(inner, [&](llvm::Value*, const TV& x) { arrPush(res, x); });
@@ -3243,8 +3679,7 @@ public:
                 llvm::Value* n = intCast(args[0].v, args[0].t, Ty::intT());
                 llvm::Value* st = m == "take" ? (llvm::Value*)ci64(0) : n;
                 llvm::Value* en = m == "take" ? n : (llvm::Value*)ci64(0);
-                return {call("yen_array_slice", ptrTy(), {ptrTy(), i64(), i64(), i64(), i8()},
-                             {o.v, ci64(sizeOf(et)), st, en, llvm::ConstantInt::get(i8(), m == "take")}), o.t};
+                return arraySlice(o, st, en, m == "take");
             }
             if (m == "len" || m == "length") { need(0); return {arrLen(o.v), Ty::intT()}; }
             if (m == "is_empty") { need(0); return {b->CreateICmpEQ(arrLen(o.v), ci64(0)), Ty::boolT()}; }
@@ -3257,12 +3692,12 @@ public:
                 need(0);
                 llvm::Value* slot = call("yen_array_pop_slot", ptrTy(), {ptrTy(), i64(), i64()},
                                          {o.v, ci64(sizeOf(et)), lineConst()});
-                return {b->CreateLoad(llType(et), slot), et};
+                return own(TV(b->CreateLoad(llType(et), slot), et));  // moved out of the array
             }
             if (m == "first" || m == "last") {
                 need(0);
                 llvm::Value* idx = m == "first" ? (llvm::Value*)ci64(0) : b->CreateSub(arrLen(o.v), ci64(1));
-                return {b->CreateLoad(llType(et), elemPtr(o, idx)), et};
+                return loadShared(elemPtr(o, idx), et);
             }
             if (m == "contains") { need(1); return {emitContains(o, args[0]), Ty::boolT()}; }
             if (m == "reverse") {
@@ -3282,21 +3717,19 @@ public:
             }
             if (m == "join") {
                 if (et.k != Ty::Str) fail("`join` needs a [string] array");
-                llvm::Value* sep = args.empty() ? strConst("") : toStr(args[0]);
-                return {call("yen_str_join", ptrTy(), {ptrTy(), ptrTy()}, {o.v, sep}), Ty::strT()};
+                TV sep = args.empty() ? lit("") : toStr(args[0]);
+                return rtStr("yen_str_join", {ptrTy(), ptrTy()}, {o.v, sep.v});
             }
             if (m == "slice") {
                 if (args.empty() || args.size() > 2) fail("`slice` takes 1 or 2 arguments");
                 for (auto& x : args) if (!x.t.isInt()) fail("`slice` bounds must be integers");
                 llvm::Value* st = intCast(args[0].v, args[0].t, Ty::intT());
                 llvm::Value* en = args.size() == 2 ? intCast(args[1].v, args[1].t, Ty::intT()) : (llvm::Value*)ci64(0);
-                return {call("yen_array_slice", ptrTy(), {ptrTy(), i64(), i64(), i64(), i8()},
-                             {o.v, ci64(sizeOf(et)), st, en, llvm::ConstantInt::get(i8(), args.size() == 2)}), o.t};
+                return arraySlice(o, st, en, args.size() == 2);
             }
             if (m == "copy") {
                 need(0);
-                return {call("yen_array_slice", ptrTy(), {ptrTy(), i64(), i64(), i64(), i8()},
-                             {o.v, ci64(sizeOf(et)), ci64(0), ci64(0), llvm::ConstantInt::get(i8(), 0)}), o.t};
+                return arraySlice(o, ci64(0), ci64(0), false);
             }
             fail("no method `" + m + "` on `" + o.t.str() + "`");
         }
@@ -3314,9 +3747,9 @@ public:
                 need(0);
                 return {b->CreateICmpEQ(call("yen_str_len", i64(), {ptrTy()}, {o.v}), ci64(0)), Ty::boolT()};
             }
-            if (m == "upper") { need(0); return {call("yen_str_upper", ptrTy(), {ptrTy()}, {o.v}), Ty::strT()}; }
-            if (m == "lower") { need(0); return {call("yen_str_lower", ptrTy(), {ptrTy()}, {o.v}), Ty::strT()}; }
-            if (m == "trim") { need(0); return {call("yen_str_trim", ptrTy(), {ptrTy()}, {o.v}), Ty::strT()}; }
+            if (m == "upper") { need(0); return rtStr("yen_str_upper", {ptrTy()}, {o.v}); }
+            if (m == "lower") { need(0); return rtStr("yen_str_lower", {ptrTy()}, {o.v}); }
+            if (m == "trim") { need(0); return rtStr("yen_str_trim", {ptrTy()}, {o.v}); }
             if (m == "contains") {
                 need(1);
                 return {fromI8(call("yen_str_contains", i8(), {ptrTy(), ptrTy()}, {o.v, strArg(0)})), Ty::boolT()};
@@ -3331,32 +3764,30 @@ public:
             }
             if (m == "replace") {
                 need(2);
-                return {call("yen_str_replace", ptrTy(), {ptrTy(), ptrTy(), ptrTy()}, {o.v, strArg(0), strArg(1)}),
-                        Ty::strT()};
+                return rtStr("yen_str_replace", {ptrTy(), ptrTy(), ptrTy()}, {o.v, strArg(0), strArg(1)});
             }
             if (m == "repeat") {
                 need(1);
-                return {call("yen_str_repeat", ptrTy(), {ptrTy(), i64()}, {o.v, intArg(0)}), Ty::strT()};
+                return rtStr("yen_str_repeat", {ptrTy(), i64()}, {o.v, intArg(0)});
             }
             if (m == "split") {
                 llvm::Value* sep = args.empty() ? strConst(" ") : strArg(0);
-                return {call("yen_str_split", ptrTy(), {ptrTy(), ptrTy()}, {o.v, sep}), Ty::arrayT(Ty::strT())};
+                return own(TV(call("yen_str_split", ptrTy(), {ptrTy(), ptrTy()}, {o.v, sep}), Ty::arrayT(Ty::strT())));
             }
             if (m == "chars") {
                 need(0);
-                return {call("yen_str_split", ptrTy(), {ptrTy(), ptrTy()}, {o.v, strConst("")}),
-                        Ty::arrayT(Ty::strT())};
+                return own(TV(call("yen_str_split", ptrTy(), {ptrTy(), ptrTy()}, {o.v, strConst("")}),
+                              Ty::arrayT(Ty::strT())));
             }
             if (m == "substring" || m == "slice") {
                 if (args.size() < 1 || args.size() > 2) fail("`." + m + "()` takes 1 or 2 arguments");
                 llvm::Value* en = args.size() == 2 ? intArg(1) : ci64(0);
-                return {call("yen_str_slice", ptrTy(), {ptrTy(), i64(), i64(), i8()},
-                             {o.v, intArg(0), en, llvm::ConstantInt::get(i8(), args.size() == 2)}), Ty::strT()};
+                return rtStr("yen_str_slice", {ptrTy(), i64(), i64(), i8()},
+                             {o.v, intArg(0), en, llvm::ConstantInt::get(i8(), args.size() == 2)});
             }
             if (m == "char_at") {
                 need(1);
-                return {call("yen_str_char_at", ptrTy(), {ptrTy(), i64(), i64()}, {o.v, intArg(0), lineConst()}),
-                        Ty::strT()};
+                return rtStr("yen_str_char_at", {ptrTy(), i64(), i64()}, {o.v, intArg(0), lineConst()});
             }
             if (m == "to_int") { need(0); return castValue(o, Ty::intT()); }
             if (m == "to_float") { need(0); return castValue(o, Ty::floatT()); }
@@ -3369,7 +3800,7 @@ public:
                 emitBuiltin(m, a, r);
                 return r;
             }
-            if (m == "to_string") return {toStr(o), Ty::strT()};
+            if (m == "to_string") return toStr(o);
         }
         fail("no method `" + m + "` on `" + o.t.str() + "`");
     }
@@ -3377,11 +3808,18 @@ public:
     // ======================================================================
     // STATEMENTS
     // ======================================================================
+    // Each statement releases the temporaries it created when it completes.
     void emitStmt(const Statement* s) {
         if (!s) return;
         if (s->location.line) curLine = s->location.line;
         if (terminated()) startDeadBlock();
+        size_t mark = cur->temps.size();
+        emitStmtInner(s);
+        if (terminated()) cur->temps.resize(mark);  // exits already released them
+        else flushTemps(mark);
+    }
 
+    void emitStmtInner(const Statement* s) {
         if (auto* p = dynamic_cast<const PrintStmt*>(s)) return emitPrint(p);
         if (auto* l = dynamic_cast<const LetStmt*>(s)) return emitLet(l->name, l->expression.get(),
                                                                       l->typeAnnotation ? &*l->typeAnnotation : nullptr,
@@ -3392,20 +3830,20 @@ public:
             if (!lookupVar(a->name, r)) fail("cannot find value `" + a->name + "` in this scope");
             if (!r.mut) failImmutable(a->name, r);
             TV v = emitAs(a->expression.get(), r.t, "assignment to `" + a->name + "`");
-            b->CreateStore(v.v, r.ptr);
+            storeReplacing(r.ptr, v);
             return;
         }
         if (auto* ca = dynamic_cast<const CompoundAssignStmt*>(s)) {
             VarRef r;
             if (!lookupVar(ca->name, r)) fail("cannot find value `" + ca->name + "` in this scope");
             if (!r.mut) failImmutable(ca->name, r);
-            TV curV(b->CreateLoad(llType(r.t), r.ptr), r.t);
+            TV curV = loadVar(r, ca->name);
             TV rhs = r.t.isNum() && (isIntLiteral(ca->expression.get()) || isFloatLiteral(ca->expression.get()))
                          && !(r.t.isInt() && isFloatLiteral(ca->expression.get()))
                          ? emitAs(ca->expression.get(), r.t, "compound assignment")
                          : emitExpr(ca->expression.get());
             TV res = binaryValues(ca->op, curV, rhs, nullptr, ca->expression.get());
-            b->CreateStore(implicitConvert(res, r.t, "compound assignment to `" + ca->name + "`").v, r.ptr);
+            storeReplacing(r.ptr, implicitConvert(res, r.t, "compound assignment to `" + ca->name + "`"));
             return;
         }
         if (auto* inc = dynamic_cast<const IncrementStmt*>(s)) {
@@ -3431,11 +3869,14 @@ public:
             std::string field = key->value.get<std::string>();
             LV base = emitLValue(st->object.get());
             if (base.t.k != Ty::Struct) fail("cannot set field `" + field + "` on `" + base.t.str() + "`");
+            if (!base.owningRoot)
+                fail("cannot assign to a field of `" + base.rootName +
+                     "`: captured variables and pattern bindings are read-only");
             auto& si = structInfo(base.t.name);
             int idx = si.fieldIndex(field);
             if (idx < 0) fail("struct `" + base.t.name + "` has no field `" + field + "`");
             TV v = emitAs(st->value.get(), si.types[idx], "field `" + field + "`");
-            b->CreateStore(v.v, b->CreateStructGEP(si.llty, base.ptr, idx));
+            storeReplacing(b->CreateStructGEP(si.llty, base.ptr, idx), v);
             return;
         }
         if (auto* ia = dynamic_cast<const IndexAssignStmt*>(s)) {
@@ -3443,14 +3884,14 @@ public:
             if (o.t.k == Ty::Map) {
                 llvm::Value* key = mapKey(ia->indexExpr.get());
                 TV v = emitAs(ia->valueExpr.get(), *o.t.elem, "map value");
-                b->CreateStore(v.v, call("yen_map_put_slot", ptrTy(), {ptrTy(), ptrTy()}, {o.v, key}));
+                storeReplacing(mapPutSlot(o, key), v);
                 return;
             }
             if (o.t.k == Ty::Str) fail("strings are immutable; build a new string instead");
             if (o.t.k != Ty::Array) fail("cannot index-assign into `" + o.t.str() + "`");
-            llvm::Value* p = elemPtr(o, indexValue(ia->indexExpr.get()));
+            llvm::Value* idx = indexValue(ia->indexExpr.get());
             TV v = emitAs(ia->valueExpr.get(), *o.t.elem, "array element");
-            b->CreateStore(v.v, p);
+            storeReplacing(elemPtr(o, idx), v);  // bounds-checked after evaluating the value
             return;
         }
         if (auto* bl = dynamic_cast<const BlockStmt*>(s)) {
@@ -3469,8 +3910,9 @@ public:
             bool isBreak = dynamic_cast<const BreakStmt*>(s) != nullptr;
             if (cur->loops.empty()) fail(std::string("`") + (isBreak ? "break" : "continue") + "` outside of a loop");
             LoopCtx& lc = cur->loops.back();
-            emitDefersDownTo(lc.depth);
-            b->CreateBr(isBreak ? lc.brk : lc.cont);
+            emitReleaseTempsAbove(lc.tempMark);
+            unwindTo(lc.depth);
+            if (!terminated()) b->CreateBr(isBreak ? lc.brk : lc.cont);
             startDeadBlock();
             return;
         }
@@ -3492,8 +3934,8 @@ public:
             return;
         }
         if (auto* th = dynamic_cast<const ThrowStmt*>(s)) {
-            emitPanic(toStr(emitExpr(th->expression.get())));
-            startDeadBlock();
+            TV msg = toStr(emitExpr(th->expression.get()));
+            emitPanic(msg.v);
             return;
         }
         if (auto* f = dynamic_cast<const FunctionStmt*>(s)) {
@@ -3522,7 +3964,7 @@ public:
             else b->CreateCall(printfF, {strConst("%llu\n"), b->CreateZExt(v.v, i64())});
             return;
         }
-        call("yen_print", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {toStr(v)});
+        call("yen_print", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {toStr(v).v});
     }
 
     void emitLet(const std::string& name, const Expression* init, const std::string* ann, bool mut) {
@@ -3537,15 +3979,23 @@ public:
         if (cur->isMain && cur->scopes.size() == 1) {
             auto g = globals.find(name);
             if (g != globals.end()) {
-                b->CreateStore(implicitConvert(v, g->second.t, "declaration of `" + name + "`").v, g->second.gv);
+                storeReplacing(g->second.gv, implicitConvert(v, g->second.t, "declaration of `" + name + "`"));
                 return;
             }
         }
         defineLocal(name, v, mut);
     }
 
+    // Evaluates a condition and releases its temporaries before branching.
+    llvm::Value* emitCondition(const Expression* e, const std::string& what) {
+        size_t mark = cur->temps.size();
+        llvm::Value* c = toBool(emitExpr(e), what);
+        flushTemps(mark);
+        return c;
+    }
+
     void emitIf(const IfStmt* i) {
-        llvm::Value* c = toBool(emitExpr(i->condition.get()), "`if` condition");
+        llvm::Value* c = emitCondition(i->condition.get(), "`if` condition");
         auto* thenBB = llvm::BasicBlock::Create(*ctx, "then", cur->fn);
         auto* elseBB = i->elseBranch ? llvm::BasicBlock::Create(*ctx, "else", cur->fn) : nullptr;
         auto* endBB = llvm::BasicBlock::Create(*ctx, "endif", cur->fn);
@@ -3573,10 +4023,10 @@ public:
         auto* endBB = llvm::BasicBlock::Create(*ctx, "loop.end", cur->fn);
         b->CreateBr(doWhile ? bodyBB : condBB);
         b->SetInsertPoint(condBB);
-        if (cond) b->CreateCondBr(toBool(emitExpr(cond), "loop condition"), bodyBB, endBB);
+        if (cond) b->CreateCondBr(emitCondition(cond, "loop condition"), bodyBB, endBB);
         else b->CreateBr(bodyBB);
         b->SetInsertPoint(bodyBB);
-        cur->loops.push_back({endBB, condBB, cur->scopes.size()});
+        cur->loops.push_back({endBB, condBB, cur->scopes.size(), cur->temps.size()});
         emitScoped(body);
         cur->loops.pop_back();
         if (!terminated()) b->CreateBr(condBB);
@@ -3604,7 +4054,7 @@ public:
         b->SetInsertPoint(bodyBB);
         pushScope();
         if (!var.empty()) cur->scopes.back().vars[var] = Var{idxA, t, false};
-        cur->loops.push_back({endBB, stepBB, cur->scopes.size()});
+        cur->loops.push_back({endBB, stepBB, cur->scopes.size(), cur->temps.size()});
         emitStmt(body);
         cur->loops.pop_back();
         popScope();
@@ -3652,10 +4102,13 @@ public:
         }
         TV coll = emitExpr(f->iterable.get());
         if (coll.t.k == Ty::Map)
-            coll = TV(call("yen_map_keys", ptrTy(), {ptrTy()}, {coll.v}), Ty::arrayT(Ty::strT()));
+            coll = own(TV(call("yen_map_keys", ptrTy(), {ptrTy()}, {coll.v}), Ty::arrayT(Ty::strT())));
         if (coll.t.k == Ty::Str)
-            coll = TV(call("yen_str_split", ptrTy(), {ptrTy(), ptrTy()}, {coll.v, strConst("")}),
-                      Ty::arrayT(Ty::strT()));
+            coll = own(TV(call("yen_str_split", ptrTy(), {ptrTy(), ptrTy()}, {coll.v, strConst("")}),
+                          Ty::arrayT(Ty::strT())));
+        // Keep the collection alive for the whole loop, even if the body
+        // reassigns the variable it came from.
+        if (hasRC(coll.t)) coll = own(take(coll));
         if (coll.t.k != Ty::Array) fail("cannot iterate over a value of type `" + coll.t.str() + "`");
         const Ty& et = *coll.t.elem;
         auto* idxA = entryAlloca(i64(), "it");
@@ -3671,8 +4124,8 @@ public:
         b->SetInsertPoint(bodyBB);
         pushScope();
         llvm::Value* el = b->CreateLoad(llType(et), b->CreateInBoundsGEP(llType(et), arrData(coll.v), idx));
-        defineLocal(f->var, TV(el, et), false);
-        cur->loops.push_back({endBB, stepBB, cur->scopes.size()});
+        defineLocal(f->var, TV(el, et), false);  // retained for the iteration
+        cur->loops.push_back({endBB, stepBB, cur->scopes.size(), cur->temps.size()});
         emitStmt(f->body.get());
         cur->loops.pop_back();
         popScope();
@@ -3694,9 +4147,7 @@ public:
     void emitReturn(const ReturnStmt* r) {
         if (cur->isMain) {
             if (r->value) fail("`return` with a value at the top level");
-            emitDefersDownTo(0);
-            b->CreateRet(b->getInt32(0));
-            startDeadBlock();
+            emitReturnPath(TV());
             return;
         }
         if (cur->ret.k == Ty::Void) {
@@ -3704,15 +4155,12 @@ public:
                 TV v = emitExpr(r->value.get());
                 if (v.t.k != Ty::Void) fail("`" + cur->displayName + "` does not return a value; remove the value or add `-> " + v.t.str() + "`");
             }
-            emitDefersDownTo(0);
-            b->CreateRetVoid();
+            emitReturnPath(TV());
         } else {
             if (!r->value) fail("`" + cur->displayName + "` must return a value of type `" + cur->ret.str() + "`");
-            TV v = emitAs(r->value.get(), cur->ret, "return value");
-            emitDefersDownTo(0);
-            b->CreateRet(v.v);
+            TV v = take(emitAs(r->value.get(), cur->ret, "return value"));  // the caller receives +1
+            emitReturnPath(v);
         }
-        startDeadBlock();
     }
 
     // ---- match / switch
@@ -3786,12 +4234,13 @@ public:
     void matchPattern(const Pattern* p, const TV& subj, llvm::BasicBlock* failBB) {
         if (dynamic_cast<const WildcardPattern*>(p)) return;
         if (auto* v = dynamic_cast<const VariablePattern*>(p)) {
-            defineLocal(v->name, subj, false);
+            // Borrowed from the matched value, which the match keeps alive.
+            defineLocal(v->name, subj, false, /*owning=*/false);
             return;
         }
         if (auto* g = dynamic_cast<const GuardedPattern*>(p)) {
             matchPattern(g->pattern.get(), subj, failBB);
-            condOrFail(toBool(emitExpr(g->guard.get()), "match guard"), failBB);
+            condOrFail(emitCondition(g->guard.get(), "match guard"), failBB);
             return;
         }
         if (auto* o = dynamic_cast<const OrPattern*>(p)) {
@@ -3897,6 +4346,7 @@ public:
 
     void emitMatch(const MatchStmt* m) {
         TV subj = emitExpr(m->expr.get());
+        if (hasRC(subj.t)) subj = own(take(subj));  // alive for every arm
         checkExhaustive(m, subj.t);
         auto* endBB = newBB("match.end");
         for (auto& arm : m->arms) {
@@ -3915,12 +4365,16 @@ public:
 
     void emitSwitch(const SwitchStmt* sw) {
         TV subj = emitExpr(sw->expr.get());
+        if (hasRC(subj.t)) subj = own(take(subj));
         auto* endBB = llvm::BasicBlock::Create(*ctx, "switch.end", cur->fn);
         for (auto& [val, body] : sw->cases) {
             auto* bodyBB = llvm::BasicBlock::Create(*ctx, "case.body", cur->fn);
             auto* nextBB = llvm::BasicBlock::Create(*ctx, "case.next", cur->fn);
+            size_t mark = cur->temps.size();
             TV cv = subj.t.isNum() && isIntLiteral(val.get()) ? emitAs(val.get(), subj.t, "case") : emitExpr(val.get());
-            b->CreateCondBr(emitEq(subj, cv, nullptr, val.get()), bodyBB, nextBB);
+            llvm::Value* eq = emitEq(subj, cv, nullptr, val.get());
+            flushTemps(mark);
+            b->CreateCondBr(eq, bodyBB, nextBB);
             b->SetInsertPoint(bodyBB);
             emitScoped(body.get());
             if (!terminated()) b->CreateBr(endBB);
@@ -4015,6 +4469,10 @@ public:
                 for (const Statement* s : mainStmts) emitStmt(s);
                 if (!terminated()) {
                     popScope();
+                    // Release globals so every object is freed before exit.
+                    for (auto& [gname, g] : globals)
+                        if (!terminated() && hasRC(g.t))
+                            releaseValue(TV(b->CreateLoad(llType(g.t), g.gv), g.t));
                     if (!terminated()) b->CreateRet(b->getInt32(0));
                 } else {
                     cur->scopes.pop_back();
@@ -4115,8 +4573,13 @@ public:
         }
         const char* cc = std::getenv("YENC_CC");
         std::string compiler = cc && *cc ? cc : "cc";
-        std::string cmd = compiler + " -O2 -w -o " + shellQuote(path) + " " + shellQuote(obj) + " -x c " +
-                          shellQuote(rtSrc) + " -x none -lm";
+        // YENC_SANITIZE=1 links the runtime with AddressSanitizer: every
+        // retain/release goes through it, so double frees and use-after-free
+        // in generated code are reported.
+        const char* san = std::getenv("YENC_SANITIZE");
+        std::string sanFlags = san && *san && *san != '0' ? " -g -fsanitize=address" : "";
+        std::string cmd = compiler + " -O2 -w" + sanFlags + " -o " + shellQuote(path) + " " + shellQuote(obj) +
+                          " -x c " + shellQuote(rtSrc) + " -x none -lm";
         for (auto& f : linkFlags) cmd += " " + f;
         int rc = std::system(cmd.c_str());
         std::remove(obj.c_str());

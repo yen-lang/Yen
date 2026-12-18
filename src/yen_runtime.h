@@ -41,10 +41,67 @@ static void* yen_xmalloc(size_t n) {
 
 void* yen_alloc(int64_t n) { return yen_xmalloc((size_t)n); }
 
+/* ------------------------------------------------------ reference counts */
+
+/* Every heap object the program sees (strings, arrays, maps) is preceded by
+   a 16-byte header holding its reference count. A negative count marks an
+   immortal object (string literals emitted by the compiler). The compiler
+   emits retain/release calls; objects are freed when the count reaches 0.
+   YEN's types cannot form reference cycles, so nothing leaks. */
+typedef struct { int64_t rc; int64_t pad; } YenHdr;
+
+static int64_t yen_live_objects = 0;
+static int yen_leakcheck_registered = 0;
+
+static void yen_leakcheck_report(void) {
+    fflush(stdout);
+    fprintf(stderr, "yen leak check: %lld live object(s)\n", (long long)yen_live_objects);
+}
+
+static void* yen_rc_alloc(size_t n) {
+    if (!yen_leakcheck_registered) {
+        yen_leakcheck_registered = 1;
+        const char* lc = getenv("YEN_LEAKCHECK");
+        if (lc && *lc && *lc != '0') atexit(yen_leakcheck_report);
+    }
+    YenHdr* h = (YenHdr*)yen_xmalloc(sizeof(YenHdr) + n);
+    h->rc = 1;
+    h->pad = 0;
+    yen_live_objects++;
+    return h + 1;
+}
+
+static YenHdr* yen_hdr(const void* p) { return (YenHdr*)p - 1; }
+
+void yen_retain(void* p) {
+    if (p && yen_hdr(p)->rc >= 0) yen_hdr(p)->rc++;
+}
+
+/* Decrements; returns 1 when the object must be destroyed by the caller. */
+static int yen_rc_dec(void* p) {
+    if (!p || yen_hdr(p)->rc < 0) return 0;
+    return --yen_hdr(p)->rc == 0;
+}
+
+static void yen_rc_free(void* p) {
+    yen_live_objects--;
+    free(yen_hdr(p));
+}
+
+void yen_release_str(char* s) {
+    if (yen_rc_dec(s)) yen_rc_free(s);
+}
+
+int64_t yen_live_count(void) { return yen_live_objects; }
+
 /* -------------------------------------------------------------- strings */
 
+static char* yen_str_alloc(size_t n) {  /* n chars + NUL, refcounted */
+    return (char*)yen_rc_alloc(n + 1);
+}
+
 static char* yen_strndup(const char* s, size_t n) {
-    char* r = (char*)yen_xmalloc(n + 1);
+    char* r = yen_str_alloc(n);
     memcpy(r, s, n);
     r[n] = 0;
     return r;
@@ -52,7 +109,7 @@ static char* yen_strndup(const char* s, size_t n) {
 
 char* yen_str_concat(const char* a, const char* b) {
     size_t la = strlen(a), lb = strlen(b);
-    char* r = (char*)yen_xmalloc(la + lb + 1);
+    char* r = yen_str_alloc(la + lb);
     memcpy(r, a, la);
     memcpy(r + la, b, lb + 1);
     return r;
@@ -153,7 +210,7 @@ char* yen_str_replace(const char* s, const char* from, const char* to) {
     size_t lt = strlen(to), count = 0;
     for (const char* p = strstr(s, from); p; p = strstr(p + lf, from)) count++;
     size_t ls = strlen(s);
-    char* r = (char*)yen_xmalloc(ls + count * lt - count * lf + 1);
+    char* r = yen_str_alloc(ls + count * lt - count * lf);
     char* w = r;
     const char* p = s;
     for (const char* q = strstr(p, from); q; q = strstr(p, from)) {
@@ -168,7 +225,7 @@ char* yen_str_replace(const char* s, const char* from, const char* to) {
 char* yen_str_repeat(const char* s, int64_t n) {
     size_t ls = strlen(s);
     if (n <= 0) return yen_strndup("", 0);
-    char* r = (char*)yen_xmalloc(ls * (size_t)n + 1);
+    char* r = yen_str_alloc(ls * (size_t)n);
     for (int64_t i = 0; i < n; i++) memcpy(r + ls * (size_t)i, s, ls);
     r[ls * (size_t)n] = 0;
     return r;
@@ -205,13 +262,24 @@ typedef struct {
     int64_t cap;
 } YenArray;
 
+typedef void (*YenSlotFn)(void* slot);
+
 YenArray* yen_array_new(int64_t elemSize, int64_t cap) {
-    YenArray* a = (YenArray*)yen_xmalloc(sizeof(YenArray));
+    YenArray* a = (YenArray*)yen_rc_alloc(sizeof(YenArray));
     if (cap < 4) cap = 4;
     a->data = (char*)yen_xmalloc((size_t)(elemSize * cap));
     a->len = 0;
     a->cap = cap;
     return a;
+}
+
+/* Drops one reference; on the last one, drops every element and frees. */
+void yen_array_release(YenArray* a, int64_t elemSize, YenSlotFn drop) {
+    if (!yen_rc_dec(a)) return;
+    if (drop)
+        for (int64_t i = 0; i < a->len; i++) drop(a->data + i * elemSize);
+    free(a->data);
+    yen_rc_free(a);
 }
 
 /* Reserves one slot at the end and returns its address. */
@@ -233,7 +301,8 @@ void* yen_array_pop_slot(YenArray* a, int64_t elemSize, int64_t line) {
     return a->data + elemSize * a->len;
 }
 
-YenArray* yen_array_slice(YenArray* a, int64_t elemSize, int64_t start, int64_t end, int8_t hasEnd) {
+YenArray* yen_array_slice(YenArray* a, int64_t elemSize, int64_t start, int64_t end, int8_t hasEnd,
+                          YenSlotFn retain) {
     int64_t len = a->len;
     if (!hasEnd) end = len;
     if (start < 0) start += len;
@@ -244,6 +313,8 @@ YenArray* yen_array_slice(YenArray* a, int64_t elemSize, int64_t start, int64_t 
     YenArray* r = yen_array_new(elemSize, n);
     if (n) memcpy(r->data, a->data + start * elemSize, (size_t)(n * elemSize));
     r->len = n;
+    if (retain)
+        for (int64_t i = 0; i < n; i++) retain(r->data + i * elemSize);
     return r;
 }
 
@@ -294,7 +365,7 @@ char* yen_str_join(YenArray* parts, const char* sep) {
     size_t ls = strlen(sep), total = 1;
     char** items = (char**)parts->data;
     for (int64_t i = 0; i < parts->len; i++) total += strlen(items[i]) + (i ? ls : 0);
-    char* r = (char*)yen_xmalloc(total);
+    char* r = yen_str_alloc(total - 1);
     char* w = r;
     for (int64_t i = 0; i < parts->len; i++) {
         if (i) { memcpy(w, sep, ls); w += ls; }
@@ -342,11 +413,13 @@ void yen_sort_by_keys(YenArray* a, int64_t esz, YenArray* keys, int64_t kind) {
     free(tmp);
 }
 
-YenArray* yen_array_concat(YenArray* a, YenArray* b, int64_t esz) {
+YenArray* yen_array_concat(YenArray* a, YenArray* b, int64_t esz, YenSlotFn retain) {
     YenArray* r = yen_array_new(esz, a->len + b->len);
     memcpy(r->data, a->data, (size_t)(a->len * esz));
     memcpy(r->data + a->len * esz, b->data, (size_t)(b->len * esz));
     r->len = a->len + b->len;
+    if (retain)
+        for (int64_t i = 0; i < r->len; i++) retain(r->data + i * esz);
     return r;
 }
 
@@ -374,7 +447,7 @@ static uint64_t yen_hash(const char* s) {
 }
 
 YenMap* yen_map_new(int64_t vsize) {
-    YenMap* m = (YenMap*)yen_xmalloc(sizeof(YenMap));
+    YenMap* m = (YenMap*)yen_rc_alloc(sizeof(YenMap));
     m->cap = 8;
     m->keys = (char**)yen_xmalloc(sizeof(char*) * 8);
     m->vals = (char*)yen_xmalloc((size_t)(vsize * 8));
@@ -466,6 +539,7 @@ int8_t yen_map_remove(YenMap* m, const char* k) {
     int64_t e = m->index[slot];
     if (e <= 0) return 0;
     m->live[e - 1] = 0;
+    yen_release_str(m->keys[e - 1]);
     m->index[slot] = -1;
     m->size--;
     return 1;
@@ -476,15 +550,36 @@ int64_t yen_map_len(YenMap* m) { return m->size; }
 YenArray* yen_map_keys(YenMap* m) {
     YenArray* r = yen_array_new(sizeof(char*), m->size);
     for (int64_t e = 0; e < m->count; e++)
-        if (m->live[e]) *(char**)yen_array_push_slot(r, sizeof(char*)) = m->keys[e];
+        if (m->live[e]) {
+            yen_retain(m->keys[e]);
+            *(char**)yen_array_push_slot(r, sizeof(char*)) = m->keys[e];
+        }
     return r;
 }
 
-YenArray* yen_map_values(YenMap* m) {
+YenArray* yen_map_values(YenMap* m, YenSlotFn retain) {
     YenArray* r = yen_array_new(m->vsize, m->size);
     for (int64_t e = 0; e < m->count; e++)
-        if (m->live[e]) memcpy(yen_array_push_slot(r, m->vsize), m->vals + e * m->vsize, (size_t)m->vsize);
+        if (m->live[e]) {
+            void* slot = yen_array_push_slot(r, m->vsize);
+            memcpy(slot, m->vals + e * m->vsize, (size_t)m->vsize);
+            if (retain) retain(slot);
+        }
     return r;
+}
+
+void yen_map_release(YenMap* m, YenSlotFn drop) {
+    if (!yen_rc_dec(m)) return;
+    for (int64_t e = 0; e < m->count; e++) {
+        if (!m->live[e]) continue;
+        yen_release_str(m->keys[e]);
+        if (drop) drop(m->vals + e * m->vsize);
+    }
+    free(m->keys);
+    free(m->vals);
+    free(m->live);
+    free(m->index);
+    yen_rc_free(m);
 }
 
 /* ------------------------------------------------------------- misc / io */
@@ -530,7 +625,14 @@ char* yen_read_line(const char* prompt) {
         buf[n++] = (char)c;
     }
     buf[n] = 0;
-    return buf;
+    char* r = yen_strndup(buf, n);
+    free(buf);
+    return r;
+}
+
+/* Copies a C string (e.g. returned by an extern function) into a YEN string. */
+char* yen_str_from_c(const char* s) {
+    return s ? yen_strndup(s, strlen(s)) : yen_strndup("", 0);
 }
 
 char* yen_read_file(const char* path) {
@@ -539,7 +641,7 @@ char* yen_read_file(const char* path) {
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
     fseek(f, 0, SEEK_SET);
-    char* r = (char*)yen_xmalloc((size_t)n + 1);
+    char* r = yen_str_alloc((size_t)n);
     size_t got = fread(r, 1, (size_t)n, f);
     r[got] = 0;
     fclose(f);

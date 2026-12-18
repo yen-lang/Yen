@@ -40,6 +40,8 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Enums with data (tagged unions), nested patterns, guards, struct patterns,
   and exhaustiveness checking for enums, `Option`, `Result` and `bool`
 - String-keyed maps `{string: V}` (insertion ordered)
+- Automatic reference counting: no leaks, no GC, deterministic frees;
+  `YEN_LEAKCHECK=1` and `YENC_SANITIZE=1` for verification
 - `extern "C"` calls, `export` functions, library objects (`-c`), LLVM IR output
 - `import` of other `.yen` files
 - Panics with source lines (exit code 101)
@@ -64,8 +66,8 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
   `Option` in both.
 - A `match` that matches nothing panics in `yenc` and raises a runtime error in
   the interpreter. Non-exhaustive matches on enums/Option/Result don't compile.
-- Strings created at runtime are not freed yet (see the roadmap). Long-running
-  programs that build many strings in a loop will grow in memory.
+- Memory is reference counted in `yenc` (deterministic, no GC). Every test
+  program ends with zero live objects and runs clean under AddressSanitizer.
 
 ## Not supported yet
 

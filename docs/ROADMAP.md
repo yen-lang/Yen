@@ -38,13 +38,25 @@ that work; the interpreter stays the fast path for scripting.
 
 ## Phase 3: memory safety without a GC
 
-- **Ownership and moves** for heap values (strings, arrays, structs that own
-  them): values are freed when their owner goes out of scope (RAII / `drop`)
-- **Borrowing**: `&T` and `&mut T` parameters with a borrow checker that
-  rejects dangling references and aliasing mutation, so we get Rust's safety
-  without lifetime annotations in common cases
+Done:
+- **Automatic reference counting** for strings, arrays and maps; aggregates
+  (structs, Option, Result, enums, closures) retain/release their contents
+  through generated glue. Deterministic frees, no GC, no leaks: YEN's types
+  cannot form reference cycles.
+- Ownership rules in the compiler: statement temporaries, moves into storage,
+  borrowed parameters (owned only when modified), scope unwinding on
+  return/break/continue/`?`/defer.
+- `YEN_LEAKCHECK=1` live-object report and `YENC_SANITIZE=1` (AddressSanitizer);
+  the test suite requires zero live objects.
+
+Next:
+- **Borrow checking** for methods called on an array element or map value
+  (`items[0].grow()`) that also grow that same array or map while running:
+  the one remaining unchecked case, since `this` points into its storage
 - **Overflow checks** in debug builds (`-O0`), wrapping in release, plus
   `wrapping_add` / `checked_add` helpers
+- Copy-on-write / uniqueness optimizations to skip retain/release when a value
+  is provably unique
 - `unsafe` blocks and raw pointers for FFI
 
 ## Phase 4: concurrency and tooling

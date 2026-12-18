@@ -1,0 +1,110 @@
+struct Person {
+    name: string;
+    tags: [string];
+    func rename(n: string) { this.name = n; }
+    func tag(t: string) { this.tags.push(t); }
+}
+
+func greet(p: Person) -> string { return "hi " + p.name; }
+func modify(p: Person) -> string { p.name = p.name + "!"; return p.name; }
+
+// method replaces a field with a value derived from that same field
+var a = Person("ana", []);
+a.rename(a.name);
+a.rename(a.name + "-x");
+a.tag("one");
+print a;
+
+// struct copy is independent for value fields, shares the array (reference)
+var b = a;
+b.rename("bia");
+b.tag("two");
+print a.name + " " + b.name + " " + str(a.tags.length());
+print modify(a);
+print a.name;
+print greet(b);
+
+// reassigning the iterated array inside the loop
+var words = ["x", "y", "z"];
+for w in words {
+    words = ["changed"];
+    print w;
+}
+print words;
+
+// element replaced while a copy of it is in use
+var names = ["first", "second"];
+let keep = names[0];
+names[0] = "replaced";
+print keep + " " + names[0];
+
+// early exits with temporaries
+func find_long(xs: [string]) -> Option<string> {
+    for x in xs {
+        let up = x.upper() + "!";
+        if (up.length() > 4) { return Some(up); }
+    }
+    return None;
+}
+print find_long(["ab", "abcd", "abcdef"]);
+print find_long(["a"]);
+
+func parse_all(xs: [string]) -> Result<int, string> {
+    var total = 0;
+    for x in xs {
+        let n = (x.length() > 0 ? Ok(x.length()) : Err("empty at " + str(total)))?;
+        total += n;
+    }
+    return Ok(total);
+}
+print parse_all(["aa", "bbb"]);
+print parse_all(["aa", "", "c"]);
+
+var hits = 0;
+for s in ["a", "bb", "ccc", "dddd"] {
+    let label = "item " + s;
+    match (s.length()) {
+        3 => { print label; break; }
+        _ => { hits += 1; continue; }
+    }
+}
+print hits;
+
+// closures capturing strings, returned from functions
+func make_greeter(prefix: string) { return |n| prefix + ", " + n; }
+let hello = make_greeter("Hello");
+print hello("ana");
+print ["a", "b"].map(|x| hello(x)).join(" | ");
+
+// shadowing in the same scope
+let s1 = "one";
+let s1 = s1 + " two";
+print s1;
+
+// defer with strings
+func work(tag: string) {
+    let msg = "done: " + tag;
+    defer print msg;
+    print "working " + tag;
+}
+work("job");
+
+// maps of arrays, options of strings
+var groups: {string: [string]} = {};
+for w in ["apple", "avocado", "banana", "blueberry", "cherry"] {
+    let k = w[0];
+    if (!(k in groups)) { groups[k] = []; }
+    groups[k].push(w);
+}
+print groups;
+groups.remove("b");
+print groups.keys();
+let maybe: {string: Option<string>} = {"x": Some("yes"), "y": None};
+print maybe;
+
+// string-heavy loop: memory must stay flat
+var acc = "";
+for i in 0..1000000 {
+    acc = "n" + str(i % 10);
+}
+print acc;

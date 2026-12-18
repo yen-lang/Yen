@@ -272,6 +272,30 @@ bindings, `when` guards, `_`), `switch`, ternary `?:`, `defer`
 (runs when the enclosing block exits, including on `return`/`break`), and
 `assert(cond, "msg")`.
 
+### Memory management
+
+`yenc` frees memory automatically and deterministically, without a garbage
+collector. Strings, arrays and maps are reference counted, like Swift's ARC:
+an object is freed the moment its last reference goes away (end of scope,
+reassignment, removal from a collection). YEN's types cannot form reference
+cycles, so this frees everything; numbers, bools and structs of numbers never
+touch the heap and cost nothing.
+
+| Type | Semantics |
+|------|-----------|
+| numbers, `bool`, structs, enums, `Option`, `Result` | values: assignment and calls copy |
+| `string` | immutable, shared |
+| `[T]`, `{string: V}` | shared references: `let b = a;` aliases the same array |
+
+Check a program for leaks and memory errors:
+
+```bash
+YEN_LEAKCHECK=1 ./program            # prints "yen leak check: 0 live object(s)" at exit
+YENC_SANITIZE=1 yenc program.yen -O0  # links with AddressSanitizer
+```
+
+A loop building 10 million strings peaks at 1.6 MB of memory.
+
 ### Panics
 
 Runtime errors stop the program with a message, the source line and exit code

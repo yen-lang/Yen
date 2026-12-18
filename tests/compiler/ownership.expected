@@ -1,0 +1,25 @@
+Person(name: ana-x, tags: [one])
+ana-x bia 2
+ana-x!
+ana-x
+hi bia
+x
+y
+z
+[changed]
+first replaced
+Some(ABCD!)
+None
+Ok(5)
+Err(empty at 2)
+item ccc
+2
+Hello, ana
+Hello, a | Hello, b
+one two
+working job
+done: job
+{a: [apple, avocado], b: [banana, blueberry], c: [cherry]}
+[a, c]
+{x: Some(yes), y: None}
+n9

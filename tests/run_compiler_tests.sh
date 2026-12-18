@@ -2,7 +2,10 @@
 # YEN native compiler (yenc) test runner
 # Usage: tests/run_compiler_tests.sh [path/to/yenc]
 #
-#   tests/compiler/*.yen          compiled, run, stdout compared with .expected
+#   tests/compiler/*.yen          compiled, run, stdout compared with .expected, and
+#                                 every heap object must be freed (YEN_LEAKCHECK)
+#
+# Set YENC_SANITIZE=1 to link the programs with AddressSanitizer.
 #   tests/compiler/errors/*.yen   must FAIL to compile; stderr must contain .expected
 #   tests/compiler/panics/*.yen   must compile, then exit 101 with .expected on stderr
 
@@ -32,9 +35,15 @@ for f in "$DIR"/compiler/*.yen; do
     name="$(basename "$f" .yen)"
     exe="$WORK/$name"
     if ! out=$("$YENC" "$f" -o "$exe" 2>&1); then report FAIL "$name" "$out"; continue; fi
-    actual=$("$exe" 2>&1)
-    if [ "$actual" = "$(cat "${f%.yen}.expected")" ]; then report PASS "$name"
-    else report FAIL "$name" "$(diff <(echo "$actual") "${f%.yen}.expected")"; fi
+    actual=$("$exe" 2>"$WORK/stderr")
+    leaks=$(YEN_LEAKCHECK=1 "$exe" 2>&1 >/dev/null | grep -o 'leak check: [0-9-]* live' || true)
+    if [ "$actual" != "$(cat "${f%.yen}.expected")" ]; then
+        report FAIL "$name" "$(diff <(echo "$actual") "${f%.yen}.expected")"
+    elif [ "$leaks" != "leak check: 0 live" ]; then
+        report FAIL "$name" "memory not fully released ($leaks)"
+    else
+        report PASS "$name"
+    fi
 done
 
 for f in "$DIR"/compiler/errors/*.yen; do
