@@ -108,6 +108,7 @@ print max_of(2.5, 1.0);
 - Performance close to C (see [Compiler Status](docs/COMPILER_STATUS.md)), C FFI both ways
 - Automatic reference counting (no GC, no leaks), `throw`/`try`/`catch`, tuples
 - Generics (`struct Stack<T>`, `func first<T>`), goroutines and typed channels
+- Native stdlib: typed JSON (`json_parse<Person>(text)`), files, OS, paths, time
 - Games and native apps through C libraries: see `examples/snake_sdl.yen` (SDL2)
 
 See the [Compiler Quick Start](docs/COMPILER_QUICKSTART.md) and the

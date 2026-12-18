@@ -373,6 +373,44 @@ print largest([3, 9, 2]);            // 9
 `yenc` compiles each instantiation (`Stack<int>`, `Stack<string>`) to its
 own native type, like C++ templates and Rust generics.
 
+## JSON
+
+`json_to_string` turns any value made of numbers, bools, strings, arrays,
+maps, structs, tuples, `Option` and simple enums into JSON. `json_parse`
+reads it back into a type and returns a `Result`:
+
+```yen
+struct Person { name: string; age: int; tags: [string]; nickname: Option<string>; }
+
+let text = json_to_string(Person("Ana", 31, ["dev"], None));
+// {"name":"Ana","age":31,"tags":["dev"],"nickname":null}
+
+match (json_parse<Person>(text)) {
+    Ok(p) => { print p.name; }
+    Err(e) => { print "bad JSON: " + e; }
+}
+let r: Result<{string: [int]}, string> = json_parse("{\"a\": [1, 2]}");
+```
+
+With `yenc`, an encoder and a decoder are generated for each type (like
+Rust's serde): missing fields keep their empty value and unknown fields are
+skipped. In the interpreter, `json_parse(text)` returns `Ok(value)` with a
+dynamic value.
+
+## Files, OS, paths and time
+
+```yen
+io_write_file("notes.txt", "a\nb\n");
+print io_read_lines("notes.txt");          // [a, b]
+print fs_list_dir(".");                    // sorted names
+print fs_exists("notes.txt"), fs_file_size("notes.txt");
+fs_create_dir("out"); fs_copy("notes.txt", "out/n.txt"); fs_remove("out/n.txt");
+print path_join("dir", "f.txt"), path_extension("a.tar.gz"), path_stem("/x/f.txt");
+print os_exec("ls"), os_exec_status("make"), env_get("HOME"), os_args();
+print str_pad_left("7", 3, "0"), str_reverse("abc"), str_count("banana", "an");
+print time_now(), time_timestamp();
+```
+
 ## Concurrency: goroutines and channels
 
 ```yen

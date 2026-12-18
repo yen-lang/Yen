@@ -8,6 +8,9 @@
 #define YEN_RUNTIME_H
 
 static const char* YEN_RUNTIME_SOURCE = R"YENRT(
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -907,6 +910,367 @@ void* yen_map_get_e(YenMap* m, const char* k) {
         yen_raise_c(buf);
     }
     return p;
+}
+
+/* ================================================================ stdlib
+ * Files, OS, paths, extra string functions, time, and the JSON reader used
+ * by the generated `json_parse` decoders. */
+#include <dirent.h>
+#include <sys/stat.h>
+#include <errno.h>
+
+int8_t yen_fs_exists(const char* p) { struct stat st; return stat(p, &st) == 0; }
+int8_t yen_fs_is_file(const char* p) { struct stat st; return stat(p, &st) == 0 && S_ISREG(st.st_mode); }
+int8_t yen_fs_is_dir(const char* p) { struct stat st; return stat(p, &st) == 0 && S_ISDIR(st.st_mode); }
+int64_t yen_fs_size(const char* p) { struct stat st; return stat(p, &st) == 0 ? (int64_t)st.st_size : -1; }
+int8_t yen_fs_mkdir(const char* p) { return mkdir(p, 0755) == 0 || errno == EEXIST; }
+int8_t yen_fs_remove(const char* p) { return remove(p) == 0; }
+
+static int yen_cmp_cstr(const void* a, const void* b) { return strcmp(*(char* const*)a, *(char* const*)b); }
+
+YenArray* yen_fs_list_dir(const char* p) {  /* sorted names, without . and .. */
+    YenArray* a = yen_array_new(sizeof(char*), 8);
+    DIR* d = opendir(p);
+    if (!d) return a;
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        *(char**)yen_array_push_slot(a, sizeof(char*)) = yen_str_from_c(e->d_name);
+    }
+    closedir(d);
+    qsort(a->data, (size_t)a->len, sizeof(char*), yen_cmp_cstr);
+    return a;
+}
+
+int8_t yen_fs_copy(const char* from, const char* to) {
+    FILE* in = fopen(from, "rb");
+    if (!in) return 0;
+    FILE* out = fopen(to, "wb");
+    if (!out) { fclose(in); return 0; }
+    char buf[65536];
+    size_t n;
+    int8_t ok = 1;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0)
+        if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    fclose(in);
+    fclose(out);
+    return ok;
+}
+
+char* yen_fs_abs_path(const char* p) {
+    char buf[4096];
+    if (realpath(p, buf)) return yen_str_from_c(buf);
+    return yen_str_from_c(p);
+}
+
+YenArray* yen_read_lines(const char* path) {
+    YenArray* a = yen_array_new(sizeof(char*), 16);
+    FILE* f = fopen(path, "rb");
+    if (!f) return a;
+    char* line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    while ((n = getline(&line, &cap, f)) >= 0) {
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        *(char**)yen_array_push_slot(a, sizeof(char*)) = yen_strndup(line, (size_t)n);
+    }
+    free(line);
+    fclose(f);
+    return a;
+}
+
+char* yen_os_cwd(void) {
+    char buf[4096];
+    return yen_str_from_c(getcwd(buf, sizeof buf) ? buf : "");
+}
+
+char* yen_os_platform(void) {
+#if defined(__APPLE__)
+    return yen_str_from_c("macos");
+#elif defined(__linux__)
+    return yen_str_from_c("linux");
+#elif defined(_WIN32)
+    return yen_str_from_c("windows");
+#else
+    return yen_str_from_c("unknown");
+#endif
+}
+
+char* yen_os_arch(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+    return yen_str_from_c("arm64");
+#elif defined(__x86_64__)
+    return yen_str_from_c("x86_64");
+#else
+    return yen_str_from_c("unknown");
+#endif
+}
+
+char* yen_os_hostname(void) {
+    char buf[256];
+    if (gethostname(buf, sizeof buf) != 0) buf[0] = 0;
+    buf[sizeof buf - 1] = 0;
+    return yen_str_from_c(buf);
+}
+
+int64_t yen_os_pid(void) { return (int64_t)getpid(); }
+
+char* yen_os_exec(const char* cmd) {  /* standard output of a shell command */
+    fflush(stdout);
+    FILE* p = popen(cmd, "r");
+    if (!p) return yen_str_from_c("");
+    size_t cap = 256, len = 0;
+    char* buf = (char*)yen_xmalloc(cap);
+    size_t n;
+    while ((n = fread(buf + len, 1, cap - len - 1, p)) > 0) {
+        len += n;
+        if (cap - len < 2) { cap *= 2; buf = (char*)realloc(buf, cap); }
+    }
+    pclose(p);
+    char* r = yen_strndup(buf, len);
+    free(buf);
+    return r;
+}
+
+int64_t yen_os_exec_status(const char* cmd) {
+    fflush(stdout);
+    int rc = system(cmd);
+    if (rc == -1) return -1;
+    return (int64_t)((rc >> 8) & 0xff);
+}
+
+char* yen_env_get(const char* name) { const char* v = getenv(name); return yen_str_from_c(v ? v : ""); }
+void yen_env_set(const char* name, const char* value) { setenv(name, value, 1); }
+
+char* yen_path_join(const char* a, const char* b) {
+    size_t la = strlen(a);
+    if (!la || b[0] == '/') return yen_str_from_c(b);
+    int slash = a[la - 1] == '/';
+    char* r = yen_str_alloc(la + strlen(b) + 1);
+    strcpy(r, a);
+    if (!slash) strcat(r, "/");
+    strcat(r, b);
+    return r;
+}
+
+static const char* yen_base_start(const char* p) { const char* s = strrchr(p, '/'); return s ? s + 1 : p; }
+char* yen_path_basename(const char* p) { return yen_str_from_c(yen_base_start(p)); }
+char* yen_path_dirname(const char* p) {
+    const char* s = strrchr(p, '/');
+    if (!s) return yen_str_from_c(".");
+    if (s == p) return yen_str_from_c("/");
+    return yen_strndup(p, (size_t)(s - p));
+}
+char* yen_path_extension(const char* p) {
+    const char* base = yen_base_start(p);
+    const char* dot = strrchr(base, '.');
+    return yen_str_from_c(dot && dot != base ? dot : "");
+}
+char* yen_path_stem(const char* p) {
+    const char* base = yen_base_start(p);
+    const char* dot = strrchr(base, '.');
+    return dot && dot != base ? yen_strndup(base, (size_t)(dot - base)) : yen_str_from_c(base);
+}
+int8_t yen_path_is_absolute(const char* p) { return p[0] == '/'; }
+
+static char* yen_pad(const char* s, int64_t width, const char* fill, int left) {
+    size_t ls = strlen(s), lf = strlen(fill);
+    if ((int64_t)ls >= width || lf == 0) return yen_str_from_c(s);
+    size_t pad = (size_t)width - ls;
+    char* r = yen_str_alloc((size_t)width);
+    char* w = r;
+    if (!left) { memcpy(w, s, ls); w += ls; }
+    for (size_t i = 0; i < pad; ++i) *w++ = fill[i % lf];
+    if (left) { memcpy(w, s, ls); w += ls; }
+    *w = 0;
+    return r;
+}
+char* yen_str_pad_left(const char* s, int64_t w, const char* f) { return yen_pad(s, w, f, 1); }
+char* yen_str_pad_right(const char* s, int64_t w, const char* f) { return yen_pad(s, w, f, 0); }
+char* yen_str_reverse(const char* s) {
+    size_t n = strlen(s);
+    char* r = yen_str_alloc(n);
+    for (size_t i = 0; i < n; ++i) r[i] = s[n - 1 - i];
+    r[n] = 0;
+    return r;
+}
+int64_t yen_str_count(const char* s, const char* sub) {
+    size_t ls = strlen(sub);
+    if (!ls) return 0;
+    int64_t c = 0;
+    for (const char* p = strstr(s, sub); p; p = strstr(p + ls, sub)) c++;
+    return c;
+}
+int8_t yen_str_is_numeric(const char* s) {
+    if (!*s) return 0;
+    char* end;
+    strtod(s, &end);
+    return *end == 0;
+}
+char* yen_str_from_char_code(int64_t c) { char b[2] = {(char)c, 0}; return yen_strndup(b, 1); }
+int64_t yen_str_char_code(const char* s, int64_t i) {
+    int64_t n = (int64_t)strlen(s);
+    return i >= 0 && i < n ? (int64_t)(unsigned char)s[i] : -1;
+}
+
+double yen_time_now(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0; }
+int64_t yen_time_timestamp(void) { return (int64_t)time(NULL); }
+
+/* ---- JSON ---- */
+char* yen_json_quote(const char* s) {
+    size_t n = strlen(s), cap = n + 2;
+    for (size_t i = 0; i < n; ++i) if (s[i] == '"' || s[i] == '\\' || (unsigned char)s[i] < 0x20) cap += 6;
+    char* r = yen_str_alloc(cap);
+    char* w = r;
+    *w++ = '"';
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') { *w++ = '\\'; *w++ = '"'; }
+        else if (c == '\\') { *w++ = '\\'; *w++ = '\\'; }
+        else if (c == '\n') { *w++ = '\\'; *w++ = 'n'; }
+        else if (c == '\t') { *w++ = '\\'; *w++ = 't'; }
+        else if (c == '\r') { *w++ = '\\'; *w++ = 'r'; }
+        else if (c < 0x20) { w += sprintf(w, "\\u%04x", c); }
+        else *w++ = (char)c;
+    }
+    *w++ = '"';
+    *w = 0;
+    return r;
+}
+
+char* yen_json_number(double d) {  /* integral values print without a fraction */
+    char buf[64];
+    if (d == (double)(int64_t)d && d > -1e15 && d < 1e15) snprintf(buf, sizeof buf, "%lld", (long long)d);
+    else snprintf(buf, sizeof buf, "%.17g", d);
+    return yen_str_from_c(buf);
+}
+
+typedef struct { const char* s; size_t pos; int failed; char msg[200]; } YenJson;
+
+YenJson* yen_json_begin(const char* s) {
+    YenJson* j = (YenJson*)yen_xmalloc(sizeof(YenJson));
+    j->s = s; j->pos = 0; j->failed = 0; j->msg[0] = 0;
+    return j;
+}
+void yen_json_fail(YenJson* j, const char* what) {
+    if (j->failed) return;
+    j->failed = 1;
+    snprintf(j->msg, sizeof j->msg, "invalid JSON at offset %zu: %s", j->pos, what);
+}
+int8_t yen_json_failed(YenJson* j) { return (int8_t)j->failed; }
+static void yen_json_ws(YenJson* j) { while (j->s[j->pos] && isspace((unsigned char)j->s[j->pos])) j->pos++; }
+/* Consumes `c` (after whitespace) if it is next. */
+int8_t yen_json_eat(YenJson* j, int8_t c) {
+    if (j->failed) return 0;
+    yen_json_ws(j);
+    if (j->s[j->pos] == (char)c) { j->pos++; return 1; }
+    return 0;
+}
+void yen_json_expect(YenJson* j, int8_t c) {
+    if (j->failed) return;
+    if (!yen_json_eat(j, c)) { char m[32]; snprintf(m, sizeof m, "expected '%c'", (char)c); yen_json_fail(j, m); }
+}
+int8_t yen_json_null(YenJson* j) {
+    if (j->failed) return 0;
+    yen_json_ws(j);
+    if (!strncmp(j->s + j->pos, "null", 4)) { j->pos += 4; return 1; }
+    return 0;
+}
+int8_t yen_json_bool(YenJson* j) {
+    if (j->failed) return 0;
+    yen_json_ws(j);
+    if (!strncmp(j->s + j->pos, "true", 4)) { j->pos += 4; return 1; }
+    if (!strncmp(j->s + j->pos, "false", 5)) { j->pos += 5; return 0; }
+    yen_json_fail(j, "expected true or false");
+    return 0;
+}
+double yen_json_float(YenJson* j) {
+    if (j->failed) return 0;
+    yen_json_ws(j);
+    char* end;
+    double d = strtod(j->s + j->pos, &end);
+    if (end == j->s + j->pos) { yen_json_fail(j, "expected a number"); return 0; }
+    j->pos = (size_t)(end - j->s);
+    return d;
+}
+int64_t yen_json_int(YenJson* j) {
+    double d = yen_json_float(j);
+    if (!j->failed && d != (double)(int64_t)d) yen_json_fail(j, "expected an integer");
+    return (int64_t)d;
+}
+char* yen_json_string(YenJson* j) {
+    if (j->failed) return yen_str_from_c("");
+    yen_json_ws(j);
+    if (j->s[j->pos] != '"') { yen_json_fail(j, "expected a string"); return yen_str_from_c(""); }
+    j->pos++;
+    size_t cap = 16, len = 0;
+    char* buf = (char*)yen_xmalloc(cap);
+    for (;;) {
+        char c = j->s[j->pos];
+        if (!c) { yen_json_fail(j, "unterminated string"); break; }
+        j->pos++;
+        if (c == '"') break;
+        if (c == '\\') {
+            char e = j->s[j->pos++];
+            switch (e) {
+                case 'n': c = '\n'; break;
+                case 't': c = '\t'; break;
+                case 'r': c = '\r'; break;
+                case 'b': c = '\b'; break;
+                case 'f': c = '\f'; break;
+                case 'u': {
+                    unsigned v = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        char h = j->s[j->pos++];
+                        v = v * 16 + (unsigned)(isdigit((unsigned char)h) ? h - '0' : (tolower((unsigned char)h) - 'a' + 10));
+                    }
+                    /* UTF-8 encode (BMP only) */
+                    if (len + 4 >= cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
+                    if (v < 0x80) buf[len++] = (char)v;
+                    else if (v < 0x800) { buf[len++] = (char)(0xC0 | (v >> 6)); buf[len++] = (char)(0x80 | (v & 0x3F)); }
+                    else { buf[len++] = (char)(0xE0 | (v >> 12)); buf[len++] = (char)(0x80 | ((v >> 6) & 0x3F)); buf[len++] = (char)(0x80 | (v & 0x3F)); }
+                    continue;
+                }
+                default: c = e; break;
+            }
+        }
+        if (len + 2 >= cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
+        buf[len++] = c;
+    }
+    char* r = yen_strndup(buf, len);
+    free(buf);
+    return r;
+}
+/* Skips one value of any kind (unknown object fields). */
+void yen_json_skip(YenJson* j) {
+    if (j->failed) return;
+    yen_json_ws(j);
+    char c = j->s[j->pos];
+    if (c == '"') { yen_release_str(yen_json_string(j)); return; }
+    if (c == '{' || c == '[') {
+        char close = c == '{' ? '}' : ']';
+        j->pos++;
+        if (yen_json_eat(j, close)) return;
+        do {
+            if (c == '{') { yen_release_str(yen_json_string(j)); yen_json_expect(j, ':'); }
+            yen_json_skip(j);
+        } while (!j->failed && yen_json_eat(j, ','));
+        yen_json_expect(j, close);
+        return;
+    }
+    if (yen_json_null(j)) return;
+    if (c == 't' || c == 'f') { yen_json_bool(j); return; }
+    yen_json_float(j);
+}
+/* Finishes parsing: returns NULL on success, or the error message (+1). */
+char* yen_json_finish(YenJson* j) {
+    if (!j->failed) {
+        yen_json_ws(j);
+        if (j->s[j->pos]) yen_json_fail(j, "unexpected trailing characters");
+    }
+    char* r = j->failed ? yen_str_from_c(j->msg) : NULL;
+    free(j);
+    return r;
 }
 )YENRT";
 

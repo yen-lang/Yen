@@ -1,0 +1,23 @@
+{"name":"Ana \"A\"","age":31,"score":9.5,"active":true,"tags":["dev","go"],"address":{"city":"Recife","zip":"50000"},"nickname":null,"role":"Admin"}
+Ana "A" 31 Recife [dev, go] Role.Admin
+Ok({a: [1, 2], b: []})
+Err(invalid JSON at offset 7: expected a number)
+Ok((7, seven))
+Ok(Person(name: Bia, age: 0, score: 0.0, active: false, tags: [], address: Address(city: , zip: ), nickname: Some(bb), role: Role.Admin))
+{"k":[1.5,2]}
+[1,"x",[true]]
+[a.txt, b.json]
+[line1, line2]
+12
+true
+file.tar.gz /x/y .txt f
+007 ab... cba
+2
+true
+hi
+
+3
+true
+ok
+true
+false

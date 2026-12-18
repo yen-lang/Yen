@@ -2505,6 +2505,10 @@ public:
             if (local.isCallable()) return callResultType(local, args);
             if (local.k == Ty::Unknown && !functions.count(v->name)) {
                 if (v->name == "chan") return chanCtorType(c, nullptr);
+                if (v->name == "json_parse" || v->name == "json_from_string") {
+                    Ty t = jsonParseTarget(c, nullptr);
+                    return t.known() ? Ty::resultT(t, Ty::strT()) : Ty::unknown();
+                }
                 if (structs.count(v->name)) {
                     std::string sn = ctorStruct(v->name, c, args, nullptr, false);
                     return sn.empty() ? Ty::unknown() : Ty::structT(sn);
@@ -2882,11 +2886,486 @@ public:
             name == "mem_free" || name.rfind("mem_set_", 0) == 0)
             return Ty::voidT();
         if (name == "null_ptr" || name == "mem_alloc") return Ty::ptrT();
+        if (auto sf = stdFns().find(name); sf != stdFns().end()) return stdRetType(sf->second.ret);
+        if (name == "json_to_string" || name == "json_stringify") return Ty::strT();
         if (name == "is_null") return Ty::boolT();
         if (name.rfind("mem_get_", 0) == 0) return memType(name.substr(8));
         if (name == "os_args" || name == "args") return Ty::arrayT(Ty::strT());
         if (arg(0).k == Ty::Chan) return chanBuiltinType(name, arg(0));
         return Ty::unknown();
+    }
+
+    // ======================================================================
+    // JSON: encoders and decoders generated per type (like serde)
+    // ======================================================================
+    // Emits the body of a fresh internal function in its own context.
+    llvm::Function* freshFn(const std::string& name, llvm::FunctionType* ft,
+                            const std::function<void(llvm::Function*)>& body) {
+        auto* f = llvm::Function::Create(ft, llvm::Function::InternalLinkage, name, mod.get());
+        auto saved = saveBuilder();
+        FnCtx* savedCtx = cur;
+        FnCtx fc;
+        fc.fn = f;
+        fc.ret = Ty::voidT();
+        fc.displayName = name;
+        cur = &fc;
+        TypeParamScope tp(typeParamStack, {});
+        b->SetInsertPoint(llvm::BasicBlock::Create(*ctx, "entry", f));
+        pushScope();
+        body(f);
+        cur = savedCtx;
+        restoreBuilder(saved);
+        return f;
+    }
+
+    std::map<std::string, llvm::Function*> jsonEncFns, jsonDecFns;
+
+    // A fresh (+1) JSON text for `v`.
+    TV jsonEncode(const TV& v) {
+        std::string key = v.t.str();
+        auto it = jsonEncFns.find(key);
+        llvm::Function* f;
+        if (it != jsonEncFns.end()) {
+            f = it->second;
+        } else {
+            jsonCheck(v.t, "json_to_string");
+            auto* ft = llvm::FunctionType::get(ptrTy(), {llType(v.t)}, false);
+            Ty t = v.t;
+            f = freshFn("yen.json.enc." + key, ft, [&](llvm::Function* fn) {
+                jsonEncFns[key] = fn;
+                TV r = take(jsonEncodeBody(TV(fn->getArg(0), t)));
+                flushTemps(0);
+                popScope();
+                b->CreateRet(r.v);
+            });
+        }
+        return own(TV(b->CreateCall(f, {v.v}), Ty::strT()));
+    }
+
+    void jsonCheck(const Ty& t, const std::string& what) {
+        switch (t.k) {
+            case Ty::Str: case Ty::Int: case Ty::Float: case Ty::Bool: return;
+            case Ty::Array: case Ty::Option: case Ty::Map: return jsonCheck(*t.elem, what);
+            case Ty::Tuple: for (auto& e : t.elems) jsonCheck(e, what); return;
+            case Ty::Struct: for (auto& ft : structInfo(t.name).types) jsonCheck(ft, what); return;
+            case Ty::Enum: if (!enums[t.name].hasData) return; break;
+            default: break;
+        }
+        fail("`" + what + "` does not support values of type `" + t.str() +
+             "` (numbers, bools, strings, arrays, maps, structs, tuples, Option and simple enums)");
+    }
+
+    // Builds "<open>e1,e2,...<close>" from parts produced in a loop.
+    TV jsonList(const std::string& open, const std::string& close, llvm::Value* acc) {
+        return cat(own(TV(b->CreateLoad(ptrTy(), acc), Ty::strT())), lit(close));
+    }
+
+    TV jsonEncodeBody(const TV& v) {
+        switch (v.t.k) {
+            case Ty::Str: return own(TV(call("yen_json_quote", ptrTy(), {ptrTy()}, {v.v}), Ty::strT()));
+            case Ty::Bool:
+                return TV(b->CreateSelect(v.v, strConst("true"), strConst("false")), Ty::strT());
+            case Ty::Int: return toStr(v);
+            case Ty::Float:
+                return own(TV(call("yen_json_number", ptrTy(), {f64()}, {b->CreateFPExt(v.v, f64())}), Ty::strT()));
+            case Ty::Enum: {  // the variant name, without the enum prefix
+                TV full = toStr(v);
+                llvm::Value* dot = call("strrchr", ptrTy(), {ptrTy(), i32()}, {full.v, b->getInt32('.')});
+                llvm::Value* name = b->CreateSelect(b->CreateIsNull(dot), full.v, b->CreateGEP(i8(), dot, ci64(1)));
+                return own(TV(call("yen_json_quote", ptrTy(), {ptrTy()}, {name}), Ty::strT()));
+            }
+            case Ty::Option: {
+                llvm::Value* slot = entryAlloca(ptrTy(), "json.opt");
+                auto* someBB = newBB("json.some");
+                auto* noneBB = newBB("json.none");
+                auto* endBB = newBB("json.end");
+                b->CreateCondBr(isGood(v), someBB, noneBB);
+                b->SetInsertPoint(someBB);
+                size_t mark = cur->temps.size();
+                b->CreateStore(take(jsonEncode(payload(v))).v, slot);
+                flushTemps(mark);
+                b->CreateBr(endBB);
+                b->SetInsertPoint(noneBB);
+                b->CreateStore(strConst("null"), slot);
+                b->CreateBr(endBB);
+                b->SetInsertPoint(endBB);
+                return own(TV(b->CreateLoad(ptrTy(), slot), Ty::strT()));
+            }
+            case Ty::Array: {
+                llvm::Value* acc = entryAlloca(ptrTy(), "json.arr");
+                b->CreateStore(strConst("["), acc);
+                forEachElement(v, [&](llvm::Value* idx, const TV& el) {
+                    TV sep(b->CreateSelect(b->CreateICmpEQ(idx, ci64(0)), strConst(""), strConst(",")), Ty::strT());
+                    TV curAcc(b->CreateLoad(ptrTy(), acc), Ty::strT());
+                    storeReplacing(acc, cat(cat(curAcc, sep), jsonEncode(el)));
+                });
+                return jsonList("[", "]", acc);
+            }
+            case Ty::Map: {
+                TV keys = own(TV(call("yen_map_keys", ptrTy(), {ptrTy()}, {v.v}), Ty::arrayT(Ty::strT())));
+                TV vals = own(TV(call("yen_map_values", ptrTy(), {ptrTy(), ptrTy()}, {v.v, retainSlotOrNull(*v.t.elem)}),
+                                 Ty::arrayT(*v.t.elem)));
+                llvm::Value* acc = entryAlloca(ptrTy(), "json.map");
+                b->CreateStore(strConst("{"), acc);
+                forEachElement(keys, [&](llvm::Value* idx, const TV& k) {
+                    TV sep(b->CreateSelect(b->CreateICmpEQ(idx, ci64(0)), strConst(""), strConst(",")), Ty::strT());
+                    TV curAcc(b->CreateLoad(ptrTy(), acc), Ty::strT());
+                    llvm::Value* vp = b->CreateInBoundsGEP(llType(*v.t.elem), arrData(vals.v), idx);
+                    TV val(b->CreateLoad(llType(*v.t.elem), vp), *v.t.elem);
+                    TV kq = own(TV(call("yen_json_quote", ptrTy(), {ptrTy()}, {k.v}), Ty::strT()));
+                    storeReplacing(acc, cat(cat(cat(cat(curAcc, sep), kq), lit(":")), jsonEncode(val)));
+                });
+                return jsonList("{", "}", acc);
+            }
+            case Ty::Tuple: {
+                TV str = lit("[");
+                for (size_t i = 0; i < v.t.elems.size(); ++i) {
+                    if (i) str = cat(str, lit(","));
+                    str = cat(str, jsonEncode(TV(b->CreateExtractValue(v.v, {(unsigned)i}), v.t.elems[i])));
+                }
+                return cat(str, lit("]"));
+            }
+            case Ty::Struct: {
+                auto& si = structInfo(v.t.name);
+                TV str = lit("{");
+                for (size_t i = 0; i < si.fields.size(); ++i) {
+                    str = cat(str, lit((i ? ",\"" : "\"") + si.fields[i] + "\":"));
+                    str = cat(str, jsonEncode(TV(b->CreateExtractValue(v.v, {(unsigned)i}), si.types[i])));
+                }
+                return cat(str, lit("}"));
+            }
+            default: fail("internal: json encoder for `" + v.t.str() + "`");
+        }
+    }
+
+    // A fresh (+1) value of `t` with every field empty/zero (decoder start state).
+    TV defaultValue(const Ty& t) {
+        switch (t.k) {
+            case Ty::Str: return lit("");
+            case Ty::Array: return newArray(*t.elem, 0);
+            case Ty::Map: return own(TV(call("yen_map_new", ptrTy(), {i64()}, {ci64(sizeOf(*t.elem))}), t));
+            case Ty::Struct: {
+                auto& si = structInfo(t.name);
+                llvm::Value* agg = llvm::Constant::getNullValue(si.llty);
+                for (size_t i = 0; i < si.types.size(); ++i)
+                    agg = b->CreateInsertValue(agg, take(defaultValue(si.types[i])).v, {(unsigned)i});
+                return own(TV(agg, t));
+            }
+            case Ty::Tuple: {
+                llvm::Value* agg = llvm::Constant::getNullValue(llType(t));
+                for (size_t i = 0; i < t.elems.size(); ++i)
+                    agg = b->CreateInsertValue(agg, take(defaultValue(t.elems[i])).v, {(unsigned)i});
+                return own(TV(agg, t));
+            }
+            default: return TV(llvm::Constant::getNullValue(llType(t)), t);  // numbers, bools, None, enum #0
+        }
+    }
+
+    // Decodes into `out` (always leaves a valid +1 value there).
+    void jsonDecodeInto(const Ty& t, llvm::Value* cursor, llvm::Value* out) {
+        std::string key = t.str();
+        auto it = jsonDecFns.find(key);
+        llvm::Function* f;
+        if (it != jsonDecFns.end()) {
+            f = it->second;
+        } else {
+            auto* ft = llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx), {ptrTy(), ptrTy()}, false);
+            f = freshFn("yen.json.dec." + key, ft, [&](llvm::Function* fn) {
+                jsonDecFns[key] = fn;
+                jsonDecodeBody(t, fn->getArg(0), fn->getArg(1));
+                flushTemps(0);
+                popScope();
+                b->CreateRetVoid();
+            });
+        }
+        b->CreateCall(f, {cursor, out});
+    }
+
+    llvm::Value* jEat(llvm::Value* c, char ch) {
+        return fromI8(call("yen_json_eat", i8(), {ptrTy(), i8()}, {c, llvm::ConstantInt::get(i8(), ch)}));
+    }
+    void jExpect(llvm::Value* c, char ch) {
+        call("yen_json_expect", llvm::Type::getVoidTy(*ctx), {ptrTy(), i8()}, {c, llvm::ConstantInt::get(i8(), ch)});
+    }
+    void jFail(llvm::Value* c, const std::string& msg) {
+        call("yen_json_fail", llvm::Type::getVoidTy(*ctx), {ptrTy(), ptrTy()}, {c, strConst(msg)});
+    }
+    llvm::Value* jFailed(llvm::Value* c) { return fromI8(call("yen_json_failed", i8(), {ptrTy()}, {c})); }
+
+    // Loops over the elements of a JSON array/object: `open` was consumed by
+    // the caller's check; `item` decodes one element.
+    void jsonSeq(llvm::Value* c, char open, char close, const std::function<void()>& item) {
+        auto* emptyBB = newBB("json.empty");
+        auto* openBB = newBB("json.open");
+        auto* loopBB = newBB("json.item");
+        auto* nextBB = newBB("json.next");
+        auto* endBB = newBB("json.seqend");
+        auto* badBB = newBB("json.notopen");
+        b->CreateCondBr(jEat(c, open), openBB, badBB);
+        b->SetInsertPoint(badBB);
+        jFail(c, std::string("expected '") + open + "'");
+        b->CreateBr(endBB);
+        b->SetInsertPoint(openBB);
+        b->CreateCondBr(jEat(c, close), emptyBB, loopBB);
+        b->SetInsertPoint(emptyBB);
+        b->CreateBr(endBB);
+        b->SetInsertPoint(loopBB);
+        size_t mark = cur->temps.size();
+        item();
+        flushTemps(mark);
+        auto* moreBB = newBB("json.more");
+        b->CreateCondBr(jFailed(c), endBB, moreBB);
+        b->SetInsertPoint(moreBB);
+        b->CreateCondBr(jEat(c, ','), loopBB, nextBB);
+        b->SetInsertPoint(nextBB);
+        jExpect(c, close);
+        b->CreateBr(endBB);
+        b->SetInsertPoint(endBB);
+    }
+
+    void jsonDecodeBody(const Ty& t, llvm::Value* c, llvm::Value* out) {
+        switch (t.k) {
+            case Ty::Str:
+                b->CreateStore(call("yen_json_string", ptrTy(), {ptrTy()}, {c}), out);
+                return;
+            case Ty::Bool:
+                b->CreateStore(fromI8(call("yen_json_bool", i8(), {ptrTy()}, {c})), out);
+                return;
+            case Ty::Int: {
+                TV v(call("yen_json_int", i64(), {ptrTy()}, {c}), Ty::intT());
+                b->CreateStore(numCast(v, t).v, out);
+                return;
+            }
+            case Ty::Float: {
+                TV v(call("yen_json_float", f64(), {ptrTy()}, {c}), Ty::floatT());
+                b->CreateStore(numCast(v, t).v, out);
+                return;
+            }
+            case Ty::Option: {
+                const Ty& et = *t.elem;
+                b->CreateStore(llvm::Constant::getNullValue(llType(t)), out);
+                auto* someBB = newBB("json.some");
+                auto* endBB = newBB("json.optend");
+                llvm::Value* isNull = fromI8(call("yen_json_null", i8(), {ptrTy()}, {c}));
+                b->CreateCondBr(isNull, endBB, someBB);
+                b->SetInsertPoint(someBB);
+                auto* slot = entryAlloca(llType(et), "json.payload");
+                jsonDecodeInto(et, c, slot);
+                llvm::Value* agg = llvm::Constant::getNullValue(llType(t));
+                agg = b->CreateInsertValue(agg, b->getTrue(), {0});
+                agg = b->CreateInsertValue(agg, b->CreateLoad(llType(et), slot), {1});
+                b->CreateStore(agg, out);
+                b->CreateBr(endBB);
+                b->SetInsertPoint(endBB);
+                return;
+            }
+            case Ty::Array: {
+                const Ty& et = *t.elem;
+                TV arr = take(newArray(et, 0));
+                b->CreateStore(arr.v, out);
+                auto* slot = entryAlloca(llType(et), "json.elem");
+                jsonSeq(c, '[', ']', [&] {
+                    jsonDecodeInto(et, c, slot);
+                    arrPush(TV(arr.v, t), own(TV(b->CreateLoad(llType(et), slot), et)));
+                });
+                return;
+            }
+            case Ty::Map: {
+                const Ty& vt = *t.elem;
+                TV m = take(defaultValue(t));
+                b->CreateStore(m.v, out);
+                auto* slot = entryAlloca(llType(vt), "json.value");
+                jsonSeq(c, '{', '}', [&] {
+                    TV k = own(TV(call("yen_json_string", ptrTy(), {ptrTy()}, {c}), Ty::strT()));
+                    jExpect(c, ':');
+                    jsonDecodeInto(vt, c, slot);
+                    storeReplacing(mapPutSlot(TV(m.v, t), k.v), own(TV(b->CreateLoad(llType(vt), slot), vt)));
+                });
+                return;
+            }
+            case Ty::Tuple: {
+                TV d = take(defaultValue(t));
+                b->CreateStore(d.v, out);
+                jExpect(c, '[');
+                for (size_t i = 0; i < t.elems.size(); ++i) {
+                    if (i) jExpect(c, ',');
+                    auto* slot = entryAlloca(llType(t.elems[i]), "json.part");
+                    jsonDecodeInto(t.elems[i], c, slot);
+                    storeReplacing(b->CreateStructGEP(llType(t), out, (unsigned)i),
+                                   own(TV(b->CreateLoad(llType(t.elems[i]), slot), t.elems[i])));
+                }
+                jExpect(c, ']');
+                return;
+            }
+            case Ty::Struct: {
+                auto& si = structInfo(t.name);
+                TV d = take(defaultValue(t));
+                b->CreateStore(d.v, out);
+                jsonSeq(c, '{', '}', [&] {
+                    TV k = own(TV(call("yen_json_string", ptrTy(), {ptrTy()}, {c}), Ty::strT()));
+                    jExpect(c, ':');
+                    auto* doneBB = newBB("json.field.done");
+                    for (size_t i = 0; i < si.fields.size(); ++i) {
+                        auto* hitBB = newBB("json.field." + si.fields[i]);
+                        auto* missBB = newBB("json.field.next");
+                        llvm::Value* same = b->CreateICmpEQ(
+                            call("yen_str_cmp", i64(), {ptrTy(), ptrTy()}, {k.v, strConst(si.fields[i])}), ci64(0));
+                        b->CreateCondBr(same, hitBB, missBB);
+                        b->SetInsertPoint(hitBB);
+                        auto* slot = entryAlloca(llType(si.types[i]), "json.field");
+                        jsonDecodeInto(si.types[i], c, slot);
+                        storeReplacing(b->CreateStructGEP(si.llty, out, (unsigned)i),
+                                       own(TV(b->CreateLoad(llType(si.types[i]), slot), si.types[i])));
+                        b->CreateBr(doneBB);
+                        b->SetInsertPoint(missBB);
+                    }
+                    call("yen_json_skip", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {c});  // unknown field
+                    b->CreateBr(doneBB);
+                    b->SetInsertPoint(doneBB);
+                });
+                return;
+            }
+            case Ty::Enum: {
+                auto& ei = enums[t.name];
+                b->CreateStore(ci64(0), out);
+                TV s = own(TV(call("yen_json_string", ptrTy(), {ptrTy()}, {c}), Ty::strT()));
+                auto* doneBB = newBB("json.enum.done");
+                for (size_t i = 0; i < ei.variants.size(); ++i) {
+                    auto* hitBB = newBB("json.enum.hit");
+                    auto* missBB = newBB("json.enum.next");
+                    // accept "Variant" and "Enum.Variant"
+                    llvm::Value* a = b->CreateICmpEQ(call("yen_str_cmp", i64(), {ptrTy(), ptrTy()},
+                                                          {s.v, strConst(ei.variants[i])}), ci64(0));
+                    llvm::Value* q = b->CreateICmpEQ(call("yen_str_cmp", i64(), {ptrTy(), ptrTy()},
+                                                          {s.v, strConst(t.name + "." + ei.variants[i])}), ci64(0));
+                    b->CreateCondBr(b->CreateOr(a, q), hitBB, missBB);
+                    b->SetInsertPoint(hitBB);
+                    b->CreateStore(ci64((int64_t)i), out);
+                    b->CreateBr(doneBB);
+                    b->SetInsertPoint(missBB);
+                }
+                jFail(c, "unknown variant of " + t.name);
+                b->CreateBr(doneBB);
+                b->SetInsertPoint(doneBB);
+                return;
+            }
+            default: fail("internal: json decoder for `" + t.str() + "`");
+        }
+    }
+
+    // json_parse<T>(text) -> Result<T, string>
+    Ty jsonParseTarget(const CallExpr* c, const Ty* hint) {
+        auto* v = dynamic_cast<const VariableExpr*>(c->callee.get());
+        if (v && !v->typeArgs.empty()) return parseType(v->typeArgs.substr(1, v->typeArgs.size() - 2));
+        if (hint && hint->k == Ty::Result && hint->elem && hint->elem->known()) return *hint->elem;
+        return Ty::unknown();
+    }
+
+    TV emitJsonParse(const CallExpr* c, const Ty* hint) {
+        Ty t = jsonParseTarget(c, hint);
+        if (!t.known())
+            fail("`json_parse` needs the target type: `json_parse<Person>(text)` or "
+                 "`let r: Result<Person, string> = json_parse(text);`");
+        jsonCheck(t, "json_parse");
+        if (c->arguments.size() != 1) fail("`json_parse` takes the JSON text");
+        TV text = emitExpr(c->arguments[0].get());
+        if (text.t.k != Ty::Str) fail("`json_parse` needs a string");
+        llvm::Value* cursor = call("yen_json_begin", ptrTy(), {ptrTy()}, {text.v});
+        auto* slot = entryAlloca(llType(t), "json.result");
+        jsonDecodeInto(t, cursor, slot);
+        llvm::Value* err = call("yen_json_finish", ptrTy(), {ptrTy()}, {cursor});
+        Ty rt = Ty::resultT(t, Ty::strT());
+        auto* okBB = newBB("json.ok");
+        auto* errBB = newBB("json.err");
+        auto* endBB = newBB("json.done");
+        b->CreateCondBr(b->CreateIsNull(err), okBB, errBB);
+        b->SetInsertPoint(okBB);
+        llvm::Value* okv = llvm::Constant::getNullValue(llType(rt));
+        okv = b->CreateInsertValue(okv, b->getTrue(), {0});
+        okv = b->CreateInsertValue(okv, b->CreateLoad(llType(t), slot), {1});
+        b->CreateBr(endBB);
+        b->SetInsertPoint(errBB);
+        releaseValue(TV(b->CreateLoad(llType(t), slot), t));
+        llvm::Value* errv = b->CreateInsertValue(llvm::Constant::getNullValue(llType(rt)), err, {2});
+        b->CreateBr(endBB);
+        b->SetInsertPoint(endBB);
+        auto* phi = b->CreatePHI(llType(rt), 2);
+        phi->addIncoming(okv, okBB);
+        phi->addIncoming(errv, errBB);
+        return own(TV(phi, rt));
+    }
+
+    // ---- native standard library: simple runtime calls
+    // Signature letters: S string, I int, F float, B bool, A [string], V void.
+    struct StdFn { const char* rt; const char* params; char ret; };
+    static const std::map<std::string, StdFn>& stdFns() {
+        static const std::map<std::string, StdFn> m = {
+            {"fs_exists", {"yen_fs_exists", "S", 'B'}},        {"os_exists", {"yen_fs_exists", "S", 'B'}},
+            {"fs_is_file", {"yen_fs_is_file", "S", 'B'}},      {"fs_is_directory", {"yen_fs_is_dir", "S", 'B'}},
+            {"os_is_dir", {"yen_fs_is_dir", "S", 'B'}},        {"fs_file_size", {"yen_fs_size", "S", 'I'}},
+            {"fs_create_dir", {"yen_fs_mkdir", "S", 'B'}},     {"os_mkdir", {"yen_fs_mkdir", "S", 'B'}},
+            {"fs_remove", {"yen_fs_remove", "S", 'B'}},        {"os_rm", {"yen_fs_remove", "S", 'B'}},
+            {"fs_list_dir", {"yen_fs_list_dir", "S", 'A'}},    {"os_ls", {"yen_fs_list_dir", "S", 'A'}},
+            {"fs_copy", {"yen_fs_copy", "SS", 'B'}},           {"fs_abs_path", {"yen_fs_abs_path", "S", 'S'}},
+            {"io_read_lines", {"yen_read_lines", "S", 'A'}},
+            {"os_cwd", {"yen_os_cwd", "", 'S'}},               {"os_platform", {"yen_os_platform", "", 'S'}},
+            {"os_arch", {"yen_os_arch", "", 'S'}},             {"os_hostname", {"yen_os_hostname", "", 'S'}},
+            {"os_pid", {"yen_os_pid", "", 'I'}},               {"os_exec", {"yen_os_exec", "S", 'S'}},
+            {"os_exec_status", {"yen_os_exec_status", "S", 'I'}},
+            {"env_get", {"yen_env_get", "S", 'S'}},            {"env_set", {"yen_env_set", "SS", 'V'}},
+            {"os_set_env", {"yen_env_set", "SS", 'V'}},
+            {"path_join", {"yen_path_join", "SS", 'S'}},       {"path_basename", {"yen_path_basename", "S", 'S'}},
+            {"path_dirname", {"yen_path_dirname", "S", 'S'}},  {"path_extension", {"yen_path_extension", "S", 'S'}},
+            {"path_stem", {"yen_path_stem", "S", 'S'}},        {"path_is_absolute", {"yen_path_is_absolute", "S", 'B'}},
+            {"str_pad_left", {"yen_str_pad_left", "SIS", 'S'}}, {"str_pad_right", {"yen_str_pad_right", "SIS", 'S'}},
+            {"str_reverse", {"yen_str_reverse", "S", 'S'}},    {"str_count", {"yen_str_count", "SS", 'I'}},
+            {"str_is_numeric", {"yen_str_is_numeric", "S", 'B'}},
+            {"str_from_char_code", {"yen_str_from_char_code", "I", 'S'}},
+            {"str_char_code", {"yen_str_char_code", "SI", 'I'}},
+            {"time_now", {"yen_time_now", "", 'F'}},           {"time_timestamp", {"yen_time_timestamp", "", 'I'}},
+        };
+        return m;
+    }
+
+    static Ty stdRetType(char r) {
+        switch (r) {
+            case 'S': return Ty::strT();
+            case 'I': return Ty::intT();
+            case 'F': return Ty::floatT();
+            case 'B': return Ty::boolT();
+            case 'A': return Ty::arrayT(Ty::strT());
+            default: return Ty::voidT();
+        }
+    }
+
+    bool emitStdFn(const std::string& name, std::vector<TV>& a, TV& out) {
+        auto it = stdFns().find(name);
+        if (it == stdFns().end()) return false;
+        const StdFn& f = it->second;
+        std::string ps = f.params;
+        if (a.size() != ps.size())
+            fail("`" + name + "` takes " + std::to_string(ps.size()) + " argument(s), got " + std::to_string(a.size()));
+        std::vector<llvm::Type*> lts;
+        std::vector<llvm::Value*> vs;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            if (ps[i] == 'S') {
+                if (a[i].t.k != Ty::Str) fail("argument " + std::to_string(i + 1) + " of `" + name + "` must be a string");
+                lts.push_back(ptrTy());
+                vs.push_back(a[i].v);
+            } else if (ps[i] == 'I') {
+                if (!a[i].t.isInt()) fail("argument " + std::to_string(i + 1) + " of `" + name + "` must be an integer");
+                lts.push_back(i64());
+                vs.push_back(intCast(a[i].v, a[i].t, Ty::intT()));
+            }
+        }
+        Ty rt = stdRetType(f.ret);
+        llvm::Type* lr = f.ret == 'B' ? i8() : f.ret == 'V' ? llvm::Type::getVoidTy(*ctx) : llType(rt);
+        llvm::Value* r = call(f.rt, lr, lts, vs);
+        if (f.ret == 'V') out = {nullptr, rt};
+        else if (f.ret == 'B') out = {fromI8(r), rt};
+        else if (f.ret == 'S' || f.ret == 'A') out = own(TV(r, rt));
+        else out = {r, rt};
+        return true;
     }
 
     Ty memType(const std::string& suffix) {
@@ -4831,6 +5310,8 @@ public:
                 (v->name == "Some" || v->name == "Ok" || v->name == "Err"))
                 return emitWrapCtor(v->name, c, hint);
             if (!shadowed && !functions.count(v->name) && v->name == "chan") return emitChanNew(c, hint);
+            if (!shadowed && !functions.count(v->name) && (v->name == "json_parse" || v->name == "json_from_string"))
+                return emitJsonParse(c, hint);
             if (!shadowed && structs.count(v->name)) {
                 std::string sn = v->name;
                 if (structs[sn].generic) {
@@ -5146,6 +5627,12 @@ public:
 
     bool emitBuiltin(const std::string& rawName, std::vector<TV>& a, TV& out) {
         std::string name = rawName;
+        if (emitStdFn(name, a, out)) return true;
+        if (name == "json_to_string" || name == "json_stringify") {
+            if (a.size() != 1) fail("`" + name + "` takes one value");
+            out = jsonEncode(a[0]);
+            return true;
+        }
         if (!a.empty() && a[0].t.k == Ty::Chan) {
             std::vector<TV> rest(a.begin() + 1, a.end());
             if (chanBuiltin(name, a[0], rest, out)) return true;

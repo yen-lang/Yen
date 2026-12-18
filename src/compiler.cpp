@@ -893,6 +893,16 @@ Value Interpreter::evalExpr(const Expression* expr) {
                 functions.find(cn) == functions.end()) {
                 return makeVariant(cn, evalExpr(callExpr->arguments[0].get()));
             }
+            // json_parse(text) -> Ok(value) / Err(message), like the compiler's typed form.
+            if (cn == "json_parse" && callExpr->arguments.size() == 1 && functions.find(cn) == functions.end()) {
+                std::vector<Value> args{evalExpr(callExpr->arguments[0].get())};
+                VariableExpr parser("json_from_string");
+                try {
+                    return makeVariant("Ok", call(evalExpr(&parser), args));
+                } catch (const std::runtime_error& e) {
+                    return makeVariant("Err", Value(std::string(e.what())));
+                }
+            }
         }
 
         if (auto getExpr = dynamic_cast<const GetExpr*>(callExpr->callee.get())) {

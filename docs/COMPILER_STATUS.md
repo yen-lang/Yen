@@ -43,6 +43,10 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Generics: `struct Stack<T>`, `struct Pair<A, B>`, `func first<T>(xs: [T])`,
   type arguments inferred from constructor arguments or annotations, or
   explicit (`Stack<int>(...)`); each instantiation is monomorphized
+- Native standard library: JSON (`json_to_string`, typed `json_parse<T>` with
+  generated encoders/decoders), files (`io_read_file`, `io_write_file`,
+  `io_read_lines`, `fs_*`), OS (`os_exec`, `os_cwd`, `env_get`, ...), paths
+  (`path_*`), extra strings (`str_pad_left`, `str_count`, ...), time
 - Goroutines and typed channels: `go f(args)`, `go closure(args)`,
   `chan<T>(cap)` / `Chan<T>`, `send`/`recv`/`try_recv`/`close_chan` (also as
   methods), `for v in ch`, `wait_all()`, `sleep(ms)`; native threads with

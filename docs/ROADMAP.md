@@ -80,8 +80,8 @@ ThreadSanitizer builds (`YENC_SANITIZE=thread`).
 - Integer literals above 2^53 (the parser stores numbers as doubles)
 - A package manager and build tool (`yen build`, `yen test`, `yen.toml`)
 - A language server for editors
-- Port the interpreter stdlib modules (`os`, `fs`, `net`, `json`, `regex`)
-  to the native runtime
+- Port the rest of the interpreter stdlib to the native runtime (`net`,
+  `regex`, `datetime`); done: `json` (typed), `fs`, `os`, `path`, strings, time
 
 ## Phase 5: one language, one semantics
 
