@@ -39,6 +39,10 @@ private:
     void synchronize();
 
     std::unique_ptr<Statement> statement();
+    std::unique_ptr<Statement> statementImpl();
+    // Parses a type name: int, i32, u8, f64, string, Point, [int], [[f64]]
+    bool isTypeStart();
+    std::string parseTypeName();
     std::unique_ptr<Statement> expressionStatement();
     std::unique_ptr<Statement> printStatement();
     std::unique_ptr<Statement> assignStatement();

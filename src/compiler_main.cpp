@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <cstdlib>
+#include <sys/wait.h>
 #include "yen/lexer.h"
 #include "yen/parser.h"
 #include "yen/type_checker.h"
@@ -20,6 +22,10 @@ struct CompilerOptions {
     bool verbose = false;
     bool typeCheckOnly = false;
     bool debugInfo = false;
+    bool nativeCPU = false;
+    bool run = false;
+    std::vector<std::string> linkFlags;
+    std::vector<std::string> runArgs;
 
     void printHelp() {
         std::cout << "YEN Compiler (yenc) - Compile YEN code to native executables\n\n";
@@ -27,15 +33,19 @@ struct CompilerOptions {
         std::cout << "Options:\n";
         std::cout << "  -o <file>        Output file name (default: a.out)\n";
         std::cout << "  -c               Compile to object file only (.o)\n";
-        std::cout << "  -g, --debug      Generate debug symbols (DWARF)\n";
         std::cout << "  --emit-llvm      Emit LLVM IR (.ll file)\n";
-        std::cout << "  --opt=<level>    Optimization level: 0-3 (default: 2)\n";
-        std::cout << "  --type-check     Only run type checker, don't compile\n";
+        std::cout << "  -O0 .. -O3       Optimization level (default: -O2)\n";
+        std::cout << "  --opt=<level>    Same as -O<level>\n";
+        std::cout << "  --native         Tune for this machine's CPU (like -march=native)\n";
+        std::cout << "  -l<lib>, -L<dir> Extra libraries / library paths for the linker\n";
+        std::cout << "  --run [args...]  Compile, then run the program with the given arguments\n";
+        std::cout << "  --type-check     Only check the program (types, mutability), don't emit code\n";
         std::cout << "  -v, --verbose    Verbose output\n";
         std::cout << "  -h, --help       Show this help message\n\n";
         std::cout << "Examples:\n";
         std::cout << "  yenc script.yen -o myprogram\n";
-        std::cout << "  yenc script.yen -g -o myprogram    # With debug symbols\n";
+        std::cout << "  yenc script.yen -O3 --native -o fast\n";
+        std::cout << "  yenc script.yen --run\n";
         std::cout << "  yenc script.yen --emit-llvm\n";
         std::cout << "  yenc script.yen -c -o script.o\n";
         std::cout << "  yenc script.yen --type-check\n";
@@ -59,6 +69,16 @@ bool parseArgs(int argc, char* argv[], CompilerOptions& options) {
             options.verbose = true;
         } else if (arg == "-g" || arg == "--debug") {
             options.debugInfo = true;
+        } else if (arg == "--native") {
+            options.nativeCPU = true;
+        } else if (arg == "--run") {
+            options.run = true;
+            for (++i; i < argc; ++i) options.runArgs.push_back(argv[i]);
+            break;
+        } else if ((arg.rfind("-l", 0) == 0 || arg.rfind("-L", 0) == 0) && arg.size() > 2) {
+            options.linkFlags.push_back(arg);
+        } else if (arg.size() == 3 && arg[0] == '-' && arg[1] == 'O' && arg[2] >= '0' && arg[2] <= '3') {
+            options.optimizationLevel = arg[2] - '0';
         } else if (arg == "-o" && i + 1 < argc) {
             options.outputFile = argv[++i];
         } else if (arg == "-c") {
@@ -95,7 +115,17 @@ bool parseArgs(int argc, char* argv[], CompilerOptions& options) {
 
     // Set default output file if not specified
     if (options.outputFile.empty()) {
-        if (options.emitLLVM) {
+        if (options.run) {
+            std::string base = options.inputFile;
+            size_t slash = base.find_last_of('/');
+            if (slash != std::string::npos) base = base.substr(slash + 1);
+            size_t dot = base.rfind('.');
+            if (dot != std::string::npos) base = base.substr(0, dot);
+            const char* tmp = std::getenv("TMPDIR");
+            std::string dir = tmp && *tmp ? tmp : "/tmp";
+            if (dir.back() != '/') dir += '/';
+            options.outputFile = dir + "yenc-run-" + base;
+        } else if (options.emitLLVM) {
             options.outputFile = "output.ll";
         } else if (options.compileOnly) {
             options.outputFile = "output.o";
@@ -170,67 +200,42 @@ int main(int argc, char* argv[]) {
         std::cerr << "Parse error: " << e.what() << "\n";
         return 1;
     }
+    if (parser.hadError()) {
+        std::cerr << "yenc: aborting due to parse errors\n";
+        return 1;
+    }
 
     if (options.verbose) {
         std::cout << "Generated AST with " << ast.size() << " top-level statements\n";
     }
 
     // ========================================================================
-    // TYPE CHECKING
+    // CHECKING + CODE GENERATION
+    // The code generator is the type checker: it infers and checks every
+    // expression while lowering it, and reports errors with line numbers.
     // ========================================================================
     if (options.verbose) {
-        std::cout << "\n[3/4] Type checking...\n";
+        std::cout << "\n[3/4] Checking and generating code...\n";
     }
 
     yen::TypeChecker typeChecker;
-    bool typeCheckPassed = typeChecker.check(ast);
+    yen::LLVMCodeGen codegen(options.inputFile, &typeChecker);
+    codegen.setSourceFile(options.inputFile);
+    if (options.nativeCPU) codegen.setNativeCPU(true);
+    for (const auto& f : options.linkFlags) codegen.addLinkFlag(f);
+    if (options.debugInfo) {
+        std::cerr << "yenc: warning: -g is not implemented by the native backend yet; ignoring\n";
+    }
 
-    if (!typeCheckPassed) {
-        std::cerr << "Type checking failed:\n";
-        for (const auto& error : typeChecker.getErrors()) {
-            std::cerr << "  " << error << "\n";
-        }
+    if (!codegen.generate(ast)) {
         return 1;
     }
 
-    if (options.verbose) {
-        std::cout << "Type checking passed\n";
-    }
-
-    // If only type checking was requested, we're done
     if (options.typeCheckOnly) {
         std::cout << "Type checking successful!\n";
         return 0;
     }
 
-    // ========================================================================
-    // CODE GENERATION
-    // ========================================================================
-    if (options.verbose) {
-        std::cout << "\n[4/4] Generating code...\n";
-    }
-
-    yen::LLVMCodeGen codegen(options.inputFile, &typeChecker);
-
-    // Set up debug information if requested
-    if (options.debugInfo) {
-        codegen.setSourceFile(options.inputFile);
-        codegen.setDebugInfo(true);
-        if (options.verbose) {
-            std::cout << "Debug symbols enabled (DWARF)\n";
-        }
-    }
-
-    if (!codegen.generate(ast)) {
-        std::cerr << "Code generation failed\n";
-        return 1;
-    }
-
-    if (options.verbose) {
-        std::cout << "Code generation successful\n";
-    }
-
-    // Optimize if requested
     if (options.optimizationLevel > 0) {
         if (options.verbose) {
             std::cout << "Optimizing (level " << options.optimizationLevel << ")...\n";
@@ -238,35 +243,41 @@ int main(int argc, char* argv[]) {
         codegen.optimize(options.optimizationLevel);
     }
 
-    // Verify module
     if (!codegen.verifyModule()) {
-        std::cerr << "Module verification failed\n";
         return 1;
     }
 
     // ========================================================================
     // OUTPUT
     // ========================================================================
+    if (options.verbose) {
+        std::cout << "\n[4/4] Writing " << options.outputFile << "...\n";
+    }
+    bool ok;
     if (options.emitLLVM) {
-        if (options.verbose) {
-            std::cout << "Emitting LLVM IR to " << options.outputFile << "...\n";
-        }
-        codegen.emitLLVMIR(options.outputFile);
+        ok = codegen.emitLLVMIR(options.outputFile);
     } else if (options.compileOnly) {
-        if (options.verbose) {
-            std::cout << "Emitting object file to " << options.outputFile << "...\n";
-        }
-        codegen.emitObjectFile(options.outputFile);
+        ok = codegen.emitObjectFile(options.outputFile);
     } else {
-        if (options.verbose) {
-            std::cout << "Emitting executable to " << options.outputFile << "...\n";
-        }
-        codegen.emitExecutable(options.outputFile);
+        ok = codegen.emitExecutable(options.outputFile);
+    }
+    if (!ok) {
+        return 1;
     }
 
     if (options.verbose) {
         std::cout << "\nCompilation successful!\n";
         std::cout << "Output written to: " << options.outputFile << "\n";
+    }
+
+    if (options.run && !options.emitLLVM && !options.compileOnly) {
+        std::string cmd = options.outputFile;
+        if (cmd.find('/') == std::string::npos) cmd = "./" + cmd;
+        cmd = "'" + cmd + "'";
+        for (const auto& a : options.runArgs) cmd += " '" + a + "'";
+        int rc = std::system(cmd.c_str());
+        if (rc == -1) return 1;
+        return WIFEXITED(rc) ? WEXITSTATUS(rc) : 1;
     }
 
     return 0;

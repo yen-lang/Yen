@@ -1,0 +1,2 @@
+let total = 2 + 2;
+assert(total == 5, "total must be 5");

@@ -114,6 +114,40 @@ std::unique_ptr<Expression> Parser::parseExpression() {
 // ============================================================================
 
 std::unique_ptr<Statement> Parser::statement() {
+    int line = peek().line;
+    int column = peek().column;
+    auto stmt = statementImpl();
+    if (stmt && stmt->location.line == 0) {
+        stmt->location = SourceLocation(line, column);
+    }
+    return stmt;
+}
+
+// ============================================================================
+// Type names
+// ============================================================================
+
+bool Parser::isTypeStart() {
+    return check(TokenType::Identifier) || check(TokenType::Int) || check(TokenType::Float) ||
+           check(TokenType::Bool) || check(TokenType::Str) || check(TokenType::LBracket);
+}
+
+std::string Parser::parseTypeName() {
+    // Array type: [T]
+    if (match(TokenType::LBracket)) {
+        std::string inner = parseTypeName();
+        consume(TokenType::RBracket, "Expected ']' after array element type.");
+        return "[" + inner + "]";
+    }
+    if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
+        match(TokenType::Bool) || match(TokenType::Str)) {
+        return tokens[current - 1].lexeme;
+    }
+    error(peek(), "Expected type name.");
+    throw std::runtime_error("Expected type name.");
+}
+
+std::unique_ptr<Statement> Parser::statementImpl() {
     if (match(TokenType::Struct)) return structStatement();
     if (match(TokenType::Extern)) return externBlock();
     if (match(TokenType::Print)) return printStatement();
@@ -245,6 +279,44 @@ std::unique_ptr<Statement> Parser::printStatement() {
     return std::make_unique<PrintStmt>(std::move(expr));
 }
 
+// Clones a side-effect-free place expression (a, this, a.b.c, a[0], a[i]) so
+// `place op= value` can be desugared into `place = place op value`.
+static std::unique_ptr<Expression> clonePlace(const Expression* e) {
+    if (auto v = dynamic_cast<const VariableExpr*>(e)) return std::make_unique<VariableExpr>(v->name);
+    if (dynamic_cast<const ThisExpr*>(e)) return std::make_unique<ThisExpr>();
+    if (auto n = dynamic_cast<const NumberExpr*>(e)) return std::make_unique<NumberExpr>(n->value, n->isInteger);
+    if (auto l = dynamic_cast<const LiteralExpr*>(e)) return std::make_unique<LiteralExpr>(l->value);
+    if (auto g = dynamic_cast<const GetExpr*>(e)) {
+        auto obj = clonePlace(g->object.get());
+        if (!obj) return nullptr;
+        return std::make_unique<GetExpr>(std::move(obj), g->name);
+    }
+    if (auto ix = dynamic_cast<const IndexExpr*>(e)) {
+        auto list = clonePlace(ix->listExpr.get());
+        auto index = clonePlace(ix->indexExpr.get());
+        if (!list || !index) return nullptr;
+        return std::make_unique<IndexExpr>(std::move(list), std::move(index));
+    }
+    return nullptr;
+}
+
+// Builds `place = place op value` for a field or element place.
+static std::unique_ptr<Statement> desugarPlaceUpdate(std::unique_ptr<Expression> place, BinaryOp op,
+                                                     std::unique_ptr<Expression> value) {
+    auto current = clonePlace(place.get());
+    if (!current) return nullptr;
+    auto combined = std::make_unique<BinaryExpr>(std::move(current), op, std::move(value));
+    if (auto g = dynamic_cast<GetExpr*>(place.get())) {
+        return std::make_unique<SetStmt>(std::move(g->object), std::make_unique<LiteralExpr>(Value(g->name)),
+                                         std::move(combined));
+    }
+    if (auto ix = dynamic_cast<IndexExpr*>(place.get())) {
+        return std::make_unique<IndexAssignStmt>(std::move(ix->listExpr), std::move(ix->indexExpr),
+                                                 std::move(combined));
+    }
+    return nullptr;
+}
+
 std::unique_ptr<Statement> Parser::expressionStatement() {
     auto expr = expression();
 
@@ -279,6 +351,9 @@ std::unique_ptr<Statement> Parser::expressionStatement() {
 
         if (auto varExpr = dynamic_cast<VariableExpr*>(expr.get())) {
             return std::make_unique<IncrementStmt>(varExpr->name, isIncrement);
+        } else if (auto stmt = desugarPlaceUpdate(std::move(expr), isIncrement ? BinaryOp::Add : BinaryOp::Sub,
+                                                  std::make_unique<NumberExpr>(1, true))) {
+            return stmt;
         } else {
             error(previous(), "Increment/decrement target must be a variable.");
             throw std::runtime_error("Invalid increment/decrement target.");
@@ -315,6 +390,8 @@ std::unique_ptr<Statement> Parser::expressionStatement() {
 
         if (auto varExpr = dynamic_cast<VariableExpr*>(expr.get())) {
             return std::make_unique<CompoundAssignStmt>(varExpr->name, op, std::move(value));
+        } else if (auto stmt = desugarPlaceUpdate(std::move(expr), op, std::move(value))) {
+            return stmt;
         } else {
             error(opToken, "Compound assignment target must be a variable.");
             throw std::runtime_error("Invalid compound assignment target.");
@@ -388,12 +465,7 @@ std::unique_ptr<Statement> Parser::letStatement(bool isMutable) {
     // Optional type annotation: let x: int = 10;
     std::optional<std::string> typeAnnotation;
     if (match(TokenType::Colon)) {
-        if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
-            match(TokenType::Bool) || match(TokenType::Str)) {
-            typeAnnotation = tokens[current - 1].lexeme;
-        } else {
-            error(peek(), "Expected type name after ':'.");
-        }
+        typeAnnotation = parseTypeName();
     }
 
     consume(TokenType::Assign, "Expected '=' after variable name.");
@@ -409,14 +481,7 @@ std::unique_ptr<Statement> Parser::constStatement() {
     // Type annotation is required for const
     consume(TokenType::Colon, "Expected ':' and type annotation after constant name.");
 
-    std::string typeAnnotation;
-    if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
-        match(TokenType::Bool) || match(TokenType::Str)) {
-        typeAnnotation = tokens[current - 1].lexeme;
-    } else {
-        error(peek(), "Expected type name after ':'.");
-        throw std::runtime_error("Expected type name in const declaration.");
-    }
+    std::string typeAnnotation = parseTypeName();
 
     consume(TokenType::Assign, "Expected '=' after type annotation.");
     auto initializer = expression();
@@ -550,13 +615,7 @@ std::unique_ptr<Statement> Parser::functionStatement() {
 
             // Optional type annotation: func add(a: int, b: int)
             if (match(TokenType::Colon)) {
-                if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
-                    match(TokenType::Bool) || match(TokenType::Str)) {
-                    paramTypes.push_back(tokens[current - 1].lexeme);
-                } else {
-                    error(peek(), "Expected type name after ':'.");
-                    paramTypes.push_back("");
-                }
+                paramTypes.push_back(parseTypeName());
             } else {
                 paramTypes.push_back("");
             }
@@ -579,12 +638,7 @@ std::unique_ptr<Statement> Parser::functionStatement() {
     // Optional return type annotation: func add(...) -> int { ... }
     std::string returnType = "";
     if (match(TokenType::ReturnArrow)) {
-        if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
-            match(TokenType::Bool) || match(TokenType::Str)) {
-            returnType = tokens[current - 1].lexeme;
-        } else {
-            error(peek(), "Expected return type after '->'.");
-        }
+        returnType = parseTypeName();
     }
 
     // Abstract methods: func name(params); (no body)
@@ -810,14 +864,48 @@ std::unique_ptr<Statement> Parser::structStatement() {
     consume(TokenType::LBrace, "Expected '{' after struct name.");
 
     std::vector<std::string> fields;
+    std::vector<std::string> fieldTypes;
+    std::vector<std::unique_ptr<FunctionStmt>> methods;
+    bool modern = false;  // typed fields or methods
+
     while (!check(TokenType::RBrace) && !isAtEnd()) {
+        if (match(TokenType::Func)) {
+            auto method = functionStatement();
+            methods.push_back(std::unique_ptr<FunctionStmt>(
+                static_cast<FunctionStmt*>(method.release())));
+            modern = true;
+            continue;
+        }
+        match(TokenType::Let) || match(TokenType::Var);  // optional `let x: T;`
         consume(TokenType::Identifier, "Expected field name inside struct.");
         fields.push_back(tokens[current - 1].lexeme);
-        consume(TokenType::Semicolon, "Expected ';' after struct field.");
+        if (match(TokenType::Colon)) {
+            fieldTypes.push_back(parseTypeName());
+            modern = true;
+        } else {
+            fieldTypes.push_back("");
+        }
+        if (!match(TokenType::Comma)) {
+            if (!check(TokenType::RBrace)) {
+                consume(TokenType::Semicolon, "Expected ';' after struct field.");
+            }
+        }
     }
 
     consume(TokenType::RBrace, "Expected '}' to close struct.");
-    return std::make_unique<StructStmt>(name, std::move(fields));
+    auto stmt = std::make_unique<StructStmt>(name, fields);
+    stmt->fieldTypes = std::move(fieldTypes);
+    if (modern) {
+        // Equivalent data class for the interpreter: positional constructor,
+        // methods with `this`, and `Name(a: 1, b: 2)` printing.
+        auto cls = std::make_shared<ClassStmt>(name, fields, std::move(methods));
+        cls->isDataClass = true;
+        cls->fieldAccess.assign(cls->fields.size(), AccessModifier::Public);
+        cls->methodAccess.assign(cls->methods.size(), AccessModifier::Public);
+        for (auto& m : cls->methods) stmt->methods.push_back(m.get());
+        stmt->classForm = cls;
+    }
+    return stmt;
 }
 
 std::unique_ptr<Statement> Parser::classStatement() {
@@ -1007,11 +1095,18 @@ std::unique_ptr<Statement> Parser::extendStatement() {
 }
 
 std::unique_ptr<Statement> Parser::implStatement() {
-    consume(TokenType::Identifier, "Expected trait name after 'impl'.");
+    consume(TokenType::Identifier, "Expected trait or type name after 'impl'.");
     std::string traitName = tokens[current - 1].lexeme;
-    consume(TokenType::For, "Expected 'for' after trait name in impl.");
-    consume(TokenType::Identifier, "Expected class name after 'for' in impl.");
-    std::string className = tokens[current - 1].lexeme;
+    std::string className;
+    if (check(TokenType::LBrace)) {
+        // Inherent impl: impl Point { func ... }
+        className = traitName;
+        traitName = "";
+    } else {
+        consume(TokenType::For, "Expected 'for' after trait name in impl.");
+        consume(TokenType::Identifier, "Expected class name after 'for' in impl.");
+        className = tokens[current - 1].lexeme;
+    }
 
     consume(TokenType::LBrace, "Expected '{' after impl declaration.");
 
@@ -1338,14 +1433,7 @@ std::unique_ptr<Expression> Parser::cast() {
     auto expr = range();
 
     while (match(TokenType::As)) {
-        std::string targetType;
-        if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
-            match(TokenType::Bool) || match(TokenType::Str)) {
-            targetType = tokens[current - 1].lexeme;
-        } else {
-            error(peek(), "Expected type name after 'as'.");
-            throw std::runtime_error("Expected type name in cast expression.");
-        }
+        std::string targetType = parseTypeName();
         expr = std::make_unique<CastExpr>(std::move(expr), targetType);
     }
 

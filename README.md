@@ -76,6 +76,39 @@ for n in nums {
 // Defer, try/catch, ranges, destructuring, spread, pipes, and more
 ```
 
+## Native Compiler (`yenc`)
+
+The same code compiles to native machine code through LLVM, with static types
+inferred for you, so the syntax stays simple:
+
+```yen
+struct Vec2 {
+    x: float;
+    y: float;
+    func len() -> float { return sqrt(this.x * this.x + this.y * this.y); }
+}
+
+func max_of(a, b) { return a > b ? a : b; }   // generic: specialized per type
+
+let small: u8 = 200;                          // i8..i64, u8..u64, f32, f64
+print Vec2(3.0, 4.0).len();
+print max_of(3, 9);
+print max_of(2.5, 1.0);
+```
+
+```bash
+./yenc program.yen -O3 -o program    # or: ./yenc program.yen --run
+```
+
+- Static types with inference, sized integers, checked conversions
+- Generic functions specialized per argument type (like C++ templates)
+- Value-type structs with methods and traits, bounds-checked arrays
+- Rust-style panics with source lines; compile errors with line numbers
+- Performance close to C (see [Compiler Status](docs/COMPILER_STATUS.md)), C FFI both ways
+
+See the [Compiler Quick Start](docs/COMPILER_QUICKSTART.md) and the
+[Roadmap](docs/ROADMAP.md).
+
 ## Standard Library
 
 | Module | Examples |
@@ -96,12 +129,14 @@ for n in nums {
 - [Language Syntax](docs/SYNTAX.md)
 - [Standard Library](docs/STDLIB.md)
 - [Using Yen](docs/USING_YEN.md)
+- [Native Compiler](docs/COMPILER_QUICKSTART.md)
+- [Roadmap](docs/ROADMAP.md)
 
 ## Testing
 
 ```bash
-cd tests
-./run_tests.sh
+bash tests/run_tests.sh            # interpreter
+bash tests/run_compiler_tests.sh   # native compiler
 ```
 
 ## Contributing

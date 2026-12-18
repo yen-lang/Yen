@@ -1029,23 +1029,40 @@ Value Interpreter::evalExpr(const Expression* expr) {
             // List methods
             if (object.holds_alternative<std::vector<Value>>()) {
                 auto list = object.get<std::vector<Value>>();
+                // Mutating methods update the variable they were called on
+                // (`nums.push(4);`), and also return the list for chaining.
+                auto writeBack = [&]() {
+                    if (auto recv = dynamic_cast<const VariableExpr*>(getExpr->object.get())) {
+                        {
+                            if (environment && environment->values.count(recv->name)) {
+                                environment->values[recv->name] = Value(list);
+                            } else if (variables.count(recv->name)) {
+                                variables[recv->name] = Value(list);
+                            }
+                        }
+                    }
+                };
                 if (method == "length") return Value(static_cast<int>(list.size()));
                 if (method == "push") {
-                    list.push_back(primArgs[0]);
+                    for (auto& a : primArgs) list.push_back(a);
+                    writeBack();
                     return Value(list);
                 }
                 if (method == "pop") {
                     if (list.empty()) throw std::runtime_error("pop() on empty list.");
                     Value last = list.back();
                     list.pop_back();
+                    writeBack();
                     return last;
                 }
                 if (method == "reverse") {
                     std::reverse(list.begin(), list.end());
+                    writeBack();
                     return Value(list);
                 }
                 if (method == "sort") {
                     std::sort(list.begin(), list.end());
+                    writeBack();
                     return Value(list);
                 }
                 if (method == "contains") {
@@ -1436,9 +1453,21 @@ Value Interpreter::evalExpr(const Expression* expr) {
             if (callee.holds_alternative<const FunctionStmt*>()) {
                 targetFunc = callee.get<const FunctionStmt*>();
             }
-            if (targetFunc && targetFunc->parameters.size() > 0) {
-                std::vector<Value> reordered(targetFunc->parameters.size(), Value());
-                std::vector<bool> filled(targetFunc->parameters.size(), false);
+            // Data-class / typed-struct constructor without init: names are the fields.
+            std::vector<std::string> paramNames;
+            if (targetFunc) {
+                paramNames = targetFunc->parameters;
+            } else if (callee.holds_alternative<std::shared_ptr<ClassInstance>>()) {
+                const auto& inst = callee.get<std::shared_ptr<ClassInstance>>();
+                auto cIt = classes.find(inst->className);
+                if (cIt != classes.end() && cIt->second->isDataClass &&
+                    functions.find(inst->className + ".init") == functions.end()) {
+                    paramNames = cIt->second->fields;
+                }
+            }
+            if (!paramNames.empty()) {
+                std::vector<Value> reordered(paramNames.size(), Value());
+                std::vector<bool> filled(paramNames.size(), false);
                 // First pass: place positional args
                 size_t posIdx = 0;
                 for (size_t i = 0; i < callExpr->argumentNames.size(); ++i) {
@@ -1453,17 +1482,22 @@ Value Interpreter::evalExpr(const Expression* expr) {
                 // Second pass: place named args
                 for (size_t i = 0; i < callExpr->argumentNames.size(); ++i) {
                     if (!callExpr->argumentNames[i].empty()) {
-                        for (size_t p = 0; p < targetFunc->parameters.size(); ++p) {
-                            if (targetFunc->parameters[p] == callExpr->argumentNames[i]) {
+                        bool found = false;
+                        for (size_t p = 0; p < paramNames.size(); ++p) {
+                            if (paramNames[p] == callExpr->argumentNames[i]) {
                                 reordered[p] = arguments[i];
                                 filled[p] = true;
+                                found = true;
                                 break;
                             }
+                        }
+                        if (!found && !targetFunc) {
+                            throw std::runtime_error("Unknown field '" + callExpr->argumentNames[i] + "' in constructor.");
                         }
                     }
                 }
                 // Fill unfilled with defaults
-                for (size_t i = 0; i < reordered.size(); ++i) {
+                for (size_t i = 0; targetFunc && i < reordered.size(); ++i) {
                     if (!filled[i] && i < targetFunc->parameterDefaults.size() && targetFunc->parameterDefaults[i]) {
                         reordered[i] = evalExpr(targetFunc->parameterDefaults[i].get());
                         filled[i] = true;
@@ -2572,6 +2606,11 @@ void Interpreter::execute(const Statement* stmt) {
     }
     // ---- StructStmt ----
     else if (auto structStmt = dynamic_cast<const StructStmt*>(stmt)) {
+        if (structStmt->classForm) {
+            // Typed struct with methods: runs as a data class.
+            execute(structStmt->classForm.get());
+            return;
+        }
         structs[structStmt->name] = const_cast<StructStmt*>(structStmt);
     }
     // ---- ClassStmt ----
@@ -3321,6 +3360,13 @@ void Interpreter::execute(const Statement* stmt) {
     }
     // ---- ImplStmt ----
     else if (auto implStmt = dynamic_cast<const ImplStmt*>(stmt)) {
+        if (implStmt->traitName.empty()) {
+            // Inherent impl: impl Point { func ... }
+            for (const auto& method : implStmt->methods) {
+                functions[implStmt->className + "." + method->name] = method.get();
+            }
+            return;
+        }
         // Verify trait exists
         auto traitIt = traits.find(implStmt->traitName);
         if (traitIt == traits.end()) {

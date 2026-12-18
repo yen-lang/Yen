@@ -571,6 +571,14 @@ class StructStmt : public Statement {
 public:
     std::string name;
     std::vector<std::string> fields;
+    // Typed fields (`x: f64;`). Empty string = untyped (legacy dynamic struct).
+    std::vector<std::string> fieldTypes;
+    // Methods declared inside the struct body. Owned by `classForm`.
+    std::vector<FunctionStmt*> methods;
+    // For typed / method-bearing structs the parser also builds an equivalent
+    // data class so the interpreter can run them (positional constructor,
+    // methods, `Name(field: value)` printing). Null for legacy structs.
+    std::shared_ptr<Statement> classForm;
 
     StructStmt(std::string name, std::vector<std::string> fields)
         : name(std::move(name)), fields(std::move(fields)) {}

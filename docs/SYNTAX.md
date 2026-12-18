@@ -55,6 +55,18 @@ var flag: bool = true;
 var text: string = "Hello";
 ```
 
+### Sized Numbers
+
+```yen
+var a: i8 = -5;      // i8, i16, i32, i64 (int = i64)
+var b: u8 = 255;     // u8, u16, u32, u64
+var c: f32 = 1.5;    // f32, f64 (float = f64)
+var d = b as int;    // explicit conversion
+```
+
+Narrowing conversions require `as`. Integer literals adopt the type of the
+other operand (`b + 1` is a `u8`).
+
 ### Collections
 
 ```yen
@@ -223,6 +235,30 @@ struct Point {
 var p = Point { x: 10, y: 20 };
 print p.x;
 ```
+
+### Typed Structs with Methods
+
+```yen
+struct Vec2 {
+    x: float;
+    y: float;
+
+    func len() -> float { return sqrt(this.x * this.x + this.y * this.y); }
+    func scale(k: float) { this.x *= k; this.y *= k; }
+}
+
+impl Vec2 {
+    func zero() -> Vec2 { return Vec2(0.0, 0.0); }   // called as Vec2.zero()
+}
+
+var v = Vec2(3.0, 4.0);        // positional constructor
+let w = Vec2(x: 1.0, y: 2.0);  // named fields
+v.scale(2.0);
+print v;                       // Vec2(x: 6.0, y: 8.0)
+```
+
+Typed structs run in both the interpreter and the native compiler (`yenc`).
+A `func init(...)` method, if present, acts as the constructor.
 
 ### Classes
 

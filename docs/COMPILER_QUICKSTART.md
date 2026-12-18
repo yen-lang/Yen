@@ -1,363 +1,215 @@
-# YEN Compiler Quick Start Guide
+# YEN Native Compiler (`yenc`) Quick Start
 
-## Installation Verification
+`yenc` compiles YEN to native machine code through LLVM. The same source runs
+in the interpreter (`yen`) for quick iteration and compiles with `yenc` when
+you need C-level speed.
 
-Check that LLVM and yenc are installed:
+## Build
 
-```bash
-# Check LLVM version
-/usr/local/llvm-17/bin/llvm-config --version
-# Should output: 17.0.6
-
-# Check compiler exists
-ls -lh /opt/Yen/build/yenc
-# Should show: -rwxr-xr-x  35M  yenc
-```
-
-## Basic Usage
-
-### 1. Type Check Your Code
-
-Before compiling, verify types are correct:
+`yenc` is built automatically when CMake finds LLVM 17 (see
+[LLVM_SETUP.md](LLVM_SETUP.md)):
 
 ```bash
-cd /opt/Yen/build
-./yenc ../examples/test_simple.yen --type-check
-```
-
-**Output if successful:**
-```
-Type checking successful!
-```
-
-**Output if type error:**
-```
-Type error: Type mismatch in variable 'x': declared as int32 but initialized with string
-```
-
-### 2. Generate LLVM IR
-
-Compile YEN code to LLVM intermediate representation:
-
-```bash
-./yenc ../examples/test_simple.yen --emit-llvm
-```
-
-This creates `output.ll` with LLVM IR code.
-
-**View the generated IR:**
-```bash
-cat output.ll
-```
-
-### 3. Verbose Mode
-
-See all compilation stages:
-
-```bash
-./yenc ../examples/test_simple.yen --emit-llvm -v
-```
-
-**Output:**
-```
-YEN Compiler v0.1.0
-Input file: ../examples/test_simple.yen
-Output file: output.ll
-Optimization level: 2
-
-[1/4] Lexing...
-Generated 29 tokens
-
-[2/4] Parsing...
-Generated AST with 1 top-level statements
-
-[3/4] Type checking...
-Type checking passed
-
-[4/4] Generating code...
-Code generation successful
-Optimizing (level 2)...
-Emitting LLVM IR to output.ll...
-
-Compilation successful!
-```
-
-### 4. Optimization Levels
-
-Control optimization:
-
-```bash
-# No optimization
-./yenc test.yen --emit-llvm --opt=0
-
-# Default (level 2)
-./yenc test.yen --emit-llvm
-
-# Maximum optimization
-./yenc test.yen --emit-llvm --opt=3
-```
-
-## What You Can Compile
-
-### ✅ Supported Features
-
-**Basic Types:**
-- `int32`, `int64`, `float64`, `bool`
-
-**Variables:**
-```yen
-let x: int32 = 42;
-let pi: float64 = 3.14159;
-let flag: bool = true;
-```
-
-**Functions:**
-```yen
-func add(a: int32, b: int32) -> int32 {
-    return a + b;
-}
-```
-
-**Arithmetic:**
-```yen
-let sum: int32 = a + b;
-let product: int32 = x * y;
-let diff: int32 = a - b;
-let quotient: float64 = x / y;
-```
-
-**Control Flow:**
-```yen
-// If/else
-if (x > 10) {
-    return 1;
-} else {
-    return 0;
-}
-
-// While loops
-let i: int32 = 0;
-while (i < 10) {
-    // body
-}
-```
-
-### ❌ Not Yet Supported
-
-- Function calls (inter-function)
-- Print statements
-- String literals
-- Arrays
-- For loops
-- Structs/Classes
-- Break/continue
-- Native executable output
-
-## Example Workflow
-
-### Write YEN Code
-
-Create `myprogram.yen`:
-```yen
-func calculate() -> int32 {
-    let x: int32 = 10;
-    let y: int32 = 20;
-    let result: int32 = x + y;
-    return result;
-}
-```
-
-### Compile Step-by-Step
-
-```bash
-cd /opt/Yen/build
-
-# 1. Type check
-./yenc ../myprogram.yen --type-check
-# ✅ Type checking successful!
-
-# 2. Generate IR
-./yenc ../myprogram.yen --emit-llvm -v
-# ✅ Compilation successful!
-
-# 3. View output
-cat output.ll
-```
-
-### Expected LLVM IR
-
-```llvm
-define i32 @calculate() {
-entry:
-  %x = alloca i32, align 4
-  store i32 10, ptr %x, align 4
-  %y = alloca i32, align 4
-  store i32 20, ptr %y, align 4
-  %result = alloca i32, align 4
-  %x1 = load i32, ptr %x, align 4
-  %y2 = load i32, ptr %y, align 4
-  %addtmp = add i32 %x1, %y2
-  store i32 %addtmp, ptr %result, align 4
-  %result3 = load i32, ptr %result, align 4
-  ret i32 %result3
-}
-```
-
-## Common Errors
-
-### 1. Type Mismatch
-
-**Error:**
-```
-Type error: Type mismatch in variable 'x': declared as int32 but initialized with string
-```
-
-**Fix:**
-```yen
-// Wrong:
-let x: int32 = "hello";
-
-// Right:
-let x: int32 = 42;
-```
-
-### 2. Undefined Variable
-
-**Error:**
-```
-Codegen error: Undefined variable: result
-```
-
-**Fix:**
-Ensure variable is declared before use:
-```yen
-let result: int32 = 0;
-return result;
-```
-
-### 3. Function Call Not Implemented
-
-**Error:**
-```
-Codegen error: Call expression codegen not yet implemented
-```
-
-**Workaround:**
-Avoid calling functions for now. Inline the code instead:
-```yen
-// Instead of:
-let result: int32 = add(10, 20);
-
-// Use:
-let a: int32 = 10;
-let b: int32 = 20;
-let result: int32 = a + b;
-```
-
-### 4. Print Not Working
-
-**Error:**
-```
-Codegen error: Failed to generate code for print statement
-```
-
-**Workaround:**
-Remove print statements for now:
-```yen
-// Instead of:
-print result;
-
-// Just:
-return result;
-```
-
-## Testing Your Installation
-
-Run the test examples:
-
-```bash
-cd /opt/Yen/build
-
-# Test 1: Simple function
-./yenc ../examples/test_simple.yen --emit-llvm
-cat output.ll  # Should show LLVM IR
-
-# Test 2: Type checking
-./yenc ../examples/test_main.yen --type-check
-# Should output: Type checking successful!
-
-# Test 3: Verbose compilation
-./yenc ../examples/working_examples.yen --emit-llvm -v
-# Should show all 4 compilation stages
-```
-
-## Next Steps
-
-1. **Read the full status**: See `LLVM_COMPILER_STATUS.md` for complete feature list
-2. **Try examples**: Check `examples/working_examples.yen` for code that works
-3. **Learn type system**: Read `TYPE_ANNOTATIONS.md` for type annotation syntax
-4. **Run type tests**: Execute `tests/run_type_tests.sh` to verify type checker
-
-## File Locations
-
-```
-/opt/Yen/
-├── build/
-│   ├── yen          # Interpreter (8.5MB)
-│   └── yenc         # Compiler (35MB)
-├── examples/
-│   ├── test_simple.yen
-│   ├── test_main.yen
-│   ├── working_examples.yen
-│   └── not_yet_working.yen
-├── LLVM_COMPILER_STATUS.md
-├── TYPE_ANNOTATIONS.md
-└── TYPE_CHECKER_DEMO.md
-```
-
-## Troubleshooting
-
-### LLVM Not Found
-
-If CMake can't find LLVM:
-```bash
-# Check LLVM location
-ls /usr/local/llvm-17/
-
-# Reconfigure CMake
-cd /opt/Yen/build
+mkdir -p build && cd build
 cmake ..
+make            # builds yen and yenc
 ```
 
-### Build Errors
+`yenc` links executables with the system C compiler (`cc`). Set `YENC_CC` to
+use another one.
 
-If compilation fails:
+## First program
+
+```yen
+// hello.yen
+func fib(n: int) -> int {
+    if (n < 2) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+let name = "YEN";
+print "Hello from ${name}!";
+print fib(30);
+```
+
 ```bash
-# Clean and rebuild
-cd /opt/Yen/build
-make clean
-cmake ..
-make -j4
+./yenc hello.yen -o hello && ./hello
+./yenc hello.yen --run          # compile and run in one step
 ```
 
-### Can't Run yenc
+## Options
 
-If executable not found:
+| Option | Meaning |
+|--------|---------|
+| `-o <file>` | Output file (default `a.out`) |
+| `--run [args...]` | Compile to a temporary file and run it |
+| `-O0` … `-O3` | Optimization level (default `-O2`); `--opt=N` also works |
+| `--native` | Tune for the host CPU (like `-march=native`) |
+| `-c` | Emit an object file (`.o`) for linking with C/C++ |
+| `--emit-llvm` | Emit LLVM IR (`.ll`) |
+| `--type-check` | Check the program (types, mutability, names) without emitting code |
+| `-l<lib>`, `-L<dir>` | Extra linker flags |
+| `-v` | Verbose output |
+
+## The type system in one page
+
+YEN keeps its simple, annotation-light syntax. `yenc` infers a concrete machine
+type for every value and checks the program before it runs.
+
+```yen
+let count = 10;          // int (64-bit)
+let ratio = 0.5;         // float (64-bit)
+let tag = "a";           // string
+let ok = true;           // bool
+let xs = [1, 2, 3];      // [int]
+
+let small: u8 = 200;     // sized integers: i8 i16 i32 i64 u8 u16 u32 u64
+let f: f32 = 1.5;        // f32 / f64 (float = f64)
+let empty: [string] = [];
+```
+
+Rules:
+
+- `let` bindings are immutable; `var` bindings are mutable. Reassigning a `let`
+  is a compile error.
+- Implicit conversions only widen (`i32 -> i64`, `int -> float`, `f32 -> f64`).
+  Narrowing needs `as`: `big as i32`, `3.9 as int`, `300 as u8` (wraps, like Rust).
+- Integer literals take the type of the other operand: with `x: u8`, `x + 1` is a
+  `u8`. A literal that doesn't fit its type is an error: `let b: u8 = 256;`.
+- `int / int` is integer division. Dividing by zero panics.
+
+### Generic functions
+
+A function without parameter annotations is generic. Each distinct set of
+argument types gets its own specialized native function, like a C++ template:
+
+```yen
+func max_of(a, b) { return a > b ? a : b; }
+
+print max_of(3, 9);             // int version
+print max_of(2.5, -1.0);        // float version
+print max_of("apple", "pear");  // string version
+```
+
+Return types are inferred, including for recursive functions. Annotate
+(`-> int`) when you want a fixed signature or the inference can't decide.
+
+### Structs (value types) with methods
+
+```yen
+struct Vec2 {
+    x: float;
+    y: float;
+
+    func len() -> float { return sqrt(this.x * this.x + this.y * this.y); }
+    func scale(k: float) { this.x *= k; this.y *= k; }
+}
+
+impl Vec2 {                            // more methods, Rust style
+    func zero() -> Vec2 { return Vec2(0.0, 0.0); }   // static: Vec2.zero()
+}
+
+var v = Vec2(3.0, 4.0);                // positional constructor
+let w = Vec2(x: 1.0, y: 2.0);          // or named fields
+v.scale(2.0);
+print v;                               // Vec2(x: 6.0, y: 8.0)
+print v.len();
+```
+
+- Struct fields need types for native compilation.
+- If a struct defines `func init(...)`, `Name(args)` calls it.
+- Structs are laid out like C structs and copied by value. Methods receive
+  `this` by reference, so they can modify the receiver.
+- `impl Trait for Struct { ... }` checks required trait methods and pulls in
+  trait default methods.
+
+### Arrays
+
+`[T]` is a growable, bounds-checked array:
+
+```yen
+var nums = [5, 3, 8];
+nums.push(1);
+nums.sort();
+print nums;            // [1, 3, 5, 8]
+print len(nums);       // 4
+print nums[10];        // panic: index out of bounds: the len is 4 but the index is 10
+```
+
+Methods: `push`, `pop`, `len`/`length`, `is_empty`, `first`, `last`,
+`contains`, `sort` (int/float/string), `reverse`, `join` (string arrays),
+`slice(a, b)`, `copy`. `x in arr` tests membership and `arr[a:b]` slices.
+
+### Strings
+
+Immutable UTF-8 byte strings: `+` concatenation (other types are converted
+automatically), `${...}` interpolation, comparisons, `s[i]`, `s[a:b]`, and the
+methods `len`, `upper`, `lower`, `trim`, `contains`, `starts_with`,
+`ends_with`, `find`, `replace`, `split`, `chars`, `repeat`, `to_int`,
+`to_float`.
+
+### Control flow
+
+`if`/`else`, `while`, `do { } while`, `loop`, `for x in array`,
+`for i in 0..n`, `for i in 0..=n`, `for i in range(a, b, step)`,
+`repeat n as i { }`, `break`/`continue`, `match` (literals, ranges, `|`,
+bindings, `when` guards, `_`), `switch`, ternary `?:`, `defer`
+(runs when the enclosing block exits, including on `return`/`break`), and
+`assert(cond, "msg")`.
+
+### Panics
+
+Runtime errors stop the program with a message, the source line and exit code
+101, like Rust: index out of bounds, division by zero, failed `assert`, `pop()`
+on an empty array, invalid string-to-number conversion, `panic("msg")` and
+`throw`.
+
+## Interoperating with C
+
+Call C functions through `extern "C"`:
+
+```yen
+extern "C" {
+    func puts(s: *const char) -> i32;
+    func abs(x: i32) -> i32;
+}
+puts("hello from libc");
+```
+
+Expose YEN functions to C with `export` (all parameters must be annotated) and
+build an object file:
+
+```yen
+// mathlib.yen
+export func dot3(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    return ax * bx + ay * by + az * bz;
+}
+```
+
 ```bash
-# Use absolute path
-/opt/Yen/build/yenc --help
-
-# Or add to PATH
-export PATH="/opt/Yen/build:$PATH"
-yenc --help
+yenc mathlib.yen -c -o mathlib.o
+cc main.c mathlib.o -o app        # main.c declares: double dot3(double, ...);
 ```
 
-## Getting Help
+A file with no top-level statements compiles to a library object with no
+`main`.
 
-- Check `LLVM_COMPILER_STATUS.md` for feature status
-- Check `examples/not_yet_working.yen` for known limitations
-- Check `TYPE_CHECKER_DEMO.md` for type system examples
+## Modules
 
----
+`import "lib/geometry.yen";` pulls the module's declarations (functions,
+structs, impls, enums) into the program. Paths are resolved relative to the
+importing file, then to the working directory.
 
-**Happy compiling! 🚀**
+## Not supported by `yenc` yet
+
+These features still need the interpreter. `yenc` reports a clear error when
+it meets them:
+
+- `class` (use `struct` + methods), inheritance
+- lambdas/closures and functions as values
+- maps/dictionaries, `None`/`Option`/`Result`
+- `try`/`catch` (errors panic), `go`
+- enums with data
+- most of the interpreter's runtime modules (`net`, `os`, `regex`, `json`, ...)
+
+See [ROADMAP.md](ROADMAP.md) for the plan.

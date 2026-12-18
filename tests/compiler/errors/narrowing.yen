@@ -1,0 +1,2 @@
+let big: i64 = 1;
+let small: i32 = big;
