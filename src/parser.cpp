@@ -132,12 +132,43 @@ bool Parser::isTypeStart() {
            check(TokenType::Bool) || check(TokenType::Str) || check(TokenType::LBracket);
 }
 
+void Parser::consumeTypeClose() {
+    if (pendingGreater > 0) { pendingGreater--; return; }
+    if (match(TokenType::Greater)) return;
+    if (match(TokenType::RightShift)) { pendingGreater++; return; }
+    error(peek(), "Expected '>' to close generic type.");
+    throw std::runtime_error("Expected '>'.");
+}
+
 std::string Parser::parseTypeName() {
     // Array type: [T]
     if (match(TokenType::LBracket)) {
         std::string inner = parseTypeName();
         consume(TokenType::RBracket, "Expected ']' after array element type.");
         return "[" + inner + "]";
+    }
+    // Map type: {K: V}
+    if (match(TokenType::LBrace)) {
+        std::string key = parseTypeName();
+        consume(TokenType::Colon, "Expected ':' in map type.");
+        std::string value = parseTypeName();
+        consume(TokenType::RBrace, "Expected '}' after map type.");
+        return "{" + key + ": " + value + "}";
+    }
+    // Option<T>, Result<T, E>
+    if (match(TokenType::Option)) {
+        consume(TokenType::Less, "Expected '<' after Option.");
+        std::string inner = parseTypeName();
+        consumeTypeClose();
+        return "Option<" + inner + ">";
+    }
+    if (match(TokenType::Result)) {
+        consume(TokenType::Less, "Expected '<' after Result.");
+        std::string ok = parseTypeName();
+        consume(TokenType::Comma, "Expected ',' in Result<T, E>.");
+        std::string err = parseTypeName();
+        consumeTypeClose();
+        return "Result<" + ok + ", " + err + ">";
     }
     if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
         match(TokenType::Bool) || match(TokenType::Str)) {
@@ -781,27 +812,32 @@ std::unique_ptr<Statement> Parser::enumStatement() {
 
     std::vector<std::string> values;
     std::vector<std::vector<std::string>> variantParams;
+    std::vector<std::vector<std::string>> variantParamTypes;
     do {
         consume(TokenType::Identifier, "Expected identifier inside enum.");
         values.push_back(tokens[current - 1].lexeme);
 
         // Check for associated data: Variant(param1, param2)
         std::vector<std::string> params;
+        std::vector<std::string> paramTypes;
         if (match(TokenType::LParen)) {
             if (!check(TokenType::RParen)) {
                 do {
                     consume(TokenType::Identifier, "Expected parameter name in enum variant.");
                     params.push_back(tokens[current - 1].lexeme);
+                    paramTypes.push_back(match(TokenType::Colon) ? parseTypeName() : "");
                 } while (match(TokenType::Comma));
             }
             consume(TokenType::RParen, "Expected ')' after enum variant parameters.");
         }
         variantParams.push_back(std::move(params));
-    } while (match(TokenType::Comma));
+        variantParamTypes.push_back(std::move(paramTypes));
+    } while (match(TokenType::Comma) && !check(TokenType::RBrace));
 
     consume(TokenType::RBrace, "Expected '}' after enum values.");
     auto stmt = std::make_unique<EnumStmt>(enumName, values);
     stmt->variantParams = std::move(variantParams);
+    stmt->variantParamTypes = std::move(variantParamTypes);
     return stmt;
 }
 
@@ -1532,6 +1568,15 @@ std::unique_ptr<Expression> Parser::primary() {
         current--;
     }
 
+    // Zero-argument lambda: || expr  or  || { ... }  ('||' is lexed as one token)
+    if (match(TokenType::OrOr)) {
+        if (match(TokenType::LBrace)) {
+            auto block = blockStatement();
+            return std::make_unique<LambdaExpr>(std::vector<std::string>{}, std::move(block));
+        }
+        return std::make_unique<LambdaExpr>(std::vector<std::string>{}, expression());
+    }
+
     // Lambda expression: |a, b| a + b  or  |a, b = 10| a + b
     if (match(TokenType::Pipe)) {
         std::vector<std::string> params;
@@ -1595,6 +1640,11 @@ std::unique_ptr<Expression> Parser::primary() {
 
     // None literal (null value)
     if (match(TokenType::None)) return std::make_unique<LiteralExpr>(Value());
+    // Some(x), Ok(x), Err(e): constructors of Option / Result
+    if (match(TokenType::Some) || match(TokenType::Ok) || match(TokenType::Err)) {
+        std::string ctor = tokens[current - 1].lexeme;
+        return finishAccessAndCall(std::make_unique<VariableExpr>(ctor));
+    }
 
     // String literals (with interpolation check)
     if (match(TokenType::String)) {
@@ -1816,6 +1866,13 @@ std::unique_ptr<Expression> Parser::finishAccessAndCall(std::unique_ptr<Expressi
             for (const auto& n : argNames) if (!n.empty()) { hasNamed = true; break; }
             if (hasNamed) callNode->argumentNames = std::move(argNames);
             expr = std::move(callNode);
+        } else if (check(TokenType::Question) &&
+                   (checkNext(TokenType::Semicolon) || checkNext(TokenType::RParen) ||
+                    checkNext(TokenType::Comma) || checkNext(TokenType::RBracket) ||
+                    checkNext(TokenType::RBrace) || checkNext(TokenType::Dot))) {
+            // Error propagation: expr?
+            advance();
+            expr = std::make_unique<TryExpr>(std::move(expr));
         } else if (match(TokenType::LBracket)) {
             // Check for slice syntax: [start:end], [:end], [start:], [:]
             if (check(TokenType::Colon)) {
@@ -1952,9 +2009,38 @@ std::unique_ptr<Pattern> Parser::primaryPattern() {
         return std::make_unique<TuplePattern>(std::move(patterns));
     }
 
+    // Option / Result variants
+    if (match(TokenType::None)) {
+        return std::make_unique<VariantPattern>("", "None");
+    }
+    if (match(TokenType::Some) || match(TokenType::Ok) || match(TokenType::Err)) {
+        std::string variant = previous().lexeme;
+        std::vector<std::unique_ptr<Pattern>> args;
+        consume(TokenType::LParen, "Expected '(' after " + variant + " in pattern.");
+        args.push_back(pattern());
+        consume(TokenType::RParen, "Expected ')' after pattern.");
+        return std::make_unique<VariantPattern>("", variant, std::move(args));
+    }
+
     // Struct pattern or variable binding: Name or Name { field1, field2 }
     if (match(TokenType::Identifier)) {
         std::string name = previous().lexeme;
+
+        // Enum variant pattern: Enum.Variant or Enum.Variant(p1, p2)
+        if (match(TokenType::Dot)) {
+            consume(TokenType::Identifier, "Expected variant name after '.' in pattern.");
+            std::string variant = previous().lexeme;
+            std::vector<std::unique_ptr<Pattern>> args;
+            if (match(TokenType::LParen)) {
+                if (!check(TokenType::RParen)) {
+                    do {
+                        args.push_back(pattern());
+                    } while (match(TokenType::Comma));
+                }
+                consume(TokenType::RParen, "Expected ')' after variant pattern.");
+            }
+            return std::make_unique<VariantPattern>(name, variant, std::move(args));
+        }
 
         // Check for struct pattern: Name { fields }
         if (match(TokenType::LBrace)) {

@@ -305,6 +305,188 @@ char* yen_str_join(YenArray* parts, const char* sep) {
     return r;
 }
 
+/* ----------------------------------------------------------- sort_by */
+
+/* Stable merge sort of `a` (element size esz) by a parallel keys array.
+   kind: 0 = int64 keys, 1 = double keys, 2 = string keys. Sorts in place. */
+static int yen_key_less(const char* k, int64_t i, int64_t j, int kind) {
+    if (kind == 0) return ((const int64_t*)k)[i] < ((const int64_t*)k)[j];
+    if (kind == 1) return ((const double*)k)[i] < ((const double*)k)[j];
+    return strcmp(((char* const*)k)[i], ((char* const*)k)[j]) < 0;
+}
+
+void yen_sort_by_keys(YenArray* a, int64_t esz, YenArray* keys, int64_t kind) {
+    int64_t n = a->len;
+    if (n < 2) return;
+    int64_t* idx = (int64_t*)yen_xmalloc((size_t)n * 8);
+    int64_t* tmp = (int64_t*)yen_xmalloc((size_t)n * 8);
+    for (int64_t i = 0; i < n; i++) idx[i] = i;
+    for (int64_t width = 1; width < n; width *= 2) {
+        for (int64_t lo = 0; lo < n; lo += 2 * width) {
+            int64_t mid = lo + width < n ? lo + width : n;
+            int64_t hi = lo + 2 * width < n ? lo + 2 * width : n;
+            int64_t i = lo, j = mid, k = lo;
+            while (i < mid && j < hi)
+                tmp[k++] = yen_key_less(keys->data, idx[j], idx[i], (int)kind) ? idx[j++] : idx[i++];
+            while (i < mid) tmp[k++] = idx[i++];
+            while (j < hi) tmp[k++] = idx[j++];
+        }
+        int64_t* t = idx; idx = tmp; tmp = t;
+    }
+    char* sorted = (char*)yen_xmalloc((size_t)(n * esz));
+    for (int64_t i = 0; i < n; i++) memcpy(sorted + i * esz, a->data + idx[i] * esz, (size_t)esz);
+    free(a->data);
+    a->data = sorted;
+    a->cap = n;
+    free(idx);
+    free(tmp);
+}
+
+YenArray* yen_array_concat(YenArray* a, YenArray* b, int64_t esz) {
+    YenArray* r = yen_array_new(esz, a->len + b->len);
+    memcpy(r->data, a->data, (size_t)(a->len * esz));
+    memcpy(r->data + a->len * esz, b->data, (size_t)(b->len * esz));
+    r->len = a->len + b->len;
+    return r;
+}
+
+/* ---------------------------------------------------------------- maps */
+
+/* String-keyed hash map with insertion-ordered entries. Values are stored
+   inline (vsize bytes each). Removed entries become tombstones and are
+   compacted on the next rehash. */
+typedef struct {
+    char** keys;
+    char* vals;
+    int8_t* live;
+    int64_t count;    /* entries used (live + dead) */
+    int64_t cap;      /* entry capacity */
+    int64_t size;     /* live entries */
+    int64_t* index;   /* open addressing: entry+1, 0 = empty, -1 = deleted */
+    int64_t icap;
+    int64_t vsize;
+} YenMap;
+
+static uint64_t yen_hash(const char* s) {
+    uint64_t h = 1469598103934665603ULL;
+    while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
+    return h;
+}
+
+YenMap* yen_map_new(int64_t vsize) {
+    YenMap* m = (YenMap*)yen_xmalloc(sizeof(YenMap));
+    m->cap = 8;
+    m->keys = (char**)yen_xmalloc(sizeof(char*) * 8);
+    m->vals = (char*)yen_xmalloc((size_t)(vsize * 8));
+    m->live = (int8_t*)yen_xmalloc(8);
+    m->count = m->size = 0;
+    m->icap = 16;
+    m->index = (int64_t*)calloc(16, sizeof(int64_t));
+    m->vsize = vsize;
+    return m;
+}
+
+static int64_t yen_map_find(YenMap* m, const char* k) {  /* returns index slot */
+    uint64_t mask = (uint64_t)m->icap - 1, i = yen_hash(k) & mask;
+    int64_t firstDeleted = -1;
+    for (;;) {
+        int64_t e = m->index[i];
+        if (e == 0) return firstDeleted >= 0 ? firstDeleted : (int64_t)i;
+        if (e == -1) { if (firstDeleted < 0) firstDeleted = (int64_t)i; }
+        else if (strcmp(m->keys[e - 1], k) == 0) return (int64_t)i;
+        i = (i + 1) & mask;
+    }
+}
+
+static void yen_map_rehash(YenMap* m) {
+    /* compact live entries, then rebuild the index */
+    int64_t w = 0;
+    for (int64_t r = 0; r < m->count; r++) {
+        if (!m->live[r]) continue;
+        m->keys[w] = m->keys[r];
+        memmove(m->vals + w * m->vsize, m->vals + r * m->vsize, (size_t)m->vsize);
+        m->live[w] = 1;
+        w++;
+    }
+    m->count = w;
+    while (m->icap < (w + 1) * 3) m->icap *= 2;
+    free(m->index);
+    m->index = (int64_t*)calloc((size_t)m->icap, sizeof(int64_t));
+    uint64_t mask = (uint64_t)m->icap - 1;
+    for (int64_t e = 0; e < w; e++) {
+        uint64_t i = yen_hash(m->keys[e]) & mask;
+        while (m->index[i]) i = (i + 1) & mask;
+        m->index[i] = e + 1;
+    }
+}
+
+void* yen_map_get(YenMap* m, const char* k) {
+    int64_t e = m->index[yen_map_find(m, k)];
+    return e > 0 ? m->vals + (e - 1) * m->vsize : NULL;
+}
+
+void* yen_map_get_or_panic(YenMap* m, const char* k, int64_t line) {
+    void* p = yen_map_get(m, k);
+    if (!p) {
+        char buf[300];
+        snprintf(buf, sizeof buf, "key not found: \"%.250s\"", k);
+        yen_panic(buf, line);
+    }
+    return p;
+}
+
+/* Returns the value slot for k, inserting a zeroed one if missing. */
+void* yen_map_put_slot(YenMap* m, const char* k) {
+    int64_t slot = yen_map_find(m, k);
+    int64_t e = m->index[slot];
+    if (e > 0) return m->vals + (e - 1) * m->vsize;
+    if (m->count == m->cap) {
+        m->cap *= 2;
+        m->keys = (char**)realloc(m->keys, sizeof(char*) * (size_t)m->cap);
+        m->vals = (char*)realloc(m->vals, (size_t)(m->vsize * m->cap));
+        m->live = (int8_t*)realloc(m->live, (size_t)m->cap);
+        if (!m->keys || !m->vals || !m->live) yen_panic("out of memory", 0);
+    }
+    int64_t n = m->count++;
+    m->keys[n] = yen_strndup(k, strlen(k));
+    memset(m->vals + n * m->vsize, 0, (size_t)m->vsize);
+    m->live[n] = 1;
+    m->index[slot] = n + 1;
+    m->size++;
+    void* result = m->vals + n * m->vsize;
+    if (m->count * 2 >= m->icap) {
+        yen_map_rehash(m);
+        return yen_map_get(m, k);
+    }
+    return result;
+}
+
+int8_t yen_map_remove(YenMap* m, const char* k) {
+    int64_t slot = yen_map_find(m, k);
+    int64_t e = m->index[slot];
+    if (e <= 0) return 0;
+    m->live[e - 1] = 0;
+    m->index[slot] = -1;
+    m->size--;
+    return 1;
+}
+
+int64_t yen_map_len(YenMap* m) { return m->size; }
+
+YenArray* yen_map_keys(YenMap* m) {
+    YenArray* r = yen_array_new(sizeof(char*), m->size);
+    for (int64_t e = 0; e < m->count; e++)
+        if (m->live[e]) *(char**)yen_array_push_slot(r, sizeof(char*)) = m->keys[e];
+    return r;
+}
+
+YenArray* yen_map_values(YenMap* m) {
+    YenArray* r = yen_array_new(m->vsize, m->size);
+    for (int64_t e = 0; e < m->count; e++)
+        if (m->live[e]) memcpy(yen_array_push_slot(r, m->vsize), m->vals + e * m->vsize, (size_t)m->vsize);
+    return r;
+}
+
 /* ------------------------------------------------------------- misc / io */
 
 void yen_print(const char* s) { fputs(s, stdout); fputc('\n', stdout); }

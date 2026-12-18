@@ -16,17 +16,25 @@ that work; the interpreter stays the fast path for scripting.
 - Real optimization pipeline (`-O1`…`-O3`, `--native`), C FFI in both directions
 - Compiler test suite (`tests/run_compiler_tests.sh`)
 
-## Phase 2: expressiveness
+## Phase 2: expressiveness (done)
 
-- **Closures**: lambdas compiled to a function pointer plus an environment,
-  so `list.map(|x| x * 2)` works natively
-- **`Option<T>` / `Result<T, E>`** with `?` propagation, replacing exceptions in
-  compiled code (`try`/`catch` lowered onto `Result`)
-- **Enums with data** (tagged unions) and exhaustive `match`
-- **Maps** (`{string: int}`) as a generic hash map
-- **Explicit generics** where inference isn't enough: `func first<T>(xs: [T]) -> T`
-- **Trait bounds and dynamic dispatch**: `func show(x: impl Display)` statically,
-  `dyn Display` through vtables
+- **Closures**: lambdas capture by value, are specialized per argument types
+  and inlined; named functions are values too
+- **`Option<T>` / `Result<T, E>`** with `?` propagation, `??` and `unwrap`
+  family, in both the compiler and the interpreter
+- **Enums with data** (tagged unions), nested patterns, guards, struct
+  patterns, and exhaustiveness checking
+- **Maps** `{string: V}` with insertion-ordered iteration
+- Higher-order array methods (`map`, `filter`, `reduce`, `find`, `sort_by`, ...)
+
+## Phase 2b: remaining expressiveness
+
+- **Explicit generics** where inference isn't enough: `func first<T>(xs: [T]) -> T`,
+  generic structs `struct Pair<A, B>`
+- **Trait bounds and dynamic dispatch**: `impl Display` statically, `dyn Display`
+  through vtables
+- **Tuples** (`zip`, `enumerate`, multiple return values) and destructuring
+- Lower `try`/`catch` onto `Result` so existing interpreter code compiles
 
 ## Phase 3: memory safety without a GC
 

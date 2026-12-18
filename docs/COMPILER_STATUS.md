@@ -34,7 +34,12 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Growable bounds-checked arrays, strings, interpolation, slicing
 - `if`/`while`/`do-while`/`loop`/`for`/`repeat`/`match`/`switch`/ternary,
   `break`/`continue`, block-scoped `defer`, `assert`
-- Simple enums (`Color.Red`)
+- Closures (capture by value) and functions as values, specialized and inlined;
+  `map`/`filter`/`reduce`/`find`/`any`/`all`/`count`/`sort_by`/`flat_map`
+- `Option<T>` and `Result<T, E>` with `?`, `??`, `unwrap`, `expect`, `unwrap_or`
+- Enums with data (tagged unions), nested patterns, guards, struct patterns,
+  and exhaustiveness checking for enums, `Option`, `Result` and `bool`
+- String-keyed maps `{string: V}` (insertion ordered)
 - `extern "C"` calls, `export` functions, library objects (`-c`), LLVM IR output
 - `import` of other `.yen` files
 - Panics with source lines (exit code 101)
@@ -52,13 +57,20 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
   in the tests. The interpreter returns a float.
 - Enum values print as `Color.Green` in `yenc` and as their index in the
   interpreter.
+- `None` prints as `None` in `yenc` and as `null` in the interpreter.
+- Maps iterate in insertion order in `yenc`; the interpreter's order is unspecified.
+- The function form `find(xs, f)` returns an `Option` in `yenc` but the bare
+  item (or null) in the interpreter. The method form `xs.find(f)` returns an
+  `Option` in both.
+- A `match` that matches nothing panics in `yenc` and raises a runtime error in
+  the interpreter. Non-exhaustive matches on enums/Option/Result don't compile.
 - Strings created at runtime are not freed yet (see the roadmap). Long-running
   programs that build many strings in a loop will grow in memory.
 
 ## Not supported yet
 
-`class`, lambdas/closures, maps, `Option`/`Result`, `try`/`catch`, `go`, enums
-with data, and most interpreter-only modules. `yenc` stops with an explicit
+`class`, `try`/`catch`, `go`, tuples, spread, destructuring, mixed-type maps,
+and most interpreter-only modules. `yenc` stops with an explicit
 error naming the feature. See [ROADMAP.md](ROADMAP.md).
 
 ## Testing

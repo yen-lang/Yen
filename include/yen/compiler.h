@@ -51,6 +51,10 @@ private:
     std::unordered_map<std::string, const FunctionStmt*> functions;
     std::unordered_map<std::string, StructStmt*> structs;
     std::unordered_map<std::string, ClassStmt*> classes;
+    // "Enum.Variant" -> parameter names, for printing and pattern matching
+    std::unordered_map<std::string, std::vector<std::string>> variantParams;
+    Value makeVariant(const std::string& tag, const Value& payload);
+    std::string variantTag(const Value& v);
     std::unordered_set<std::string> immutableVars;
     std::unordered_set<std::string> importedFiles;  // Track imported files to prevent cycles
     std::shared_ptr<Environment> environment = std::make_shared<Environment>();

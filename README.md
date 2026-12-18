@@ -102,7 +102,8 @@ print max_of(2.5, 1.0);
 
 - Static types with inference, sized integers, checked conversions
 - Generic functions specialized per argument type (like C++ templates)
-- Value-type structs with methods and traits, bounds-checked arrays
+- Value-type structs with methods and traits, bounds-checked arrays and maps
+- Zero-cost closures, `Option`/`Result` with `?`, enums with data, exhaustive `match`
 - Rust-style panics with source lines; compile errors with line numbers
 - Performance close to C (see [Compiler Status](docs/COMPILER_STATUS.md)), C FFI both ways
 

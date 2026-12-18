@@ -14,6 +14,21 @@
 // ============================================================================
 // Helper: Convert any Value to a string representation
 // ============================================================================
+// Option / Result values are ClassInstances named Some / Ok / Err with the
+// payload in field "0"; None is null.
+Value Interpreter::makeVariant(const std::string& tag, const Value& payload) {
+    auto inst = std::make_shared<ClassInstance>();
+    inst->className = tag;
+    inst->fields["0"] = payload;
+    return Value(inst);
+}
+
+std::string Interpreter::variantTag(const Value& v) {
+    if (!v.holds_alternative<std::shared_ptr<ClassInstance>>()) return "";
+    const auto& cn = v.get<std::shared_ptr<ClassInstance>>()->className;
+    return (cn == "Some" || cn == "Ok" || cn == "Err") ? cn : "";
+}
+
 std::string Interpreter::valueToString(const Value& val) {
     return std::visit(overloaded {
         [](std::monostate) -> std::string { return "null"; },
@@ -68,6 +83,19 @@ std::string Interpreter::valueToString(const Value& val) {
             return result;
         },
         [this](const std::shared_ptr<ClassInstance>& v) -> std::string {
+            // Option / Result values and enum variants with data
+            if (v->className == "Some" || v->className == "Ok" || v->className == "Err") {
+                return v->className + "(" + valueToString(v->fields["0"]) + ")";
+            }
+            auto vpIt = variantParams.find(v->className);
+            if (vpIt != variantParams.end()) {
+                std::string r = v->className + "(";
+                for (size_t i = 0; i < vpIt->second.size(); ++i) {
+                    if (i > 0) r += ", ";
+                    r += valueToString(v->fields[vpIt->second[i]]);
+                }
+                return r + ")";
+            }
             // Check for toString() method
             auto toStrIt = functions.find(v->className + ".toString");
             if (toStrIt != functions.end()) {
@@ -240,7 +268,12 @@ Value Interpreter::evalExpr(const Expression* expr) {
 
     // ---- LambdaExpr (expression or block body) ----
     if (auto lambdaExpr = dynamic_cast<const LambdaExpr*>(expr)) {
+        // Snapshot of visible variables; function parameters/locals in the
+        // current environment take precedence (same order as variable lookup).
         auto captured = std::make_shared<std::unordered_map<std::string, Value>>(variables);
+        if (environment) {
+            for (const auto& [name, value] : environment->values) (*captured)[name] = value;
+        }
         LambdaValue lambda = lambdaExpr->blockBody
             ? LambdaValue(lambdaExpr->parameters, nullptr, lambdaExpr->blockBody.get(), captured)
             : LambdaValue(lambdaExpr->parameters, lambdaExpr->body.get(), captured);
@@ -784,10 +817,22 @@ Value Interpreter::evalExpr(const Expression* expr) {
     // ---- NullCoalesceExpr: expr ?? default ----
     if (auto nullCoalesce = dynamic_cast<const NullCoalesceExpr*>(expr)) {
         Value left = evalExpr(nullCoalesce->left.get());
-        if (!left.holds_alternative<std::monostate>()) {
+        std::string tag = variantTag(left);
+        if (tag == "Some" || tag == "Ok") return left.get<std::shared_ptr<ClassInstance>>()->fields["0"];
+        if (!left.holds_alternative<std::monostate>() && tag != "Err") {
             return left;
         }
         return evalExpr(nullCoalesce->right.get());
+    }
+
+    // ---- TryExpr: expr? returns early from the function on None / Err ----
+    if (auto tryExpr = dynamic_cast<const TryExpr*>(expr)) {
+        Value v = evalExpr(tryExpr->expression.get());
+        if (v.holds_alternative<std::monostate>()) throw Value();  // return None
+        std::string tag = variantTag(v);
+        if (tag == "Err") throw v;                                  // return Err(e)
+        if (tag == "Some" || tag == "Ok") return v.get<std::shared_ptr<ClassInstance>>()->fields["0"];
+        return v;
     }
 
     // ---- SpreadExpr: ...expr (evaluated in context of list/call) ----
@@ -809,8 +854,42 @@ Value Interpreter::evalExpr(const Expression* expr) {
     // ---- CallExpr ----
     if (auto callExpr = dynamic_cast<const CallExpr*>(expr)) {
         // Check if callee is a GetExpr (method call)
+        // Option / Result constructors: Some(x), Ok(x), Err(e)
+        if (auto ctorVar = dynamic_cast<const VariableExpr*>(callExpr->callee.get())) {
+            const std::string& cn = ctorVar->name;
+            if ((cn == "Some" || cn == "Ok" || cn == "Err") && callExpr->arguments.size() == 1 &&
+                functions.find(cn) == functions.end()) {
+                return makeVariant(cn, evalExpr(callExpr->arguments[0].get()));
+            }
+        }
+
         if (auto getExpr = dynamic_cast<const GetExpr*>(callExpr->callee.get())) {
             Value object = evalExpr(getExpr->object.get());
+
+            // Option / Result methods (None is null)
+            {
+                bool isNone = object.holds_alternative<std::monostate>();
+                std::string tag = isNone ? "None" : variantTag(object);
+                if (!tag.empty()) {
+                    const std::string& m = getExpr->name;
+                    bool good = tag == "Some" || tag == "Ok";
+                    Value payload = isNone ? Value() : object.get<std::shared_ptr<ClassInstance>>()->fields["0"];
+                    auto argAt = [&](size_t i) { return evalExpr(callExpr->arguments.at(i).get()); };
+                    if (m == "is_some" || m == "is_ok") return Value(good);
+                    if (m == "is_none" || m == "is_err") return Value(!good);
+                    if (m == "unwrap" || m == "expect") {
+                        if (good) return payload;
+                        std::string msg = m == "expect" ? valueToString(argAt(0))
+                            : (isNone ? "called unwrap() on None" : "called unwrap() on Err(" + valueToString(payload) + ")");
+                        throw std::runtime_error(msg);
+                    }
+                    if (m == "unwrap_or") return good ? payload : argAt(0);
+                    if (m == "unwrap_err") {
+                        if (tag == "Err") return payload;
+                        throw std::runtime_error("called unwrap_err() on " + valueToString(object));
+                    }
+                }
+            }
 
             // Method call on ClassInstance
             if (object.holds_alternative<std::shared_ptr<ClassInstance>>()) {
@@ -946,6 +1025,44 @@ Value Interpreter::evalExpr(const Expression* expr) {
             }
             const std::string& method = getExpr->name;
 
+            // Map methods (same names as the native compiler)
+            if (object.holds_alternative<std::unordered_map<std::string, Value>>()) {
+                auto map = object.get<std::unordered_map<std::string, Value>>();
+                auto key = [&]() { return valueToString(primArgs.at(0)); };
+                auto writeBack = [&]() {
+                    if (auto recv = dynamic_cast<const VariableExpr*>(getExpr->object.get())) {
+                        if (environment && environment->values.count(recv->name)) environment->values[recv->name] = Value(map);
+                        else if (variables.count(recv->name)) variables[recv->name] = Value(map);
+                    }
+                };
+                if (method == "len" || method == "length" || method == "size") return Value(static_cast<int>(map.size()));
+                if (method == "is_empty") return Value(map.empty());
+                if (method == "has" || method == "contains_key" || method == "contains") return Value(map.count(key()) > 0);
+                if (method == "get") {
+                    auto it = map.find(key());
+                    return it == map.end() ? Value() : makeVariant("Some", it->second);
+                }
+                if (method == "get_or") {
+                    auto it = map.find(key());
+                    return it == map.end() ? primArgs.at(1) : it->second;
+                }
+                if (method == "keys" || method == "values") {
+                    std::vector<Value> r;
+                    for (auto& [k, v] : map) r.push_back(method == "keys" ? Value(k) : v);
+                    return Value(r);
+                }
+                if (method == "set") {
+                    map[key()] = primArgs.at(1);
+                    writeBack();
+                    return Value();
+                }
+                if (method == "remove") {
+                    bool had = map.erase(key()) > 0;
+                    writeBack();
+                    return Value(had);
+                }
+            }
+
             // String methods
             if (object.holds_alternative<std::string>()) {
                 const auto& str = object.get<std::string>();
@@ -1080,6 +1197,76 @@ Value Interpreter::evalExpr(const Expression* expr) {
                     }
                     return Value(r);
                 }
+                // Higher-order methods (same names as the native compiler)
+                auto fnArg = [&](size_t i) -> Value& {
+                    if (primArgs.size() <= i) throw std::runtime_error(method + "() needs a function argument.");
+                    return primArgs[i];
+                };
+                auto call1 = [&](Value& f, const Value& a) { std::vector<Value> v{a}; return call(f, v); };
+                if (method == "map") {
+                    std::vector<Value> r;
+                    for (auto& item : list) r.push_back(call1(fnArg(0), item));
+                    return Value(r);
+                }
+                if (method == "filter") {
+                    std::vector<Value> r;
+                    for (auto& item : list) if (isTruthy(call1(fnArg(0), item))) r.push_back(item);
+                    return Value(r);
+                }
+                if (method == "reduce") {
+                    if (primArgs.size() < 2) throw std::runtime_error("reduce() needs an initial value and a function.");
+                    Value acc = primArgs[0];
+                    for (auto& item : list) { std::vector<Value> v{acc, item}; acc = call(primArgs[1], v); }
+                    return acc;
+                }
+                if (method == "each" || method == "for_each") {
+                    for (auto& item : list) call1(fnArg(0), item);
+                    return Value();
+                }
+                if (method == "find") {
+                    for (auto& item : list) if (isTruthy(call1(fnArg(0), item))) return makeVariant("Some", item);
+                    return Value();
+                }
+                if (method == "any" || method == "all" || method == "count") {
+                    int n = 0;
+                    for (auto& item : list) if (isTruthy(call1(fnArg(0), item))) n++;
+                    if (method == "count") return Value(n);
+                    if (method == "any") return Value(n > 0);
+                    return Value(n == static_cast<int>(list.size()));
+                }
+                if (method == "sort_by") {
+                    std::vector<std::pair<Value, Value>> keyed;
+                    for (auto& item : list) keyed.emplace_back(call1(fnArg(0), item), item);
+                    std::stable_sort(keyed.begin(), keyed.end(),
+                                     [](const auto& a, const auto& b) { return a.first < b.first; });
+                    std::vector<Value> r;
+                    for (auto& kv : keyed) r.push_back(kv.second);
+                    return Value(r);
+                }
+                if (method == "flat_map") {
+                    std::vector<Value> r;
+                    for (auto& item : list) {
+                        Value inner = call1(fnArg(0), item);
+                        if (inner.holds_alternative<std::vector<Value>>()) {
+                            for (auto& x : inner.get<std::vector<Value>>()) r.push_back(x);
+                        } else {
+                            r.push_back(inner);
+                        }
+                    }
+                    return Value(r);
+                }
+                if (method == "take" || method == "drop") {
+                    int n = primArgs.empty() || !primArgs[0].holds_alternative<int>() ? 0 : primArgs[0].get<int>();
+                    size_t k = std::min(list.size(), static_cast<size_t>(std::max(n, 0)));
+                    if (method == "take") return Value(std::vector<Value>(list.begin(), list.begin() + k));
+                    return Value(std::vector<Value>(list.begin() + k, list.end()));
+                }
+                if (method == "index_of") {
+                    for (size_t i = 0; i < list.size(); ++i) if (list[i] == primArgs.at(0)) return Value(static_cast<int>(i));
+                    return Value(-1);
+                }
+                if (method == "len") return Value(static_cast<int>(list.size()));
+                if (method == "is_empty") return Value(list.empty());
                 throw std::runtime_error("Unknown list method: " + method);
             }
 
@@ -2842,6 +3029,13 @@ void Interpreter::execute(const Statement* stmt) {
     else if (auto forStmt = dynamic_cast<const ForStmt*>(stmt)) {
         Value listVal = evalExpr(forStmt->iterable.get());
 
+        // Iterating a map visits its keys.
+        if (listVal.holds_alternative<std::unordered_map<std::string, Value>>()) {
+            std::vector<Value> keys;
+            for (const auto& [k, v] : listVal.get<std::unordered_map<std::string, Value>>()) keys.push_back(Value(k));
+            listVal = Value(keys);
+        }
+
         if (!listVal.holds_alternative<std::vector<Value>>()) {
             // Try string iteration
             if (listVal.holds_alternative<std::string>()) {
@@ -2948,6 +3142,7 @@ void Interpreter::execute(const Statement* stmt) {
                     paramNames.push_back(Value(p));
                 }
                 ctor->fields["__params"] = Value(paramNames);
+                variantParams[en->name + "." + name] = en->variantParams[i];
                 variables[en->name + "." + name] = Value(ctor);
                 enumObj->fields[name] = Value(ctor);
             } else {
@@ -2969,20 +3164,29 @@ void Interpreter::execute(const Statement* stmt) {
             std::unordered_map<std::string, Value> bindings;
 
             if (matchPattern(arm.pattern.get(), val, bindings)) {
-                auto savedVars = variables;
-
+                // Bind pattern variables for the arm, then restore only those
+                // names: assignments the arm makes to other variables persist.
+                std::unordered_map<std::string, std::optional<Value>> shadowed;
                 for (const auto& [name, value] : bindings) {
+                    auto it = variables.find(name);
+                    shadowed[name] = it != variables.end() ? std::optional<Value>(it->second) : std::nullopt;
                     variables[name] = value;
                 }
+                auto restore = [&]() {
+                    for (const auto& [name, prev] : shadowed) {
+                        if (prev) variables[name] = *prev;
+                        else variables.erase(name);
+                    }
+                };
 
                 try {
                     execute(arm.body.get());
                 } catch (...) {
-                    variables = savedVars;
+                    restore();
                     throw;
                 }
 
-                variables = savedVars;
+                restore();
                 matched = true;
                 break;
             }
@@ -3452,6 +3656,30 @@ void Interpreter::executeDeferredStatements() {
 // ============================================================================
 bool Interpreter::matchPattern(const Pattern* pattern, const Value& value,
                                 std::unordered_map<std::string, Value>& bindings) {
+    // Variant pattern: Some(x), None, Ok(v), Err(e), Enum.Variant(...), Enum.Simple
+    if (auto vp = dynamic_cast<const VariantPattern*>(pattern)) {
+        if (vp->enumName.empty()) {
+            if (vp->variant == "None") return value.holds_alternative<std::monostate>();
+            if (variantTag(value) != vp->variant) return false;
+            const auto& inst = value.get<std::shared_ptr<ClassInstance>>();
+            return vp->args.empty() || matchPattern(vp->args[0].get(), inst->fields["0"], bindings);
+        }
+        std::string full = vp->enumName + "." + vp->variant;
+        if (value.holds_alternative<std::shared_ptr<ClassInstance>>()) {
+            const auto& inst = value.get<std::shared_ptr<ClassInstance>>();
+            if (inst->className != full) return false;
+            auto order = variantParams.find(full);
+            if (order == variantParams.end()) return vp->args.empty();
+            if (vp->args.size() != order->second.size()) return false;
+            for (size_t i = 0; i < vp->args.size(); ++i) {
+                if (!matchPattern(vp->args[i].get(), inst->fields[order->second[i]], bindings)) return false;
+            }
+            return true;
+        }
+        auto simple = variables.find(full);
+        return vp->args.empty() && simple != variables.end() && value == simple->second;
+    }
+
     // Wildcard pattern: always matches
     if (dynamic_cast<const WildcardPattern*>(pattern)) {
         return true;

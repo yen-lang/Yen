@@ -1,0 +1,5 @@
+func first(xs: [int]) -> Option<int> {
+    if (xs.length() == 0) { return None; }
+    return Some(xs[0]);
+}
+print first([]).unwrap();

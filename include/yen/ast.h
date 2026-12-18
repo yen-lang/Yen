@@ -159,6 +159,15 @@ struct OrPattern : Pattern {
     explicit OrPattern(std::vector<std::unique_ptr<Pattern>> p) : patterns(std::move(p)) {}
 };
 
+// Enum / Option / Result variant: Some(x), None, Ok(v), Err(e), Shape.Circle(r), Color.Red
+struct VariantPattern : Pattern {
+    std::string enumName;   // empty for Some/None/Ok/Err
+    std::string variant;
+    std::vector<std::unique_ptr<Pattern>> args;
+    VariantPattern(std::string e, std::string v, std::vector<std::unique_ptr<Pattern>> a = {})
+        : enumName(std::move(e)), variant(std::move(v)), args(std::move(a)) {}
+};
+
 struct GuardedPattern : Pattern {
     std::unique_ptr<Pattern> pattern;
     std::unique_ptr<struct Expression> guard;
@@ -368,6 +377,13 @@ struct SliceExpr : Expression {
     void accept(Visitor& v) override { /* handled directly in interpreter */ }
 };
 
+// Error propagation: expr? (returns early on None / Err)
+struct TryExpr : Expression {
+    std::unique_ptr<Expression> expression;
+    explicit TryExpr(std::unique_ptr<Expression> e) : expression(std::move(e)) {}
+    void accept(Visitor&) override { /* handled directly */ }
+};
+
 // ---------------- Statements ----------------
 struct Statement {
     SourceLocation location;
@@ -537,6 +553,8 @@ struct EnumStmt : Statement {
     std::vector<std::string> values;
     // Associated data: maps variant name to its parameter names (empty vector = no params)
     std::vector<std::vector<std::string>> variantParams;
+    // Optional parameter types, parallel to variantParams ("" = untyped)
+    std::vector<std::vector<std::string>> variantParamTypes;
     EnumStmt(const std::string& n, const std::vector<std::string>& v) : name(n), values(v) {}
     DEFINE_ACCEPT();
 };

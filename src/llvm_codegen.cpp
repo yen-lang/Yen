@@ -61,13 +61,18 @@ namespace yen {
 // TYPES
 // ============================================================================
 
+struct ClosureInfo;
+
 struct Ty {
-    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum };
+    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef };
     K k = Unknown;
     int bits = 64;
     bool sign = true;
-    std::string name;            // Struct / Enum name
-    std::shared_ptr<Ty> elem;    // Array element
+    std::string name;                   // Struct / Enum name
+    std::shared_ptr<Ty> elem;           // Array / Option / Map value / Result ok type
+    std::shared_ptr<Ty> err;            // Result error type
+    std::shared_ptr<ClosureInfo> clo;   // Closure: lambda + captured variable types
+    const FunctionStmt* fn = nullptr;   // FnRef: a named function used as a value
 
     static Ty unknown() { return Ty(); }
     static Ty voidT() { Ty t; t.k = Void; return t; }
@@ -78,40 +83,87 @@ struct Ty {
     static Ty structT(const std::string& n) { Ty t; t.k = Struct; t.name = n; return t; }
     static Ty enumT(const std::string& n) { Ty t; t.k = Enum; t.name = n; return t; }
     static Ty arrayT(const Ty& e) { Ty t; t.k = Array; t.elem = std::make_shared<Ty>(e); return t; }
+    static Ty optionT(const Ty& e) { Ty t; t.k = Option; t.elem = std::make_shared<Ty>(e); return t; }
+    static Ty resultT(const Ty& ok, const Ty& er) {
+        Ty t; t.k = Result; t.elem = std::make_shared<Ty>(ok); t.err = std::make_shared<Ty>(er); return t;
+    }
+    static Ty mapT(const Ty& v) { Ty t; t.k = Map; t.elem = std::make_shared<Ty>(v); return t; }
+    static Ty fnRefT(const FunctionStmt* f) { Ty t; t.k = FnRef; t.fn = f; return t; }
 
-    bool known() const { return k != Unknown && (k != Array || (elem && elem->known())); }
+    bool known() const;
     bool isInt() const { return k == Int; }
     bool isFloat() const { return k == Float; }
     bool isNum() const { return k == Int || k == Float; }
+    bool isCallable() const { return k == Closure || k == FnRef; }
 
-    bool operator==(const Ty& o) const {
-        if (k != o.k) return false;
-        switch (k) {
-            case Int: return bits == o.bits && sign == o.sign;
-            case Float: return bits == o.bits;
-            case Struct: case Enum: return name == o.name;
-            case Array: return elem && o.elem && *elem == *o.elem;
-            default: return true;
-        }
-    }
+    bool operator==(const Ty& o) const;
     bool operator!=(const Ty& o) const { return !(*this == o); }
-
-    std::string str() const {
-        switch (k) {
-            case Unknown: return "{unknown}";
-            case Void: return "void";
-            case Bool: return "bool";
-            case Int:
-                if (bits == 64 && sign) return "int";
-                return std::string(sign ? "i" : "u") + std::to_string(bits);
-            case Float: return bits == 64 ? "float" : "f32";
-            case Str: return "string";
-            case Struct: case Enum: return name;
-            case Array: return "[" + (elem ? elem->str() : std::string("?")) + "]";
-        }
-        return "?";
-    }
+    std::string str() const;
 };
+
+// A lambda value: which lambda, and the variables it captured (by value).
+struct ClosureInfo {
+    const LambdaExpr* lam = nullptr;
+    int id = 0;
+    std::vector<std::string> names;
+    std::vector<Ty> types;
+};
+
+bool Ty::known() const {
+    switch (k) {
+        case Unknown: return false;
+        case Array: case Option: case Map: return elem && elem->known();
+        case Result: return elem && elem->known() && err && err->known();
+        case Closure:
+            for (auto& t : clo->types) if (!t.known()) return false;
+            return true;
+        default: return true;
+    }
+}
+
+bool Ty::operator==(const Ty& o) const {
+    if (k != o.k) return false;
+    switch (k) {
+        case Int: return bits == o.bits && sign == o.sign;
+        case Float: return bits == o.bits;
+        case Struct: case Enum: return name == o.name;
+        case Array: case Option: case Map: return elem && o.elem && *elem == *o.elem;
+        case Result: return *elem == *o.elem && *err == *o.err;
+        case Closure: return clo->lam == o.clo->lam && clo->types == o.clo->types;
+        case FnRef: return fn == o.fn;
+        default: return true;
+    }
+}
+
+std::string Ty::str() const {
+    auto sub = [](const std::shared_ptr<Ty>& t) { return t ? t->str() : std::string("?"); };
+    switch (k) {
+        case Unknown: return "{unknown}";
+        case Void: return "void";
+        case Bool: return "bool";
+        case Int:
+            if (bits == 64 && sign) return "int";
+            return std::string(sign ? "i" : "u") + std::to_string(bits);
+        case Float: return bits == 64 ? "float" : "f32";
+        case Str: return "string";
+        case Struct: case Enum: return name;
+        case Array: return "[" + sub(elem) + "]";
+        case Option: return "Option<" + sub(elem) + ">";
+        case Result: return "Result<" + sub(elem) + ", " + sub(err) + ">";
+        case Map: return "{string: " + sub(elem) + "}";
+        case Closure: {
+            std::string r = "closure#" + std::to_string(clo->id);
+            if (!clo->types.empty()) {
+                r += "[";
+                for (size_t i = 0; i < clo->types.size(); ++i) r += (i ? "," : "") + clo->types[i].str();
+                r += "]";
+            }
+            return r;
+        }
+        case FnRef: return "fn " + fn->name;
+    }
+    return "?";
+}
 
 struct TV {
     llvm::Value* v = nullptr;
@@ -160,8 +212,20 @@ public:
         }
     };
     struct EnumInfo {
+        const EnumStmt* decl = nullptr;
         std::vector<std::string> variants;
         llvm::GlobalVariable* names = nullptr;  // [N x ptr] variant names for printing
+        // Enums with data are tagged unions: { i64 tag, [K x i64] payload }.
+        bool hasData = false;
+        std::vector<std::vector<std::string>> fieldNames;
+        std::vector<std::vector<Ty>> fieldTypes;
+        std::vector<llvm::StructType*> variantTys;
+        llvm::StructType* llty = nullptr;
+        bool resolved = false;
+        int variantIndex(const std::string& v) const {
+            for (size_t i = 0; i < variants.size(); ++i) if (variants[i] == v) return (int)i;
+            return -1;
+        }
     };
     struct ExternFn { llvm::Function* fn; std::vector<Ty> params; Ty ret; bool vararg; };
     struct FnInstance { llvm::Function* fn; std::vector<Ty> params; Ty ret; bool hasThis; };
@@ -186,7 +250,7 @@ public:
     std::map<const InterpolatedStringExpr*, std::vector<std::pair<std::string, std::unique_ptr<Expression>>>> interpCache;
 
     // ---- per-function emission context
-    struct Var { llvm::Value* ptr; Ty t; bool mut; };
+    struct Var { llvm::Value* ptr; Ty t; bool mut; bool captured = false; };
     struct Scope {
         std::unordered_map<std::string, Var> vars;
         std::vector<const Statement*> defers;
@@ -272,7 +336,19 @@ public:
             case Ty::Float: return t.bits == 32 ? llvm::Type::getFloatTy(*ctx) : f64();
             case Ty::Str: return ptrTy();
             case Ty::Array: return ptrTy();
-            case Ty::Enum: return i64();
+            case Ty::Enum: {
+                auto it = enums.find(t.name);
+                return it != enums.end() && it->second.hasData ? (llvm::Type*)it->second.llty : (llvm::Type*)i64();
+            }
+            case Ty::Option: return llvm::StructType::get(*ctx, {i1(), llType(*t.elem)});
+            case Ty::Result: return llvm::StructType::get(*ctx, {i1(), llType(*t.elem), llType(*t.err)});
+            case Ty::Map: return ptrTy();
+            case Ty::Closure: {
+                std::vector<llvm::Type*> caps;
+                for (auto& c : t.clo->types) caps.push_back(llType(c));
+                return llvm::StructType::get(*ctx, caps);
+            }
+            case Ty::FnRef: return llvm::StructType::get(*ctx, {});
             case Ty::Struct: {
                 auto& si = structInfo(t.name);
                 return si.llty;
@@ -290,9 +366,37 @@ public:
         return it->second;
     }
 
+    // Splits "A, B" at the top-level comma (ignoring commas nested in <>, [], {}).
+    static std::pair<std::string, std::string> splitTop(const std::string& s, char sep) {
+        int depth = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            char c = s[i];
+            if (c == '<' || c == '[' || c == '{') depth++;
+            else if (c == '>' || c == ']' || c == '}') depth--;
+            else if (c == sep && depth == 0) {
+                std::string a = s.substr(0, i), b = s.substr(i + 1);
+                while (!b.empty() && b[0] == ' ') b.erase(0, 1);
+                return {a, b};
+            }
+        }
+        return {s, ""};
+    }
+
     Ty parseType(const std::string& s) {
         if (s.size() >= 2 && s.front() == '[' && s.back() == ']')
             return Ty::arrayT(parseType(s.substr(1, s.size() - 2)));
+        if (s.size() >= 2 && s.front() == '{' && s.back() == '}') {
+            auto [k, v] = splitTop(s.substr(1, s.size() - 2), ':');
+            if (parseType(k).k != Ty::Str) fail("map keys must be strings: `" + s + "`");
+            return Ty::mapT(parseType(v));
+        }
+        if (s.rfind("Option<", 0) == 0 && s.back() == '>')
+            return Ty::optionT(parseType(s.substr(7, s.size() - 8)));
+        if (s.rfind("Result<", 0) == 0 && s.back() == '>') {
+            auto [a, b] = splitTop(s.substr(7, s.size() - 8), ',');
+            if (b.empty()) fail("`Result` needs two types: `Result<T, E>`");
+            return Ty::resultT(parseType(a), parseType(b));
+        }
         static const std::map<std::string, Ty> prims = {
             {"int", Ty::intT(64)}, {"i64", Ty::intT(64)}, {"int64", Ty::intT(64)}, {"isize", Ty::intT(64)},
             {"i32", Ty::intT(32)}, {"int32", Ty::intT(32)},
@@ -404,13 +508,19 @@ public:
         return nullptr;
     }
 
-    struct VarRef { llvm::Value* ptr; Ty t; bool mut; };
+    struct VarRef { llvm::Value* ptr; Ty t; bool mut; bool captured = false; };
 
     bool lookupVar(const std::string& name, VarRef& out) {
-        if (Var* v = lookupLocal(name)) { out = {v->ptr, v->t, v->mut}; return true; }
+        if (Var* v = lookupLocal(name)) { out = {v->ptr, v->t, v->mut, v->captured}; return true; }
         auto g = globals.find(name);
-        if (g != globals.end()) { out = {g->second.gv, g->second.t, g->second.mut}; return true; }
+        if (g != globals.end()) { out = {g->second.gv, g->second.t, g->second.mut, false}; return true; }
         return false;
+    }
+
+    [[noreturn]] void failImmutable(const std::string& name, const VarRef& r) {
+        if (r.captured)
+            fail("cannot assign to `" + name + "` inside a lambda: closures capture variables by value");
+        fail("cannot assign twice to immutable variable `" + name + "` (declare it with `var`)");
     }
 
     void defineLocal(const std::string& name, const TV& val, bool mut) {
@@ -448,10 +558,15 @@ public:
         } else if (auto* tr = dynamic_cast<const TraitStmt*>(s)) {
             traits[tr->name] = tr;
         } else if (auto* en = dynamic_cast<const EnumStmt*>(s)) {
-            for (const auto& p : en->variantParams)
-                if (!p.empty()) fail("enum variants with data are not supported by yenc yet (`" + en->name + "`)");
+            if (enums.count(en->name) || structs.count(en->name)) fail("type `" + en->name + "` is defined more than once");
             EnumInfo ei;
+            ei.decl = en;
             ei.variants = en->values;
+            for (size_t i = 0; i < en->values.size(); ++i) {
+                ei.fieldNames.push_back(i < en->variantParams.size() ? en->variantParams[i] : std::vector<std::string>{});
+                if (!ei.fieldNames.back().empty()) ei.hasData = true;
+            }
+            if (ei.hasData) ei.llty = llvm::StructType::create(*ctx, "enum." + en->name);
             enums[en->name] = ei;
         } else if (auto* ex = dynamic_cast<const ExternBlock*>(s)) {
             pendingExterns.push_back(ex);
@@ -508,23 +623,68 @@ public:
                 si.types.push_back(parseType(ft));
             }
         }
-        // Detect by-value recursion, then set bodies in dependency order.
-        std::set<std::string> visiting;
-        std::function<void(const std::string&)> resolve = [&](const std::string& n) {
-            auto& si = structs[n];
-            if (si.resolved) return;
-            if (visiting.count(n)) fail("struct `" + n + "` contains itself by value; use an array field instead");
-            visiting.insert(n);
-            std::vector<llvm::Type*> body;
-            for (auto& t : si.types) {
-                if (t.k == Ty::Struct) resolve(t.name);
-                body.push_back(llType(t));
+        // Variant field types of enums with data.
+        for (auto& [name, ei] : enums) {
+            if (!ei.hasData) continue;
+            curLine = ei.decl->location.line;
+            for (size_t v = 0; v < ei.variants.size(); ++v) {
+                std::vector<Ty> tys;
+                for (size_t f = 0; f < ei.fieldNames[v].size(); ++f) {
+                    const auto& types = ei.decl->variantParamTypes;
+                    std::string ft = v < types.size() && f < types[v].size() ? types[v][f] : "";
+                    if (ft.empty())
+                        fail("enum `" + name + "`: field `" + ei.fieldNames[v][f] + "` of variant `" + ei.variants[v] +
+                             "` needs a type for native compilation (e.g. `" + ei.fieldNames[v][f] + ": float`)");
+                    tys.push_back(parseType(ft));
+                }
+                ei.fieldTypes.push_back(tys);
             }
-            si.llty->setBody(body);
-            si.resolved = true;
+        }
+
+        // Lay out structs and tagged unions in dependency order (a by-value
+        // field needs its type's layout first); detect by-value recursion.
+        std::set<std::string> visiting;
+        std::function<void(const std::string&)> resolve;
+        std::function<void(const Ty&)> resolveDeps = [&](const Ty& t) {
+            if ((t.k == Ty::Struct) || (t.k == Ty::Enum && enums[t.name].hasData)) resolve(t.name);
+            else if (t.k == Ty::Option) resolveDeps(*t.elem);
+            else if (t.k == Ty::Result) { resolveDeps(*t.elem); resolveDeps(*t.err); }
+        };
+        resolve = [&](const std::string& n) {
+            bool isStruct = structs.count(n) > 0;
+            if (isStruct ? structs[n].resolved : enums[n].resolved) return;
+            if (visiting.count(n))
+                fail("type `" + n + "` contains itself by value; use an array field to make it indirect");
+            visiting.insert(n);
+            if (isStruct) {
+                auto& si = structs[n];
+                std::vector<llvm::Type*> body;
+                for (auto& t : si.types) {
+                    resolveDeps(t);
+                    body.push_back(llType(t));
+                }
+                si.llty->setBody(body);
+                si.resolved = true;
+            } else {
+                auto& ei = enums[n];
+                uint64_t maxSize = 0;
+                for (auto& vt : ei.fieldTypes) {
+                    std::vector<llvm::Type*> fs;
+                    for (auto& t : vt) {
+                        resolveDeps(t);
+                        fs.push_back(llType(t));
+                    }
+                    auto* st = llvm::StructType::get(*ctx, fs);
+                    ei.variantTys.push_back(st);
+                    maxSize = std::max<uint64_t>(maxSize, mod->getDataLayout().getTypeAllocSize(st));
+                }
+                ei.llty->setBody({i64(), llvm::ArrayType::get(i64(), (maxSize + 7) / 8)});
+                ei.resolved = true;
+            }
             visiting.erase(n);
         };
         for (auto& [name, si] : structs) resolve(name);
+        for (auto& [name, ei] : enums) if (ei.hasData) resolve(name);
 
         // impl blocks: attach methods (and trait defaults) to structs.
         for (auto* im : pendingImpls) {
@@ -640,6 +800,203 @@ public:
         return Ty::unknown();
     }
 
+    // Combines two inferred types, filling unknown parts: None + Some(int) is
+    // Option<int>; Ok(int) + Err(string) is Result<int, string>.
+    Ty merge(const Ty& a, const Ty& b) {
+        if (a.k == Ty::Unknown) return b;
+        if (b.k == Ty::Unknown) return a;
+        if (a.k != b.k) {
+            if (a.isNum() && b.isNum()) return unifyNumeric(a, b, false, false, false);
+            return a;
+        }
+        switch (a.k) {
+            case Ty::Int: case Ty::Float: return unifyNumeric(a, b, false, false, false);
+            case Ty::Array: return Ty::arrayT(merge(*a.elem, *b.elem));
+            case Ty::Option: return Ty::optionT(merge(*a.elem, *b.elem));
+            case Ty::Map: return Ty::mapT(merge(*a.elem, *b.elem));
+            case Ty::Result: return Ty::resultT(merge(*a.elem, *b.elem), merge(*a.err, *b.err));
+            default: return a;
+        }
+    }
+
+    Ty combineReturns(const std::vector<Ty>& returns) {
+        Ty result = Ty::unknown();
+        bool sawValue = false, sawVoid = false;
+        for (auto& r : returns) {
+            if (r.k == Ty::Void) { sawVoid = true; continue; }
+            sawValue = true;
+            result = merge(result, r);
+        }
+        if (!sawValue) return sawVoid || returns.empty() ? Ty::voidT() : Ty::unknown();
+        return result;
+    }
+
+    // ---- free-variable analysis (closure captures)
+    std::map<const LambdaExpr*, int> lambdaIds;
+
+    void namesIn(const Expression* e, std::set<std::string>& out) {
+        if (!e) return;
+        if (auto* v = dynamic_cast<const VariableExpr*>(e)) { out.insert(v->name); return; }
+        if (dynamic_cast<const ThisExpr*>(e)) { out.insert("this"); return; }
+        if (auto* x = dynamic_cast<const BinaryExpr*>(e)) { namesIn(x->left.get(), out); namesIn(x->right.get(), out); return; }
+        if (auto* x = dynamic_cast<const UnaryExpr*>(e)) { namesIn(x->right.get(), out); return; }
+        if (auto* x = dynamic_cast<const CallExpr*>(e)) {
+            namesIn(x->callee.get(), out);
+            for (auto& a : x->arguments) namesIn(a.get(), out);
+            return;
+        }
+        if (auto* x = dynamic_cast<const GetExpr*>(e)) { namesIn(x->object.get(), out); return; }
+        if (auto* x = dynamic_cast<const IndexExpr*>(e)) { namesIn(x->listExpr.get(), out); namesIn(x->indexExpr.get(), out); return; }
+        if (auto* x = dynamic_cast<const SliceExpr*>(e)) {
+            namesIn(x->object.get(), out); namesIn(x->start.get(), out); namesIn(x->end.get(), out); return;
+        }
+        if (auto* x = dynamic_cast<const ListExpr*>(e)) { for (auto& a : x->elements) namesIn(a.get(), out); return; }
+        if (auto* x = dynamic_cast<const MapExpr*>(e)) {
+            for (auto& [k, v] : x->pairs) { namesIn(k.get(), out); namesIn(v.get(), out); }
+            return;
+        }
+        if (auto* x = dynamic_cast<const TernaryExpr*>(e)) {
+            namesIn(x->condition.get(), out); namesIn(x->thenExpr.get(), out); namesIn(x->elseExpr.get(), out); return;
+        }
+        if (auto* x = dynamic_cast<const CastExpr*>(e)) { namesIn(x->expression.get(), out); return; }
+        if (auto* x = dynamic_cast<const InterpolatedStringExpr*>(e)) {
+            for (auto& part : interpParts(x)) namesIn(part.second.get(), out);
+            return;
+        }
+        if (auto* x = dynamic_cast<const LambdaExpr*>(e)) {
+            std::set<std::string> inner;
+            namesIn(x->body.get(), inner);
+            namesInStmt(x->blockBody.get(), inner);
+            for (auto& p : x->parameters) inner.erase(p);
+            out.insert(inner.begin(), inner.end());
+            return;
+        }
+        if (auto* x = dynamic_cast<const PipeExpr*>(e)) { namesIn(x->value.get(), out); namesIn(x->function.get(), out); return; }
+        if (auto* x = dynamic_cast<const NullCoalesceExpr*>(e)) { namesIn(x->left.get(), out); namesIn(x->right.get(), out); return; }
+        if (auto* x = dynamic_cast<const TryExpr*>(e)) { namesIn(x->expression.get(), out); return; }
+        if (auto* x = dynamic_cast<const ChainedComparisonExpr*>(e)) { for (auto& o : x->operands) namesIn(o.get(), out); return; }
+        if (auto* x = dynamic_cast<const RangeExpr*>(e)) { namesIn(x->start.get(), out); namesIn(x->end.get(), out); return; }
+        if (auto* x = dynamic_cast<const SpreadExpr*>(e)) { namesIn(x->expression.get(), out); return; }
+    }
+
+    void namesInStmt(const Statement* s, std::set<std::string>& out) {
+        if (!s) return;
+        if (auto* x = dynamic_cast<const BlockStmt*>(s)) { for (auto& st : x->statements) namesInStmt(st.get(), out); return; }
+        if (auto* x = dynamic_cast<const PrintStmt*>(s)) { namesIn(x->expression.get(), out); return; }
+        if (auto* x = dynamic_cast<const LetStmt*>(s)) { namesIn(x->expression.get(), out); return; }
+        if (auto* x = dynamic_cast<const ConstStmt*>(s)) { namesIn(x->expression.get(), out); return; }
+        if (auto* x = dynamic_cast<const AssignStmt*>(s)) { out.insert(x->name); namesIn(x->expression.get(), out); return; }
+        if (auto* x = dynamic_cast<const CompoundAssignStmt*>(s)) { out.insert(x->name); namesIn(x->expression.get(), out); return; }
+        if (auto* x = dynamic_cast<const IncrementStmt*>(s)) { out.insert(x->name); return; }
+        if (auto* x = dynamic_cast<const SetStmt*>(s)) { namesIn(x->object.get(), out); namesIn(x->value.get(), out); return; }
+        if (auto* x = dynamic_cast<const IndexAssignStmt*>(s)) {
+            namesIn(x->listExpr.get(), out); namesIn(x->indexExpr.get(), out); namesIn(x->valueExpr.get(), out); return;
+        }
+        if (auto* x = dynamic_cast<const IfStmt*>(s)) {
+            namesIn(x->condition.get(), out); namesInStmt(x->thenBranch.get(), out); namesInStmt(x->elseBranch.get(), out); return;
+        }
+        if (auto* x = dynamic_cast<const WhileStmt*>(s)) { namesIn(x->condition.get(), out); namesInStmt(x->body.get(), out); return; }
+        if (auto* x = dynamic_cast<const DoWhileStmt*>(s)) { namesIn(x->condition.get(), out); namesInStmt(x->body.get(), out); return; }
+        if (auto* x = dynamic_cast<const LoopStmt*>(s)) { namesInStmt(x->body.get(), out); return; }
+        if (auto* x = dynamic_cast<const ForStmt*>(s)) { namesIn(x->iterable.get(), out); namesInStmt(x->body.get(), out); return; }
+        if (auto* x = dynamic_cast<const RepeatStmt*>(s)) { namesIn(x->count.get(), out); namesInStmt(x->body.get(), out); return; }
+        if (auto* x = dynamic_cast<const ReturnStmt*>(s)) { namesIn(x->value.get(), out); return; }
+        if (auto* x = dynamic_cast<const ExpressionStmt*>(s)) { namesIn(x->expression.get(), out); return; }
+        if (auto* x = dynamic_cast<const MatchStmt*>(s)) {
+            namesIn(x->expr.get(), out);
+            for (auto& arm : x->arms) {
+                if (auto* g = dynamic_cast<const GuardedPattern*>(arm.pattern.get())) namesIn(g->guard.get(), out);
+                namesInStmt(arm.body.get(), out);
+            }
+            return;
+        }
+        if (auto* x = dynamic_cast<const SwitchStmt*>(s)) {
+            namesIn(x->expr.get(), out);
+            for (auto& [v, b] : x->cases) { namesIn(v.get(), out); namesInStmt(b.get(), out); }
+            namesInStmt(x->defaultCase.get(), out);
+            return;
+        }
+        if (auto* x = dynamic_cast<const DeferStmt*>(s)) { namesInStmt(x->statement.get(), out); return; }
+        if (auto* x = dynamic_cast<const AssertStmt*>(s)) { namesIn(x->condition.get(), out); return; }
+        if (auto* x = dynamic_cast<const ThrowStmt*>(s)) { namesIn(x->expression.get(), out); return; }
+    }
+
+    // Closure type for `lam` given a lookup of local variable types.
+    Ty closureType(const LambdaExpr* lam, const std::function<Ty(const std::string&)>& localType) {
+        std::set<std::string> names;
+        namesIn(lam->body.get(), names);
+        namesInStmt(lam->blockBody.get(), names);
+        for (auto& p : lam->parameters) names.erase(p);
+        auto info = std::make_shared<ClosureInfo>();
+        info->lam = lam;
+        auto id = lambdaIds.find(lam);
+        if (id == lambdaIds.end()) id = lambdaIds.emplace(lam, (int)lambdaIds.size()).first;
+        info->id = id->second;
+        for (auto& n : names) {
+            Ty t = localType(n);
+            if (n == "this" && t.k != Ty::Unknown) fail("`this` cannot be used inside a lambda yet");
+            if (t.k == Ty::Unknown) continue;  // global, function or undefined name
+            info->names.push_back(n);
+            info->types.push_back(t);
+        }
+        Ty t;
+        t.k = Ty::Closure;
+        t.clo = info;
+        return t;
+    }
+
+    Ty lookupEnvLocal(Env& env, const std::string& name) {
+        if (name == "this") return env.hasThis ? Ty::structT(env.structName) : Ty::unknown();
+        for (auto it = env.scopes.rbegin(); it != env.scopes.rend(); ++it) {
+            auto f = it->find(name);
+            if (f != it->end()) return f->second;
+        }
+        return Ty::unknown();
+    }
+
+    // Return type of calling a closure / function value with these arguments.
+    Ty callResultType(const Ty& f, const std::vector<Ty>& args) {
+        if (f.k == Ty::FnRef) return inferInstanceReturn(f.fn, "", false, args, nullptr);
+        if (f.k == Ty::Closure) return inferLambdaReturn(f, args);
+        return Ty::unknown();
+    }
+
+    std::string lambdaKey(const Ty& clo, const std::vector<Ty>& args) {
+        std::string k = clo.str() + "(";
+        for (size_t i = 0; i < args.size(); ++i) k += (i ? "," : "") + args[i].str();
+        return k + ")";
+    }
+
+    Ty inferLambdaReturn(const Ty& clo, const std::vector<Ty>& args) {
+        const LambdaExpr* lam = clo.clo->lam;
+        if (args.size() != lam->parameters.size()) return Ty::unknown();
+        for (auto& a : args) if (!a.known()) return Ty::unknown();
+        std::string key = lambdaKey(clo, args);
+        auto inst = instances.find(key);
+        if (inst != instances.end()) return inst->second.ret;
+        auto rc = retCache.find(key);
+        if (rc != retCache.end()) return rc->second;
+        if (inferring.count(key)) return Ty::unknown();
+        inferring.insert(key);
+        Env env;
+        env.scopes.emplace_back();
+        for (size_t i = 0; i < clo.clo->names.size(); ++i) env.scopes.back()[clo.clo->names[i]] = clo.clo->types[i];
+        for (size_t i = 0; i < args.size(); ++i) env.scopes.back()[lam->parameters[i]] = args[i];
+        int savedLine = curLine;
+        Ty result;
+        if (lam->body) {
+            result = inferExpr(lam->body.get(), env);
+            for (auto& r : env.returns) result = merge(result, r);  // from `?` inside the body
+        } else {
+            inferStmt(lam->blockBody.get(), env);
+            result = combineReturns(env.returns);
+        }
+        curLine = savedLine;
+        inferring.erase(key);
+        if (result.known() || result.k == Ty::Void) retCache[key] = result;
+        return result;
+    }
+
     Ty inferExpr(const Expression* e, Env& env) {
         if (!e) return Ty::voidT();
         if (auto* n = dynamic_cast<const NumberExpr*>(e)) return n->isInteger ? Ty::intT() : Ty::floatT();
@@ -648,12 +1005,35 @@ public:
             if (l->value.holds_alternative<double>()) return Ty::floatT();
             if (l->value.holds_alternative<bool>()) return Ty::boolT();
             if (l->value.holds_alternative<std::string>()) return Ty::strT();
-            return Ty::unknown();
+            return Ty::optionT(Ty::unknown());  // None
         }
         if (dynamic_cast<const BoolExpr*>(e)) return Ty::boolT();
+        if (auto* lam = dynamic_cast<const LambdaExpr*>(e))
+            return closureType(lam, [&](const std::string& n) { return lookupEnvLocal(env, n); });
+        if (auto* tr = dynamic_cast<const TryExpr*>(e)) {
+            Ty t = inferExpr(tr->expression.get(), env);
+            if (t.k == Ty::Option) { env.returns.push_back(Ty::optionT(Ty::unknown())); return *t.elem; }
+            if (t.k == Ty::Result) { env.returns.push_back(Ty::resultT(Ty::unknown(), *t.err)); return *t.elem; }
+            return Ty::unknown();
+        }
+        if (auto* nc = dynamic_cast<const NullCoalesceExpr*>(e)) {
+            if (isNoneLiteral(nc->left.get())) return inferExpr(nc->right.get(), env);
+            Ty t = inferExpr(nc->left.get(), env);
+            if (t.k == Ty::Option || t.k == Ty::Result) return merge(*t.elem, inferExpr(nc->right.get(), env));
+            return t;
+        }
+        if (auto* mp = dynamic_cast<const MapExpr*>(e)) {
+            Ty v = Ty::unknown();
+            for (auto& [k, val] : mp->pairs) v = merge(v, inferExpr(val.get(), env));
+            return v.k == Ty::Unknown ? Ty::unknown() : Ty::mapT(v);
+        }
         if (dynamic_cast<const InterpolatedStringExpr*>(e)) return Ty::strT();
         if (dynamic_cast<const InputExpr*>(e)) return Ty::strT();
-        if (auto* v = dynamic_cast<const VariableExpr*>(e)) return lookupEnv(env, v->name);
+        if (auto* v = dynamic_cast<const VariableExpr*>(e)) {
+            Ty t = lookupEnv(env, v->name);
+            if (t.k == Ty::Unknown && functions.count(v->name)) return Ty::fnRefT(functions[v->name]);
+            return t;
+        }
         if (dynamic_cast<const ThisExpr*>(e)) return env.hasThis ? Ty::structT(env.structName) : Ty::unknown();
         if (auto* bin = dynamic_cast<const BinaryExpr*>(e)) {
             Ty l = inferExpr(bin->left.get(), env);
@@ -678,25 +1058,23 @@ public:
         if (auto* t = dynamic_cast<const TernaryExpr*>(e)) {
             Ty a = inferExpr(t->thenExpr.get(), env);
             Ty c = inferExpr(t->elseExpr.get(), env);
-            if (!a.known()) return c;
-            if (!c.known()) return a;
             if (a.isNum() && c.isNum())
                 return unifyNumeric(a, c, isIntLiteral(t->thenExpr.get()), isIntLiteral(t->elseExpr.get()), false);
-            return a;
+            return merge(a, c);
         }
         if (auto* c = dynamic_cast<const CastExpr*>(e)) return parseType(c->targetType);
         if (auto* li = dynamic_cast<const ListExpr*>(e)) {
             Ty el = Ty::unknown();
             for (size_t i = 0; i < li->elements.size(); ++i) {
                 Ty t = inferExpr(li->elements[i].get(), env);
-                if (!el.known()) el = t;
-                else if (el.isNum() && t.isNum()) el = unifyNumeric(el, t, false, isIntLiteral(li->elements[i].get()), false);
+                if (el.isNum() && t.isNum()) el = unifyNumeric(el, t, false, isIntLiteral(li->elements[i].get()), false);
+                else el = merge(el, t);
             }
             return el.known() ? Ty::arrayT(el) : Ty::unknown();
         }
         if (auto* ix = dynamic_cast<const IndexExpr*>(e)) {
             Ty o = inferExpr(ix->listExpr.get(), env);
-            if (o.k == Ty::Array) return *o.elem;
+            if (o.k == Ty::Array || o.k == Ty::Map) return *o.elem;
             if (o.k == Ty::Str) return Ty::strT();
             return Ty::unknown();
         }
@@ -706,6 +1084,12 @@ public:
                 if (enums.count(ov->name) && !lookupEnv(env, ov->name).known()) return Ty::enumT(ov->name);
             }
             Ty o = inferExpr(g->object.get(), env);
+            if (o.k == Ty::Enum && enums[o.name].hasData) {
+                auto& ei = enums[o.name];
+                for (size_t v = 0; v < ei.fieldNames.size(); ++v)
+                    for (size_t f = 0; f < ei.fieldNames[v].size(); ++f)
+                        if (ei.fieldNames[v][f] == g->name && v < ei.fieldTypes.size()) return ei.fieldTypes[v][f];
+            }
             if (o.k == Ty::Struct) {
                 auto& si = structInfo(o.name);
                 int idx = si.fieldIndex(g->name);
@@ -726,14 +1110,25 @@ public:
 
     Ty inferCall(const CallExpr* c, Env& env) {
         if (auto* v = dynamic_cast<const VariableExpr*>(c->callee.get())) {
-            if (structs.count(v->name) && !lookupEnv(env, v->name).known()) return Ty::structT(v->name);
+            Ty local = lookupEnv(env, v->name);
             std::vector<Ty> args;
             for (auto& a : c->arguments) args.push_back(inferExpr(a.get(), env));
+            if (local.isCallable()) return callResultType(local, args);
+            if (local.k == Ty::Unknown && !functions.count(v->name)) {
+                if (structs.count(v->name)) return Ty::structT(v->name);
+                Ty a0 = args.empty() ? Ty::unknown() : args[0];
+                if (v->name == "Some") return Ty::optionT(a0);
+                if (v->name == "Ok") return Ty::resultT(a0, Ty::unknown());
+                if (v->name == "Err") return Ty::resultT(Ty::unknown(), a0);
+            }
             return inferCallNamed(v->name, args, c, env);
         }
         if (auto* g = dynamic_cast<const GetExpr*>(c->callee.get())) {
             std::vector<Ty> args;
             for (auto& a : c->arguments) args.push_back(inferExpr(a.get(), env));
+            if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
+                if (enums.count(ov->name) && !lookupEnv(env, ov->name).known()) return Ty::enumT(ov->name);
+            }
             // Static method: Type.method()
             if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
                 if (structs.count(ov->name) && !lookupEnv(env, ov->name).known()) {
@@ -751,6 +1146,12 @@ public:
                 return inferInstanceReturn(m->second, o.name, true, args, c);
             }
             return builtinMethodType(o, g->name, args);
+        }
+        Ty f = inferExpr(c->callee.get(), env);
+        if (f.isCallable()) {
+            std::vector<Ty> args;
+            for (auto& a : c->arguments) args.push_back(inferExpr(a.get(), env));
+            return callResultType(f, args);
         }
         return Ty::unknown();
     }
@@ -822,19 +1223,8 @@ public:
         if (fn->body) inferStmt(fn->body.get(), env);
         curLine = savedLine;
         inferring.erase(key);
-        Ty result = Ty::voidT();
-        bool any = false;
-        for (auto& r : env.returns) {
-            if (!r.known()) continue;
-            if (!any) { result = r; any = true; continue; }
-            if (result.isNum() && r.isNum()) result = unifyNumeric(result, r, false, false, false);
-        }
-        if (!any) {
-            // Only value-less returns (void), or only returns we could not type yet.
-            for (auto& r : env.returns)
-                if (r.k != Ty::Void) return Ty::unknown();
-        }
-        retCache[key] = result;
+        Ty result = combineReturns(env.returns);
+        if (result.known() || result.k == Ty::Void) retCache[key] = result;
         return result;
     }
 
@@ -887,6 +1277,34 @@ public:
     void bindPatternTypes(const Pattern* p, const Ty& subj, Env& env) {
         if (auto* v = dynamic_cast<const VariablePattern*>(p)) env.scopes.back()[v->name] = subj;
         else if (auto* g = dynamic_cast<const GuardedPattern*>(p)) bindPatternTypes(g->pattern.get(), subj, env);
+        else if (auto* vp = dynamic_cast<const VariantPattern*>(p)) {
+            std::vector<Ty> fields = variantFieldTypes(vp, subj);
+            for (size_t i = 0; i < vp->args.size() && i < fields.size(); ++i)
+                bindPatternTypes(vp->args[i].get(), fields[i], env);
+        } else if (auto* sp = dynamic_cast<const StructPattern*>(p)) {
+            if (subj.k == Ty::Struct) {
+                auto& si = structInfo(subj.name);
+                for (auto& [f, sub] : sp->fields) {
+                    int idx = si.fieldIndex(f);
+                    if (idx >= 0) bindPatternTypes(sub.get(), si.types[idx], env);
+                }
+            }
+        }
+    }
+
+    // Payload types a variant pattern destructures (empty if none / mismatch).
+    std::vector<Ty> variantFieldTypes(const VariantPattern* vp, const Ty& subj) {
+        if (vp->enumName.empty()) {
+            if (subj.k == Ty::Option && vp->variant == "Some") return {*subj.elem};
+            if (subj.k == Ty::Result && vp->variant == "Ok") return {*subj.elem};
+            if (subj.k == Ty::Result && vp->variant == "Err") return {*subj.err};
+            return {};
+        }
+        auto it = enums.find(vp->enumName);
+        if (it == enums.end() || !it->second.hasData) return {};
+        int idx = it->second.variantIndex(vp->variant);
+        if (idx < 0 || idx >= (int)it->second.fieldTypes.size()) return {};
+        return it->second.fieldTypes[idx];
     }
 
     Ty forVarType(const Expression* it, Env& env) {
@@ -909,13 +1327,28 @@ public:
         }
         Ty t = inferExpr(it, env);
         if (t.k == Ty::Array) return *t.elem;
-        if (t.k == Ty::Str) return Ty::strT();
+        if (t.k == Ty::Str || t.k == Ty::Map) return Ty::strT();
         return Ty::unknown();
     }
 
     // ---- builtin result types (must match emitBuiltin)
+    // Function-call forms that are the same as a method on the first argument.
+    static const std::map<std::string, std::string>& methodForms() {
+        static const std::map<std::string, std::string> m = {
+            {"map", "map"}, {"filter", "filter"}, {"reduce", "reduce"}, {"foreach", "each"},
+            {"find", "find"}, {"any", "any"}, {"all", "all"}, {"sort_by", "sort_by"}, {"flat_map", "flat_map"},
+            {"take", "take"}, {"drop", "drop"}, {"count", "count"}, {"map_keys", "keys"},
+            {"map_values", "values"}, {"map_has", "has"}, {"map_remove", "remove"}, {"map_size", "len"},
+            {"map_set", "set"}, {"map_get", "get_or"},
+        };
+        return m;
+    }
+
     Ty builtinType(const std::string& name, const std::vector<Ty>& a) {
         auto arg = [&](size_t i) { return i < a.size() ? a[i] : Ty::unknown(); };
+        auto mf = methodForms().find(name);
+        if (mf != methodForms().end() && !a.empty() && (a[0].k == Ty::Array || a[0].k == Ty::Map))
+            return builtinMethodType(a[0], mf->second, std::vector<Ty>(a.begin() + 1, a.end()));
         if (name == "len" || name == "str_length" || name == "list_length") return Ty::intT();
         if (name == "str" || name == "core_to_string") return Ty::strT();
         if (name == "int" || name == "core_to_int") return Ty::intT();
@@ -955,8 +1388,36 @@ public:
     }
 
     Ty builtinMethodType(const Ty& o, const std::string& m, const std::vector<Ty>& args) {
-        (void)args;
+        auto arg = [&](size_t i) { return i < args.size() ? args[i] : Ty::unknown(); };
+        if (o.k == Ty::Option || o.k == Ty::Result) {
+            if (m == "is_some" || m == "is_none" || m == "is_ok" || m == "is_err") return Ty::boolT();
+            if (m == "unwrap" || m == "expect" || m == "unwrap_or") return *o.elem;
+            if (m == "unwrap_err" && o.k == Ty::Result) return *o.err;
+            return Ty::unknown();
+        }
+        if (o.k == Ty::Map) {
+            if (m == "len" || m == "length" || m == "size") return Ty::intT();
+            if (m == "has" || m == "contains_key" || m == "contains" || m == "remove" || m == "is_empty") return Ty::boolT();
+            if (m == "keys") return Ty::arrayT(Ty::strT());
+            if (m == "values") return Ty::arrayT(*o.elem);
+            if (m == "get") return Ty::optionT(*o.elem);
+            if (m == "get_or") return *o.elem;
+            if (m == "set") return Ty::voidT();
+            return Ty::unknown();
+        }
         if (o.k == Ty::Array) {
+            const Ty& et = *o.elem;
+            if (m == "map") {
+                Ty r = callResultType(arg(0), {et});
+                return r.k == Ty::Unknown ? r : Ty::arrayT(r);
+            }
+            if (m == "flat_map") return callResultType(arg(0), {et});
+            if (m == "filter" || m == "sort_by" || m == "take" || m == "drop") return o;
+            if (m == "reduce") return arg(0);
+            if (m == "find") return Ty::optionT(et);
+            if (m == "any" || m == "all") return Ty::boolT();
+            if (m == "count" || m == "index_of") return Ty::intT();
+            if (m == "each" || m == "for_each") return Ty::voidT();
             if (m == "len" || m == "length") return Ty::intT();
             if (m == "push" || m == "reverse" || m == "sort") return o;
             if (m == "pop" || m == "first" || m == "last") return *o.elem;
@@ -1089,8 +1550,45 @@ public:
                 return call("yen_bool_to_str", ptrTy(), {i8()}, {toI8(v.v)});
             case Ty::Enum: {
                 auto& ei = enums[v.t.name];
+                if (ei.hasData) return dataEnumToStr(v);
                 auto* slot = b->CreateGEP(ei.names->getValueType(), ei.names, {ci64(0), v.v});
                 return b->CreateLoad(ptrTy(), slot);
+            }
+            case Ty::Option: case Ty::Result: {
+                auto* goodBB = newBB("str.good");
+                auto* badBB = newBB("str.bad");
+                auto* endBB = newBB("str.end");
+                b->CreateCondBr(isGood(v), goodBB, badBB);
+                b->SetInsertPoint(goodBB);
+                llvm::Value* gs = concat(concat(strConst(v.t.k == Ty::Option ? "Some(" : "Ok("), toStr(payload(v))),
+                                         strConst(")"));
+                auto* gEnd = b->GetInsertBlock();
+                b->CreateBr(endBB);
+                b->SetInsertPoint(badBB);
+                llvm::Value* bs = v.t.k == Ty::Option
+                    ? strConst("None")
+                    : concat(concat(strConst("Err("), toStr(errPayload(v))), strConst(")"));
+                auto* bEnd = b->GetInsertBlock();
+                b->CreateBr(endBB);
+                b->SetInsertPoint(endBB);
+                auto* phi = b->CreatePHI(ptrTy(), 2);
+                phi->addIncoming(gs, gEnd);
+                phi->addIncoming(bs, bEnd);
+                return phi;
+            }
+            case Ty::Map: {
+                TV keys(call("yen_map_keys", ptrTy(), {ptrTy()}, {v.v}), Ty::arrayT(Ty::strT()));
+                TV vals(call("yen_map_values", ptrTy(), {ptrTy()}, {v.v}), Ty::arrayT(*v.t.elem));
+                llvm::Value* acc = entryAlloca(ptrTy(), "mapstr");
+                b->CreateStore(strConst("{"), acc);
+                forEachElement(keys, [&](llvm::Value* idx, const TV& k) {
+                    llvm::Value* sep = b->CreateSelect(b->CreateICmpEQ(idx, ci64(0)), strConst(""), strConst(", "));
+                    llvm::Value* s2 = concat(concat(b->CreateLoad(ptrTy(), acc), sep), k.v);
+                    llvm::Value* vp = b->CreateInBoundsGEP(llType(*v.t.elem), arrData(vals.v), idx);
+                    TV val(b->CreateLoad(llType(*v.t.elem), vp), *v.t.elem);
+                    b->CreateStore(concat(concat(s2, strConst(": ")), toStr(val)), acc);
+                });
+                return concat(b->CreateLoad(ptrTy(), acc), strConst("}"));
             }
             case Ty::Struct: {
                 auto& si = structInfo(v.t.name);
@@ -1118,6 +1616,32 @@ public:
             default: break;
         }
         fail("cannot convert `" + v.t.str() + "` to string");
+    }
+
+    llvm::Value* dataEnumToStr(const TV& v) {
+        auto& ei = enums[v.t.name];
+        auto* endBB = newBB("enumstr.end");
+        auto* acc = entryAlloca(ptrTy(), "enumstr");
+        auto* sw = b->CreateSwitch(enumTag(v), endBB, (unsigned)ei.variants.size());
+        for (size_t i = 0; i < ei.variants.size(); ++i) {
+            auto* bb = newBB("enumstr." + ei.variants[i]);
+            sw->addCase(llvm::cast<llvm::ConstantInt>(ci64((int64_t)i)), bb);
+            b->SetInsertPoint(bb);
+            llvm::Value* str = strConst(v.t.name + "." + ei.variants[i]);
+            auto fields = enumFields(v, (int)i);
+            if (!fields.empty()) {
+                str = concat(str, strConst("("));
+                for (size_t f = 0; f < fields.size(); ++f) {
+                    if (f) str = concat(str, strConst(", "));
+                    str = concat(str, toStr(fields[f]));
+                }
+                str = concat(str, strConst(")"));
+            }
+            b->CreateStore(str, acc);
+            b->CreateBr(endBB);
+        }
+        b->SetInsertPoint(endBB);
+        return b->CreateLoad(ptrTy(), acc);
     }
 
     llvm::Value* concat(llvm::Value* a, llvm::Value* c) {
@@ -1187,6 +1711,34 @@ public:
     }
 
     // ======================================================================
+    // MAPS ({string: V}, insertion-ordered hash maps)
+    // ======================================================================
+    llvm::Value* mapKey(const Expression* e) {
+        TV k = emitExpr(e);
+        if (k.t.k != Ty::Str) fail("map keys must be strings, found `" + k.t.str() + "`");
+        return k.v;
+    }
+
+    llvm::Value* mapSlotOrPanic(const TV& m, const Expression* keyExpr) {
+        return call("yen_map_get_or_panic", ptrTy(), {ptrTy(), ptrTy(), i64()}, {m.v, mapKey(keyExpr), lineConst()});
+    }
+
+    TV emitMapLiteral(const MapExpr* mp, const Ty* hint) {
+        Ty mt = hint && hint->k == Ty::Map ? *hint : typeOfNow(mp);
+        if (mt.k != Ty::Map || !mt.known()) {
+            if (mp->pairs.empty()) fail("cannot infer the value type of `{}`; annotate it (e.g. `let m: {string: int} = {};`)");
+            fail("cannot infer the type of this map literal (all values must have one type)");
+        }
+        llvm::Value* m = call("yen_map_new", ptrTy(), {i64()}, {ci64(sizeOf(*mt.elem))});
+        for (auto& [k, v] : mp->pairs) {
+            llvm::Value* key = mapKey(k.get());
+            TV val = emitAs(v.get(), *mt.elem, "map value");
+            b->CreateStore(val.v, call("yen_map_put_slot", ptrTy(), {ptrTy(), ptrTy()}, {m, key}));
+        }
+        return {m, mt};
+    }
+
+    // ======================================================================
     // EQUALITY / COMPARISON
     // ======================================================================
     llvm::Value* emitEq(TV l, TV r, const Expression* le, const Expression* re) {
@@ -1198,7 +1750,29 @@ public:
         }
         if (l.t != r.t) fail("cannot compare `" + l.t.str() + "` with `" + r.t.str() + "`");
         switch (l.t.k) {
-            case Ty::Bool: case Ty::Enum: return b->CreateICmpEQ(l.v, r.v);
+            case Ty::Enum:
+                if (enums[l.t.name].hasData) fail("`==` is not supported for enums with data; use match");
+                return b->CreateICmpEQ(l.v, r.v);
+            case Ty::Option: {
+                // Equal when both None, or both Some with equal payloads.
+                llvm::Value* ls = isGood(l);
+                llvm::Value* rs = isGood(r);
+                llvm::Value* sameTag = b->CreateICmpEQ(ls, rs);
+                auto* entryBB = b->GetInsertBlock();
+                auto* cmpBB = newBB("opteq.cmp");
+                auto* endBB = newBB("opteq.end");
+                b->CreateCondBr(b->CreateAnd(ls, rs), cmpBB, endBB);
+                b->SetInsertPoint(cmpBB);
+                llvm::Value* eq = emitEq(payload(l), payload(r), nullptr, nullptr);
+                auto* cmpEnd = b->GetInsertBlock();
+                b->CreateBr(endBB);
+                b->SetInsertPoint(endBB);
+                auto* phi = b->CreatePHI(i1(), 2);
+                phi->addIncoming(sameTag, entryBB);
+                phi->addIncoming(eq, cmpEnd);
+                return phi;
+            }
+            case Ty::Bool: return b->CreateICmpEQ(l.v, r.v);
             case Ty::Str: {
                 llvm::Value* c = call("yen_str_cmp", i64(), {ptrTy(), ptrTy()}, {l.v, r.v});
                 return b->CreateICmpEQ(c, ci64(0));
@@ -1271,7 +1845,8 @@ public:
             if (l->value.holds_alternative<bool>()) return {b->getInt1(l->value.get<bool>()), Ty::boolT()};
             if (l->value.holds_alternative<std::string>())
                 return {strConst(l->value.get<std::string>()), Ty::strT()};
-            fail("unsupported literal");
+            if (hint && hint->k == Ty::Option && hint->known()) return noneOf(*hint);
+            fail("cannot infer the type of `None`; give the variable or return a type (e.g. `Option<int>`)");
         }
         if (auto* bo = dynamic_cast<const BoolExpr*>(e)) return {b->getInt1(bo->value), Ty::boolT()};
         if (auto* is = dynamic_cast<const InterpolatedStringExpr*>(e)) return emitInterpolated(is);
@@ -1283,8 +1858,10 @@ public:
         if (auto* v = dynamic_cast<const VariableExpr*>(e)) {
             VarRef r;
             if (lookupVar(v->name, r)) return {b->CreateLoad(llType(r.t), r.ptr, v->name), r.t};
-            if (functions.count(v->name))
-                fail("functions are not first-class values in yenc yet (`" + v->name + "`)");
+            if (functions.count(v->name)) {
+                Ty t = Ty::fnRefT(functions[v->name]);
+                return {llvm::Constant::getNullValue(llType(t)), t};
+            }
             fail("cannot find value `" + v->name + "` in this scope");
         }
         if (dynamic_cast<const ThisExpr*>(e)) {
@@ -1331,6 +1908,10 @@ public:
         if (auto* li = dynamic_cast<const ListExpr*>(e)) return emitList(li, hint);
         if (auto* ix = dynamic_cast<const IndexExpr*>(e)) {
             TV o = emitExpr(ix->listExpr.get());
+            if (o.t.k == Ty::Map) {
+                llvm::Value* p = mapSlotOrPanic(o, ix->indexExpr.get());
+                return {b->CreateLoad(llType(*o.t.elem), p), *o.t.elem};
+            }
             if (o.t.k == Ty::Array) {
                 llvm::Value* p = elemPtr(o, indexValue(ix->indexExpr.get()));
                 return {b->CreateLoad(llType(*o.t.elem), p), *o.t.elem};
@@ -1356,14 +1937,28 @@ public:
         if (auto* g = dynamic_cast<const GetExpr*>(e)) {
             if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
                 VarRef dummy;
-                if (enums.count(ov->name) && !lookupVar(ov->name, dummy)) {
-                    auto& ei = enums[ov->name];
-                    for (size_t i = 0; i < ei.variants.size(); ++i)
-                        if (ei.variants[i] == g->name) return {ci64((int64_t)i), Ty::enumT(ov->name)};
-                    fail("enum `" + ov->name + "` has no variant `" + g->name + "`");
-                }
+                if (enums.count(ov->name) && !lookupVar(ov->name, dummy))
+                    return emitEnumCtor(ov->name, g->name, nullptr);
             }
             auto lv = emitLValue(g->object.get());
+            if (lv.t.k == Ty::Enum && enums[lv.t.name].hasData) {
+                // Field of a variant: checked at runtime, like an unwrap.
+                auto& ei = enums[lv.t.name];
+                int found = -1, fidx = -1;
+                for (size_t v = 0; v < ei.fieldNames.size(); ++v)
+                    for (size_t f = 0; f < ei.fieldNames[v].size(); ++f)
+                        if (ei.fieldNames[v][f] == g->name) {
+                            if (found >= 0) fail("field `" + g->name + "` exists in several variants of `" +
+                                                 lv.t.name + "`; use match");
+                            found = (int)v; fidx = (int)f;
+                        }
+                if (found < 0) fail("enum `" + lv.t.name + "` has no field `" + g->name + "`");
+                TV val(b->CreateLoad(llType(lv.t), lv.ptr), lv.t);
+                panicIf(b->CreateICmpNE(enumTag(val), ci64(found)),
+                        "field `" + g->name + "` read from a `" + lv.t.name + "` that is not `" + lv.t.name + "." +
+                        ei.variants[found] + "`");
+                return enumFields(val, found)[fidx];
+            }
             if (lv.t.k == Ty::Struct) {
                 auto& si = structInfo(lv.t.name);
                 int idx = si.fieldIndex(g->name);
@@ -1383,18 +1978,31 @@ public:
             std::vector<TV> args{emitExpr(p->value.get())};
             return callNamed(fv->name, args, nullptr);
         }
-        if (auto* c = dynamic_cast<const CallExpr*>(e)) return emitCall(c);
-        if (dynamic_cast<const LambdaExpr*>(e))
-            fail("lambdas/closures are not supported by yenc yet; use a named `func`");
+        if (auto* c = dynamic_cast<const CallExpr*>(e)) return emitCall(c, hint);
+        if (auto* lam = dynamic_cast<const LambdaExpr*>(e)) return emitLambda(lam);
+        if (auto* tr = dynamic_cast<const TryExpr*>(e)) return emitTry(tr);
+        if (auto* nc = dynamic_cast<const NullCoalesceExpr*>(e)) return emitCoalesce(nc);
+        if (auto* mp = dynamic_cast<const MapExpr*>(e)) return emitMapLiteral(mp, hint);
         if (dynamic_cast<const RangeExpr*>(e))
             fail("ranges can only be used in `for` loops in yenc");
-        if (dynamic_cast<const MapExpr*>(e))
-            fail("maps are not supported by yenc yet; use a struct or arrays");
         fail("this expression is not supported by yenc yet");
+    }
+
+    static bool isNoneLiteral(const Expression* e) {
+        auto* l = dynamic_cast<const LiteralExpr*>(e);
+        return l && l->value.holds_alternative<std::monostate>();
     }
 
     TV emitBinary(const BinaryExpr* bin, const Ty* hint) {
         BinaryOp op = bin->op;
+        if ((op == BinaryOp::Equal || op == BinaryOp::NotEqual) &&
+            (isNoneLiteral(bin->left.get()) || isNoneLiteral(bin->right.get()))) {
+            const Expression* other = isNoneLiteral(bin->left.get()) ? bin->right.get() : bin->left.get();
+            TV o = emitExpr(other);
+            if (o.t.k != Ty::Option) fail("only an Option can be compared with `None`, found `" + o.t.str() + "`");
+            llvm::Value* some = isGood(o);
+            return {op == BinaryOp::Equal ? b->CreateNot(some) : some, Ty::boolT()};
+        }
         if (op == BinaryOp::And || op == BinaryOp::Or) {
             TV l = emitExpr(bin->left.get());
             llvm::Value* lb = toBool(l, "operand of `&&`/`||`");
@@ -1503,6 +2111,11 @@ public:
     }
 
     llvm::Value* emitContains(const TV& coll, const TV& item) {
+        if (coll.t.k == Ty::Map) {
+            if (item.t.k != Ty::Str) fail("map keys are strings");
+            llvm::Value* p = call("yen_map_get", ptrTy(), {ptrTy(), ptrTy()}, {coll.v, item.v});
+            return b->CreateICmpNE(p, llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx)));
+        }
         if (coll.t.k == Ty::Str) {
             if (item.t.k != Ty::Str) fail("`in` on a string needs a string on the left");
             return fromI8(call("yen_str_contains", i8(), {ptrTy(), ptrTy()}, {coll.v, item.v}));
@@ -1659,6 +2272,7 @@ public:
         }
         if (auto* ix = dynamic_cast<const IndexExpr*>(e)) {
             TV o = emitExpr(ix->listExpr.get());
+            if (o.t.k == Ty::Map) return {mapSlotOrPanic(o, ix->indexExpr.get()), *o.t.elem};
             if (o.t.k == Ty::Array) return {elemPtr(o, indexValue(ix->indexExpr.get())), *o.t.elem};
             if (o.t.k == Ty::Str) fail("strings are immutable; build a new string instead");
         }
@@ -1667,6 +2281,259 @@ public:
         auto* tmp = entryAlloca(llType(v.t), "tmp");
         b->CreateStore(v.v, tmp);
         return {tmp, v.t};
+    }
+
+    // ======================================================================
+    // OPTION / RESULT / ENUM VALUES
+    // ======================================================================
+    llvm::BasicBlock* newBB(const std::string& name) { return llvm::BasicBlock::Create(*ctx, name, cur->fn); }
+
+    TV noneOf(const Ty& opt) { return {llvm::Constant::getNullValue(llType(opt)), opt}; }
+    TV someOf(const Ty& opt, const TV& v) {
+        llvm::Value* agg = llvm::Constant::getNullValue(llType(opt));
+        agg = b->CreateInsertValue(agg, b->getTrue(), {0});
+        return {b->CreateInsertValue(agg, implicitConvert(v, *opt.elem, "Some(...)").v, {1}), opt};
+    }
+    TV okOf(const Ty& res, const TV& v) {
+        llvm::Value* agg = llvm::Constant::getNullValue(llType(res));
+        agg = b->CreateInsertValue(agg, b->getTrue(), {0});
+        return {b->CreateInsertValue(agg, implicitConvert(v, *res.elem, "Ok(...)").v, {1}), res};
+    }
+    TV errOf(const Ty& res, const TV& e) {
+        llvm::Value* agg = llvm::Constant::getNullValue(llType(res));
+        return {b->CreateInsertValue(agg, implicitConvert(e, *res.err, "Err(...)").v, {2}), res};
+    }
+    llvm::Value* isGood(const TV& v) { return b->CreateExtractValue(v.v, {0}); }  // Some / Ok
+    TV payload(const TV& v) { return {b->CreateExtractValue(v.v, {1}), *v.t.elem}; }
+    TV errPayload(const TV& v) { return {b->CreateExtractValue(v.v, {2}), *v.t.err}; }
+
+    llvm::Value* enumTag(const TV& v) {
+        return enums[v.t.name].hasData ? b->CreateExtractValue(v.v, {0}) : v.v;
+    }
+
+    TV makeEnumValue(const std::string& en, int idx, const std::vector<TV>& fields) {
+        auto& ei = enums[en];
+        Ty t = Ty::enumT(en);
+        if (!ei.hasData) return {ci64(idx), t};
+        auto* tmp = entryAlloca(ei.llty, "variant");
+        b->CreateStore(llvm::Constant::getNullValue(ei.llty), tmp);
+        b->CreateStore(ci64(idx), b->CreateStructGEP(ei.llty, tmp, 0));
+        if (!fields.empty()) {
+            llvm::Value* agg = llvm::UndefValue::get(ei.variantTys[idx]);
+            for (size_t i = 0; i < fields.size(); ++i) agg = b->CreateInsertValue(agg, fields[i].v, {(unsigned)i});
+            b->CreateStore(agg, b->CreateStructGEP(ei.llty, tmp, 1));
+        }
+        return {b->CreateLoad(ei.llty, tmp), t};
+    }
+
+    std::vector<TV> enumFields(const TV& v, int idx) {
+        auto& ei = enums[v.t.name];
+        std::vector<TV> out;
+        if (!ei.hasData || ei.fieldTypes[idx].empty()) return out;
+        auto* tmp = entryAlloca(ei.llty, "variant");
+        b->CreateStore(v.v, tmp);
+        llvm::Value* st = b->CreateLoad(ei.variantTys[idx], b->CreateStructGEP(ei.llty, tmp, 1));
+        for (size_t i = 0; i < ei.fieldTypes[idx].size(); ++i)
+            out.push_back({b->CreateExtractValue(st, {(unsigned)i}), ei.fieldTypes[idx][i]});
+        return out;
+    }
+
+    TV emitEnumCtor(const std::string& en, const std::string& variant, const CallExpr* c) {
+        auto& ei = enums[en];
+        int idx = ei.variantIndex(variant);
+        if (idx < 0) fail("enum `" + en + "` has no variant `" + variant + "`");
+        size_t n = ei.hasData ? ei.fieldTypes[idx].size() : 0;
+        if (!c) {
+            if (n) fail("`" + en + "." + variant + "` needs its data: `" + en + "." + variant + "(...)`");
+            return makeEnumValue(en, idx, {});
+        }
+        if (c->arguments.size() != n)
+            fail("`" + en + "." + variant + "` takes " + std::to_string(n) + " value(s), got " +
+                 std::to_string(c->arguments.size()));
+        std::vector<const Expression*> slots(n, nullptr);
+        size_t pos = 0;
+        for (size_t i = 0; i < c->arguments.size(); ++i) {
+            std::string nm = i < c->argumentNames.size() ? c->argumentNames[i] : "";
+            if (nm.empty()) { slots[pos++] = c->arguments[i].get(); continue; }
+            size_t k = 0;
+            while (k < n && ei.fieldNames[idx][k] != nm) ++k;
+            if (k == n) fail("variant `" + en + "." + variant + "` has no field `" + nm + "`");
+            slots[k] = c->arguments[i].get();
+        }
+        std::vector<TV> vals;
+        for (size_t i = 0; i < n; ++i) {
+            if (!slots[i]) fail("missing field `" + ei.fieldNames[idx][i] + "` for `" + en + "." + variant + "`");
+            vals.push_back(emitAs(slots[i], ei.fieldTypes[idx][i], "field `" + ei.fieldNames[idx][i] + "`"));
+        }
+        return makeEnumValue(en, idx, vals);
+    }
+
+    // Some(x) / Ok(x) / Err(e), typed from the expected type when available.
+    TV emitWrapCtor(const std::string& ctor, const CallExpr* c, const Ty* hint) {
+        if (c->arguments.size() != 1) fail("`" + ctor + "` takes exactly one value");
+        const Expression* arg = c->arguments[0].get();
+        if (ctor == "Some") {
+            if (hint && hint->k == Ty::Option && hint->elem->known())
+                return someOf(*hint, emitAs(arg, *hint->elem, "Some(...)"));
+            TV v = emitExpr(arg);
+            return someOf(Ty::optionT(v.t), v);
+        }
+        Ty want = hint && hint->k == Ty::Result ? *hint : typeOfNow(c);
+        if (want.k != Ty::Result || !want.known())
+            fail("cannot infer the full type of `" + ctor + "(...)`; annotate the return or variable type "
+                 "(e.g. `-> Result<int, string>`)");
+        if (ctor == "Ok") return okOf(want, emitAs(arg, *want.elem, "Ok(...)"));
+        return errOf(want, emitAs(arg, *want.err, "Err(...)"));
+    }
+
+    TV emitTry(const TryExpr* tr) {
+        TV v = emitExpr(tr->expression.get());
+        if (v.t.k != Ty::Option && v.t.k != Ty::Result)
+            fail("`?` needs an Option or Result, found `" + v.t.str() + "`");
+        if (!cur || cur->isMain)
+            fail("`?` can only be used inside a function that returns Option or Result");
+        if (v.t.k == Ty::Option && cur->ret.k != Ty::Option)
+            fail("`?` on an Option needs `" + cur->displayName + "` to return an Option (it returns `" + cur->ret.str() + "`)");
+        if (v.t.k == Ty::Result && (cur->ret.k != Ty::Result || *cur->ret.err != *v.t.err))
+            fail("`?` on `" + v.t.str() + "` needs `" + cur->displayName + "` to return Result<_, " + v.t.err->str() +
+                 "> (it returns `" + cur->ret.str() + "`)");
+        auto* okBB = newBB("try.ok");
+        auto* failBB = newBB("try.fail");
+        b->CreateCondBr(isGood(v), okBB, failBB, llvm::MDBuilder(*ctx).createBranchWeights(1 << 20, 1));
+        b->SetInsertPoint(failBB);
+        TV early = v.t.k == Ty::Option ? noneOf(cur->ret) : errOf(cur->ret, errPayload(v));
+        emitDefersDownTo(0);
+        b->CreateRet(early.v);
+        b->SetInsertPoint(okBB);
+        return payload(v);
+    }
+
+    TV emitCoalesce(const NullCoalesceExpr* nc) {
+        if (isNoneLiteral(nc->left.get())) return emitExpr(nc->right.get());
+        TV l = emitExpr(nc->left.get());
+        if (l.t.k != Ty::Option && l.t.k != Ty::Result)
+            fail("`??` needs an Option or Result on the left, found `" + l.t.str() + "`");
+        auto* okBB = newBB("coalesce.some");
+        auto* elseBB = newBB("coalesce.none");
+        auto* endBB = newBB("coalesce.end");
+        b->CreateCondBr(isGood(l), okBB, elseBB);
+        b->SetInsertPoint(okBB);
+        TV a = payload(l);
+        auto* aEnd = b->GetInsertBlock();
+        b->CreateBr(endBB);
+        b->SetInsertPoint(elseBB);
+        TV z = emitAs(nc->right.get(), a.t, "`??` default");
+        auto* zEnd = b->GetInsertBlock();
+        b->CreateBr(endBB);
+        b->SetInsertPoint(endBB);
+        auto* phi = b->CreatePHI(llType(a.t), 2);
+        phi->addIncoming(a.v, aEnd);
+        phi->addIncoming(z.v, zEnd);
+        return {phi, a.t};
+    }
+
+    // ======================================================================
+    // CLOSURES & FUNCTION VALUES
+    // ======================================================================
+    TV emitLambda(const LambdaExpr* lam) {
+        Ty t = closureType(lam, [&](const std::string& n) -> Ty {
+            if (n == "this") return cur && cur->thisPtr ? Ty::structT(cur->structName) : Ty::unknown();
+            Var* v = lookupLocal(n);
+            return v ? v->t : Ty::unknown();
+        });
+        llvm::Value* agg = llvm::Constant::getNullValue(llType(t));
+        for (size_t i = 0; i < t.clo->names.size(); ++i) {
+            Var* v = lookupLocal(t.clo->names[i]);
+            agg = b->CreateInsertValue(agg, b->CreateLoad(llType(v->t), v->ptr), {(unsigned)i});
+        }
+        // Without parameters the body has one possible typing: check it now.
+        if (lam->parameters.empty()) getLambdaInstance(t, {});
+        return {agg, t};
+    }
+
+    TV callValue(const TV& f, std::vector<TV> args) {
+        if (f.t.k == Ty::FnRef) {
+            if (args.size() != f.t.fn->parameters.size())
+                fail("`" + f.t.fn->name + "` takes " + std::to_string(f.t.fn->parameters.size()) + " argument(s)");
+            for (size_t i = 0; i < args.size(); ++i) {
+                const std::string& ann = i < f.t.fn->parameterTypes.size() ? f.t.fn->parameterTypes[i] : "";
+                if (!ann.empty()) args[i] = implicitConvert(args[i], parseType(ann), "argument");
+            }
+            return callInstance(f.t.fn, "", nullptr, args);
+        }
+        if (f.t.k != Ty::Closure) fail("a value of type `" + f.t.str() + "` is not callable");
+        std::vector<Ty> argTys;
+        for (auto& a : args) argTys.push_back(a.t);
+        FnInstance& inst = getLambdaInstance(f.t, argTys);
+        auto* env = entryAlloca(llType(f.t), "env");
+        b->CreateStore(f.v, env);
+        std::vector<llvm::Value*> vs{env};
+        for (auto& a : args) vs.push_back(a.v);
+        llvm::Value* r = b->CreateCall(inst.fn, vs);
+        return {inst.ret.k == Ty::Void ? nullptr : r, inst.ret};
+    }
+
+    FnInstance& getLambdaInstance(const Ty& clo, const std::vector<Ty>& argTys) {
+        const LambdaExpr* lam = clo.clo->lam;
+        if (argTys.size() != lam->parameters.size())
+            fail("this lambda takes " + std::to_string(lam->parameters.size()) + " argument(s), got " +
+                 std::to_string(argTys.size()));
+        std::string key = lambdaKey(clo, argTys);
+        auto it = instances.find(key);
+        if (it != instances.end()) return it->second;
+        Ty ret = inferLambdaReturn(clo, argTys);
+        if (!ret.known() && ret.k != Ty::Void) fail("cannot infer the result type of this lambda");
+
+        std::vector<llvm::Type*> lps{ptrTy()};
+        for (auto& p : argTys) lps.push_back(llType(p));
+        auto* f = llvm::Function::Create(llvm::FunctionType::get(llType(ret), lps, false),
+                                         llvm::Function::InternalLinkage, "yen.lambda." + key, mod.get());
+        FnInstance& inst = instances[key];
+        inst = FnInstance{f, argTys, ret, false};
+
+        auto savedIP = b->saveIP();
+        FnCtx* savedCtx = cur;
+        FnCtx fc;
+        fc.fn = f;
+        fc.ret = ret;
+        fc.displayName = "lambda";
+        cur = &fc;
+        b->SetInsertPoint(llvm::BasicBlock::Create(*ctx, "entry", f));
+        pushScope();
+        auto argIt = f->arg_begin();
+        llvm::Value* env = &*argIt++;
+        llvm::Type* envTy = llType(clo);
+        for (size_t i = 0; i < clo.clo->names.size(); ++i) {
+            const Ty& ct = clo.clo->types[i];
+            llvm::Value* v = b->CreateLoad(llType(ct), b->CreateStructGEP(envTy, env, (unsigned)i));
+            defineLocal(clo.clo->names[i], TV(v, ct), false);
+            cur->scopes.back().vars[clo.clo->names[i]].captured = true;
+        }
+        for (size_t i = 0; i < argTys.size(); ++i, ++argIt) {
+            argIt->setName(lam->parameters[i]);
+            defineLocal(lam->parameters[i], TV(&*argIt, argTys[i]), true);
+        }
+        if (lam->body) {
+            if (ret.k == Ty::Void) {
+                emitExpr(lam->body.get());
+                if (!terminated()) b->CreateRetVoid();
+            } else {
+                TV v = emitAs(lam->body.get(), ret, "lambda result");
+                if (!terminated()) b->CreateRet(v.v);
+            }
+            cur->scopes.pop_back();
+        } else {
+            emitStmt(lam->blockBody.get());
+            if (!terminated()) {
+                popScope();
+                finishBody("lambda");
+            } else {
+                cur->scopes.pop_back();
+            }
+        }
+        cur = savedCtx;
+        b->restoreIP(savedIP);
+        return inst;
     }
 
     // ======================================================================
@@ -1704,10 +2571,19 @@ public:
         return out;
     }
 
-    TV emitCall(const CallExpr* c) {
+    TV emitCall(const CallExpr* c, const Ty* hint = nullptr) {
         if (auto* v = dynamic_cast<const VariableExpr*>(c->callee.get())) {
             VarRef dummy;
             bool shadowed = lookupVar(v->name, dummy);
+            if (shadowed && dummy.t.isCallable()) {
+                TV f(b->CreateLoad(llType(dummy.t), dummy.ptr), dummy.t);
+                std::vector<TV> args;
+                for (auto& a : c->arguments) args.push_back(emitExpr(a.get()));
+                return callValue(f, args);
+            }
+            if (!shadowed && !functions.count(v->name) &&
+                (v->name == "Some" || v->name == "Ok" || v->name == "Err"))
+                return emitWrapCtor(v->name, c, hint);
             if (!shadowed && structs.count(v->name)) return emitConstructor(v->name, c);
             if (!shadowed && functions.count(v->name)) {
                 const FunctionStmt* fn = functions[v->name];
@@ -1723,9 +2599,11 @@ public:
             return callNamed(v->name, args, c);
         }
         if (auto* g = dynamic_cast<const GetExpr*>(c->callee.get())) {
-            // Static method: Type.method(...)
+            // Static method: Type.method(...), or enum variant: Enum.Variant(...)
             if (auto* ov = dynamic_cast<const VariableExpr*>(g->object.get())) {
                 VarRef dummy;
+                if (enums.count(ov->name) && !lookupVar(ov->name, dummy))
+                    return emitEnumCtor(ov->name, g->name, c);
                 if (structs.count(ov->name) && !lookupVar(ov->name, dummy)) {
                     auto& si = structs[ov->name];
                     auto m = si.methods.find(g->name);
@@ -1747,7 +2625,11 @@ public:
             for (auto& a : c->arguments) args.push_back(emitExpr(a.get(), o.t.k == Ty::Array ? o.t.elem.get() : nullptr));
             return builtinMethod(o, g->name, args, c);
         }
-        fail("only named functions and methods can be called in yenc");
+        TV f = emitExpr(c->callee.get());
+        if (!f.t.isCallable()) fail("a value of type `" + f.t.str() + "` is not callable");
+        std::vector<TV> args;
+        for (auto& a : c->arguments) args.push_back(emitExpr(a.get()));
+        return callValue(f, args);
     }
 
     TV callNamed(const std::string& name, std::vector<TV> args, const CallExpr* c) {
@@ -1890,7 +2772,7 @@ public:
         emitStmt(fn->body.get());
         if (!terminated()) {
             popScope();
-            finishFunctionBody(fn);
+            finishBody(fn->name);
         } else {
             cur->scopes.pop_back();
         }
@@ -1900,7 +2782,7 @@ public:
         return inst;
     }
 
-    void finishFunctionBody(const FunctionStmt* fn) {
+    void finishBody(const std::string& fname) {
         if (terminated()) return;
         if (cur->ret.k == Ty::Void) {
             b->CreateRetVoid();
@@ -1911,7 +2793,7 @@ public:
             b->CreateUnreachable();
             return;
         }
-        emitPanic(strConst("function `" + fn->name + "` reached its end without returning a value"));
+        emitPanic(strConst("function `" + fname + "` reached its end without returning a value"));
     }
 
     // ======================================================================
@@ -1929,6 +2811,11 @@ public:
 
     bool emitBuiltin(const std::string& rawName, std::vector<TV>& a, TV& out) {
         std::string name = rawName;
+        auto form = methodForms().find(name);
+        if (form != methodForms().end() && !a.empty() && (a[0].t.k == Ty::Array || a[0].t.k == Ty::Map)) {
+            out = builtinMethod(a[0], form->second, std::vector<TV>(a.begin() + 1, a.end()), nullptr);
+            return true;
+        }
         auto need = [&](size_t n) {
             if (a.size() != n) fail("`" + rawName + "` takes " + std::to_string(n) + " argument(s), got " +
                                     std::to_string(a.size()));
@@ -1968,6 +2855,7 @@ public:
         if (name == "len") {
             need(1);
             if (a[0].t.k == Ty::Array) { out = {arrLen(a[0].v), Ty::intT()}; return true; }
+            if (a[0].t.k == Ty::Map) { out = {call("yen_map_len", i64(), {ptrTy()}, {a[0].v}), Ty::intT()}; return true; }
             if (a[0].t.k == Ty::Str) { out = {call("yen_str_len", i64(), {ptrTy()}, {a[0].v}), Ty::intT()}; return true; }
             fail("`len` needs an array or a string, found `" + a[0].t.str() + "`");
         }
@@ -2139,8 +3027,225 @@ public:
         auto need = [&](size_t n) {
             if (args.size() != n) fail("`." + m + "()` takes " + std::to_string(n) + " argument(s)");
         };
+        if (o.t.k == Ty::Option || o.t.k == Ty::Result) {
+            bool isOpt = o.t.k == Ty::Option;
+            if (m == "is_some" || m == "is_ok") { need(0); return {isGood(o), Ty::boolT()}; }
+            if (m == "is_none" || m == "is_err") { need(0); return {b->CreateNot(isGood(o)), Ty::boolT()}; }
+            if (m == "unwrap" || m == "expect") {
+                need(m == "expect" ? 1 : 0);
+                auto* badBB = newBB("unwrap.fail");
+                auto* okBB = newBB("unwrap.ok");
+                b->CreateCondBr(isGood(o), okBB, badBB, llvm::MDBuilder(*ctx).createBranchWeights(1 << 20, 1));
+                b->SetInsertPoint(badBB);
+                llvm::Value* msg;
+                if (m == "expect") msg = toStr(args[0]);
+                else if (isOpt) msg = strConst("called `unwrap()` on a `None` value");
+                else msg = concat(strConst("called `unwrap()` on an `Err` value: "), toStr(errPayload(o)));
+                emitPanic(msg);
+                b->SetInsertPoint(okBB);
+                return payload(o);
+            }
+            if (m == "unwrap_or") {
+                need(1);
+                TV d = implicitConvert(args[0], *o.t.elem, "unwrap_or default");
+                return {b->CreateSelect(isGood(o), payload(o).v, d.v), *o.t.elem};
+            }
+            if (m == "unwrap_err" && !isOpt) {
+                need(0);
+                panicIf(isGood(o), "called `unwrap_err()` on an `Ok` value");
+                return errPayload(o);
+            }
+            fail("no method `" + m + "` on `" + o.t.str() + "`");
+        }
+        if (o.t.k == Ty::Map) {
+            const Ty& vt = *o.t.elem;
+            auto key = [&](size_t i) -> llvm::Value* {
+                if (args.size() <= i || args[i].t.k != Ty::Str) fail("`." + m + "()` needs a string key");
+                return args[i].v;
+            };
+            auto nullp = llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx));
+            if (m == "len" || m == "length" || m == "size") {
+                need(0);
+                return {call("yen_map_len", i64(), {ptrTy()}, {o.v}), Ty::intT()};
+            }
+            if (m == "is_empty") {
+                need(0);
+                return {b->CreateICmpEQ(call("yen_map_len", i64(), {ptrTy()}, {o.v}), ci64(0)), Ty::boolT()};
+            }
+            if (m == "has" || m == "contains_key" || m == "contains") {
+                need(1);
+                return {b->CreateICmpNE(call("yen_map_get", ptrTy(), {ptrTy(), ptrTy()}, {o.v, key(0)}), nullp), Ty::boolT()};
+            }
+            if (m == "keys") { need(0); return {call("yen_map_keys", ptrTy(), {ptrTy()}, {o.v}), Ty::arrayT(Ty::strT())}; }
+            if (m == "values") { need(0); return {call("yen_map_values", ptrTy(), {ptrTy()}, {o.v}), Ty::arrayT(vt)}; }
+            if (m == "remove") {
+                need(1);
+                return {fromI8(call("yen_map_remove", i8(), {ptrTy(), ptrTy()}, {o.v, key(0)})), Ty::boolT()};
+            }
+            if (m == "set") {
+                need(2);
+                TV v = implicitConvert(args[1], vt, "map value");
+                b->CreateStore(v.v, call("yen_map_put_slot", ptrTy(), {ptrTy(), ptrTy()}, {o.v, key(0)}));
+                return {nullptr, Ty::voidT()};
+            }
+            if (m == "get" || m == "get_or") {
+                need(m == "get" ? 1 : 2);
+                llvm::Value* p = call("yen_map_get", ptrTy(), {ptrTy(), ptrTy()}, {o.v, key(0)});
+                Ty rt = m == "get" ? Ty::optionT(vt) : vt;
+                auto* hitBB = newBB("mapget.hit");
+                auto* missBB = newBB("mapget.miss");
+                auto* endBB = newBB("mapget.end");
+                b->CreateCondBr(b->CreateICmpNE(p, nullp), hitBB, missBB);
+                b->SetInsertPoint(hitBB);
+                TV hit(b->CreateLoad(llType(vt), p), vt);
+                if (m == "get") hit = someOf(rt, hit);
+                b->CreateBr(endBB);
+                b->SetInsertPoint(missBB);
+                TV miss = m == "get" ? noneOf(rt) : implicitConvert(args[1], vt, "default");
+                auto* missEnd = b->GetInsertBlock();
+                b->CreateBr(endBB);
+                b->SetInsertPoint(endBB);
+                auto* phi = b->CreatePHI(llType(rt), 2);
+                phi->addIncoming(hit.v, hitBB);
+                phi->addIncoming(miss.v, missEnd);
+                return {phi, rt};
+            }
+            fail("no method `" + m + "` on `" + o.t.str() + "`");
+        }
         if (o.t.k == Ty::Array) {
             const Ty& et = *o.t.elem;
+            auto fnArg = [&](size_t i) -> const TV& {
+                if (args.size() <= i || !args[i].t.isCallable())
+                    fail("`." + m + "()` needs a function or lambda argument");
+                return args[i];
+            };
+            auto ifThen = [&](llvm::Value* cond, const std::function<void()>& body) {
+                auto* thenBB = newBB("hof.then");
+                auto* contBB = newBB("hof.cont");
+                b->CreateCondBr(cond, thenBB, contBB);
+                b->SetInsertPoint(thenBB);
+                body();
+                b->CreateBr(contBB);
+                b->SetInsertPoint(contBB);
+            };
+            if (m == "map") {
+                need(1);
+                const TV& f = fnArg(0);
+                Ty rt = callResultType(f.t, {et});
+                if (!rt.known()) fail("cannot infer the result type of the function passed to `map`");
+                TV res(newArray(rt, 0), Ty::arrayT(rt));
+                forEachElement(o, [&](llvm::Value*, const TV& el) { arrPush(res, callValue(f, {el})); });
+                return res;
+            }
+            if (m == "filter") {
+                need(1);
+                const TV& f = fnArg(0);
+                TV res(newArray(et, 0), o.t);
+                forEachElement(o, [&](llvm::Value*, const TV& el) {
+                    ifThen(toBool(callValue(f, {el}), "filter predicate"), [&] { arrPush(res, el); });
+                });
+                return res;
+            }
+            if (m == "each" || m == "for_each") {
+                need(1);
+                const TV& f = fnArg(0);
+                forEachElement(o, [&](llvm::Value*, const TV& el) { callValue(f, {el}); });
+                return {nullptr, Ty::voidT()};
+            }
+            if (m == "reduce") {
+                need(2);
+                const TV& f = fnArg(1);
+                auto* acc = entryAlloca(llType(args[0].t), "acc");
+                b->CreateStore(args[0].v, acc);
+                Ty at = args[0].t;
+                forEachElement(o, [&](llvm::Value*, const TV& el) {
+                    TV cur(b->CreateLoad(llType(at), acc), at);
+                    b->CreateStore(implicitConvert(callValue(f, {cur, el}), at, "reduce accumulator").v, acc);
+                });
+                return {b->CreateLoad(llType(at), acc), at};
+            }
+            if (m == "find") {
+                need(1);
+                const TV& f = fnArg(0);
+                Ty rt = Ty::optionT(et);
+                auto* res = entryAlloca(llType(rt), "found");
+                b->CreateStore(noneOf(rt).v, res);
+                forEachElement(o, [&](llvm::Value*, const TV& el) {
+                    llvm::Value* unset = b->CreateNot(isGood(TV(b->CreateLoad(llType(rt), res), rt)));
+                    ifThen(unset, [&] {
+                        ifThen(toBool(callValue(f, {el}), "find predicate"), [&] { b->CreateStore(someOf(rt, el).v, res); });
+                    });
+                });
+                return {b->CreateLoad(llType(rt), res), rt};
+            }
+            if (m == "any" || m == "all" || m == "count") {
+                need(1);
+                const TV& f = fnArg(0);
+                bool isAll = m == "all";
+                auto* acc = entryAlloca(m == "count" ? (llvm::Type*)i64() : (llvm::Type*)i1(), "acc");
+                b->CreateStore(m == "count" ? (llvm::Value*)ci64(0) : (llvm::Value*)b->getInt1(isAll), acc);
+                forEachElement(o, [&](llvm::Value*, const TV& el) {
+                    llvm::Value* r = toBool(callValue(f, {el}), "predicate");
+                    if (m == "count") b->CreateStore(b->CreateAdd(b->CreateLoad(i64(), acc), b->CreateZExt(r, i64())), acc);
+                    else if (isAll) b->CreateStore(b->CreateAnd(b->CreateLoad(i1(), acc), r), acc);
+                    else b->CreateStore(b->CreateOr(b->CreateLoad(i1(), acc), r), acc);
+                });
+                if (m == "count") return {b->CreateLoad(i64(), acc), Ty::intT()};
+                return {b->CreateLoad(i1(), acc), Ty::boolT()};
+            }
+            if (m == "index_of") {
+                need(1);
+                auto* res = entryAlloca(i64(), "idx");
+                b->CreateStore(ci64(-1), res);
+                forEachElement(o, [&](llvm::Value* idx, const TV& el) {
+                    llvm::Value* hit = b->CreateAnd(emitEq(el, args[0], nullptr, nullptr),
+                                                    b->CreateICmpEQ(b->CreateLoad(i64(), res), ci64(-1)));
+                    b->CreateStore(b->CreateSelect(hit, idx, b->CreateLoad(i64(), res)), res);
+                });
+                return {b->CreateLoad(i64(), res), Ty::intT()};
+            }
+            if (m == "sort_by") {
+                need(1);
+                const TV& f = fnArg(0);
+                Ty kt = callResultType(f.t, {et});
+                int64_t kind;
+                Ty keyStore;
+                if (kt.isInt()) { kind = 0; keyStore = Ty::intT(); }
+                else if (kt.isFloat()) { kind = 1; keyStore = Ty::floatT(); }
+                else if (kt.k == Ty::Str) { kind = 2; keyStore = Ty::strT(); }
+                else fail("`sort_by` keys must be numbers or strings, found `" + kt.str() + "`");
+                TV copy(call("yen_array_slice", ptrTy(), {ptrTy(), i64(), i64(), i64(), i8()},
+                             {o.v, ci64(sizeOf(et)), ci64(0), ci64(0), llvm::ConstantInt::get(i8(), 0)}), o.t);
+                TV keys(newArray(keyStore, 0), Ty::arrayT(keyStore));
+                forEachElement(copy, [&](llvm::Value*, const TV& el) {
+                    TV k = callValue(f, {el});
+                    arrPush(keys, k.t.isNum() ? numCast(k, keyStore) : k);
+                });
+                call("yen_sort_by_keys", llvm::Type::getVoidTy(*ctx), {ptrTy(), i64(), ptrTy(), i64()},
+                     {copy.v, ci64(sizeOf(et)), keys.v, ci64(kind)});
+                return copy;
+            }
+            if (m == "flat_map") {
+                need(1);
+                const TV& f = fnArg(0);
+                Ty rt = callResultType(f.t, {et});
+                if (rt.k != Ty::Array) fail("`flat_map` needs a function that returns an array");
+                TV res(newArray(*rt.elem, 0), rt);
+                forEachElement(o, [&](llvm::Value*, const TV& el) {
+                    TV inner = callValue(f, {el});
+                    forEachElement(inner, [&](llvm::Value*, const TV& x) { arrPush(res, x); });
+                });
+                return res;
+            }
+            if (m == "take" || m == "drop") {
+                need(1);
+                if (!args[0].t.isInt()) fail("`" + m + "` needs an integer count");
+                llvm::Value* n = intCast(args[0].v, args[0].t, Ty::intT());
+                llvm::Value* st = m == "take" ? (llvm::Value*)ci64(0) : n;
+                llvm::Value* en = m == "take" ? n : (llvm::Value*)ci64(0);
+                return {call("yen_array_slice", ptrTy(), {ptrTy(), i64(), i64(), i64(), i8()},
+                             {o.v, ci64(sizeOf(et)), st, en, llvm::ConstantInt::get(i8(), m == "take")}), o.t};
+            }
             if (m == "len" || m == "length") { need(0); return {arrLen(o.v), Ty::intT()}; }
             if (m == "is_empty") { need(0); return {b->CreateICmpEQ(arrLen(o.v), ci64(0)), Ty::boolT()}; }
             if (m == "push") {
@@ -2285,7 +3390,7 @@ public:
         if (auto* a = dynamic_cast<const AssignStmt*>(s)) {
             VarRef r;
             if (!lookupVar(a->name, r)) fail("cannot find value `" + a->name + "` in this scope");
-            if (!r.mut) fail("cannot assign twice to immutable variable `" + a->name + "` (declare it with `var`)");
+            if (!r.mut) failImmutable(a->name, r);
             TV v = emitAs(a->expression.get(), r.t, "assignment to `" + a->name + "`");
             b->CreateStore(v.v, r.ptr);
             return;
@@ -2293,7 +3398,7 @@ public:
         if (auto* ca = dynamic_cast<const CompoundAssignStmt*>(s)) {
             VarRef r;
             if (!lookupVar(ca->name, r)) fail("cannot find value `" + ca->name + "` in this scope");
-            if (!r.mut) fail("cannot assign twice to immutable variable `" + ca->name + "` (declare it with `var`)");
+            if (!r.mut) failImmutable(ca->name, r);
             TV curV(b->CreateLoad(llType(r.t), r.ptr), r.t);
             TV rhs = r.t.isNum() && (isIntLiteral(ca->expression.get()) || isFloatLiteral(ca->expression.get()))
                          && !(r.t.isInt() && isFloatLiteral(ca->expression.get()))
@@ -2306,7 +3411,7 @@ public:
         if (auto* inc = dynamic_cast<const IncrementStmt*>(s)) {
             VarRef r;
             if (!lookupVar(inc->name, r)) fail("cannot find value `" + inc->name + "` in this scope");
-            if (!r.mut) fail("cannot assign twice to immutable variable `" + inc->name + "` (declare it with `var`)");
+            if (!r.mut) failImmutable(inc->name, r);
             llvm::Value* v = b->CreateLoad(llType(r.t), r.ptr);
             if (r.t.isInt()) {
                 auto* one = llvm::ConstantInt::get(v->getType(), 1);
@@ -2335,6 +3440,12 @@ public:
         }
         if (auto* ia = dynamic_cast<const IndexAssignStmt*>(s)) {
             TV o = emitExpr(ia->listExpr.get());
+            if (o.t.k == Ty::Map) {
+                llvm::Value* key = mapKey(ia->indexExpr.get());
+                TV v = emitAs(ia->valueExpr.get(), *o.t.elem, "map value");
+                b->CreateStore(v.v, call("yen_map_put_slot", ptrTy(), {ptrTy(), ptrTy()}, {o.v, key}));
+                return;
+            }
             if (o.t.k == Ty::Str) fail("strings are immutable; build a new string instead");
             if (o.t.k != Ty::Array) fail("cannot index-assign into `" + o.t.str() + "`");
             llvm::Value* p = elemPtr(o, indexValue(ia->indexExpr.get()));
@@ -2540,6 +3651,8 @@ public:
             }
         }
         TV coll = emitExpr(f->iterable.get());
+        if (coll.t.k == Ty::Map)
+            coll = TV(call("yen_map_keys", ptrTy(), {ptrTy()}, {coll.v}), Ty::arrayT(Ty::strT()));
         if (coll.t.k == Ty::Str)
             coll = TV(call("yen_str_split", ptrTy(), {ptrTy(), ptrTy()}, {coll.v, strConst("")}),
                       Ty::arrayT(Ty::strT()));
@@ -2646,35 +3759,157 @@ public:
         fail("this pattern kind is not supported by yenc yet");
     }
 
-    void bindPattern(const Pattern* p, const TV& subj) {
-        if (auto* v = dynamic_cast<const VariablePattern*>(p)) defineLocal(v->name, subj, false);
-        else if (auto* g = dynamic_cast<const GuardedPattern*>(p)) bindPattern(g->pattern.get(), subj);
+    // Emits the checks for pattern `p` against `subj`: falls through when it
+    // matches (with its variables bound in the current scope), jumps to `failBB`
+    // otherwise. Payloads are only read after their tag has been checked.
+    void condOrFail(llvm::Value* cond, llvm::BasicBlock* failBB) {
+        auto* cont = newBB("pat.ok");
+        b->CreateCondBr(cond, cont, failBB);
+        b->SetInsertPoint(cont);
+    }
+
+    static bool bindsNames(const Pattern* p) {
+        if (dynamic_cast<const VariablePattern*>(p)) return true;
+        if (auto* g = dynamic_cast<const GuardedPattern*>(p)) return bindsNames(g->pattern.get());
+        if (auto* v = dynamic_cast<const VariantPattern*>(p)) {
+            for (auto& a : v->args) if (bindsNames(a.get())) return true;
+        }
+        if (auto* sp = dynamic_cast<const StructPattern*>(p)) {
+            for (auto& f : sp->fields) if (bindsNames(f.second.get())) return true;
+        }
+        if (auto* o = dynamic_cast<const OrPattern*>(p)) {
+            for (auto& a : o->patterns) if (bindsNames(a.get())) return true;
+        }
+        return false;
+    }
+
+    void matchPattern(const Pattern* p, const TV& subj, llvm::BasicBlock* failBB) {
+        if (dynamic_cast<const WildcardPattern*>(p)) return;
+        if (auto* v = dynamic_cast<const VariablePattern*>(p)) {
+            defineLocal(v->name, subj, false);
+            return;
+        }
+        if (auto* g = dynamic_cast<const GuardedPattern*>(p)) {
+            matchPattern(g->pattern.get(), subj, failBB);
+            condOrFail(toBool(emitExpr(g->guard.get()), "match guard"), failBB);
+            return;
+        }
+        if (auto* o = dynamic_cast<const OrPattern*>(p)) {
+            if (bindsNames(o)) fail("variables cannot be bound inside `|` patterns");
+            auto* okBB = newBB("or.ok");
+            for (auto& alt : o->patterns) {
+                auto* next = newBB("or.next");
+                matchPattern(alt.get(), subj, next);
+                b->CreateBr(okBB);
+                b->SetInsertPoint(next);
+            }
+            b->CreateBr(failBB);
+            b->SetInsertPoint(okBB);
+            return;
+        }
+        if (dynamic_cast<const LiteralPattern*>(p) || dynamic_cast<const RangePattern*>(p)) {
+            condOrFail(patternTest(p, subj), failBB);
+            return;
+        }
+        if (auto* vp = dynamic_cast<const VariantPattern*>(p)) {
+            std::vector<TV> fields;
+            if (vp->enumName.empty()) {
+                const std::string& v = vp->variant;
+                bool opt = subj.t.k == Ty::Option, res = subj.t.k == Ty::Result;
+                if ((v == "Some" || v == "None") && !opt)
+                    fail("pattern `" + v + "` needs an Option, but the value is `" + subj.t.str() + "`");
+                if ((v == "Ok" || v == "Err") && !res)
+                    fail("pattern `" + v + "` needs a Result, but the value is `" + subj.t.str() + "`");
+                llvm::Value* good = isGood(subj);
+                condOrFail(v == "Some" || v == "Ok" ? good : b->CreateNot(good), failBB);
+                if (v == "Some" || v == "Ok") fields.push_back(payload(subj));
+                else if (v == "Err") fields.push_back(errPayload(subj));
+            } else {
+                if (subj.t.k != Ty::Enum || subj.t.name != vp->enumName)
+                    fail("pattern `" + vp->enumName + "." + vp->variant + "` does not match a value of type `" +
+                         subj.t.str() + "`");
+                auto& ei = enums[vp->enumName];
+                int idx = ei.variantIndex(vp->variant);
+                if (idx < 0) fail("enum `" + vp->enumName + "` has no variant `" + vp->variant + "`");
+                condOrFail(b->CreateICmpEQ(enumTag(subj), ci64(idx)), failBB);
+                fields = enumFields(subj, idx);
+            }
+            if (!vp->args.empty() && vp->args.size() != fields.size())
+                fail("pattern `" + (vp->enumName.empty() ? "" : vp->enumName + ".") + vp->variant + "` has " +
+                     std::to_string(vp->args.size()) + " field(s), but the variant has " + std::to_string(fields.size()));
+            for (size_t i = 0; i < vp->args.size(); ++i) matchPattern(vp->args[i].get(), fields[i], failBB);
+            return;
+        }
+        if (auto* sp = dynamic_cast<const StructPattern*>(p)) {
+            if (subj.t.k != Ty::Struct || subj.t.name != sp->structName)
+                fail("pattern `" + sp->structName + " { ... }` does not match a value of type `" + subj.t.str() + "`");
+            auto& si = structInfo(sp->structName);
+            for (auto& [f, sub] : sp->fields) {
+                int idx = si.fieldIndex(f);
+                if (idx < 0) fail("struct `" + sp->structName + "` has no field `" + f + "`");
+                matchPattern(sub.get(), TV(b->CreateExtractValue(subj.v, {(unsigned)idx}), si.types[idx]), failBB);
+            }
+            return;
+        }
+        fail("this pattern kind is not supported by yenc yet");
+    }
+
+    // ---- exhaustiveness for enums, Option, Result and bool
+    static bool irrefutable(const Pattern* p) {
+        return dynamic_cast<const WildcardPattern*>(p) || dynamic_cast<const VariablePattern*>(p);
+    }
+
+    bool collectCovered(const Pattern* p, std::set<std::string>& covered) {
+        if (irrefutable(p)) return true;
+        if (auto* o = dynamic_cast<const OrPattern*>(p)) {
+            bool all = false;
+            for (auto& a : o->patterns) all = collectCovered(a.get(), covered) || all;
+            return all;
+        }
+        if (auto* vp = dynamic_cast<const VariantPattern*>(p)) {
+            bool full = true;
+            for (auto& a : vp->args) full = full && irrefutable(a.get());
+            if (full) covered.insert(vp->variant);
+        }
+        if (auto* l = dynamic_cast<const LiteralPattern*>(p)) {
+            if (l->value.holds_alternative<bool>()) covered.insert(l->value.get<bool>() ? "true" : "false");
+        }
+        return false;
+    }
+
+    void checkExhaustive(const MatchStmt* m, const Ty& t) {
+        std::vector<std::string> required;
+        std::string prefix;
+        if (t.k == Ty::Option) required = {"Some", "None"};
+        else if (t.k == Ty::Result) required = {"Ok", "Err"};
+        else if (t.k == Ty::Bool) required = {"true", "false"};
+        else if (t.k == Ty::Enum) { required = enums[t.name].variants; prefix = t.name + "."; }
+        else return;
+        std::set<std::string> covered;
+        for (auto& arm : m->arms)
+            if (collectCovered(arm.pattern.get(), covered)) return;
+        std::string missing;
+        for (auto& r : required)
+            if (!covered.count(r)) missing += (missing.empty() ? "`" : ", `") + prefix + r + "`";
+        if (!missing.empty())
+            fail("non-exhaustive match on `" + t.str() + "`: " + missing + " not covered (add the arm(s) or `_ =>`)");
     }
 
     void emitMatch(const MatchStmt* m) {
         TV subj = emitExpr(m->expr.get());
-        auto* endBB = llvm::BasicBlock::Create(*ctx, "match.end", cur->fn);
+        checkExhaustive(m, subj.t);
+        auto* endBB = newBB("match.end");
         for (auto& arm : m->arms) {
-            auto* bodyBB = llvm::BasicBlock::Create(*ctx, "arm.body", cur->fn);
-            auto* nextBB = llvm::BasicBlock::Create(*ctx, "arm.next", cur->fn);
+            auto* nextBB = newBB("arm.next");
             pushScope();
-            bindPattern(arm.pattern.get(), subj);
-            const Pattern* p = arm.pattern.get();
-            if (auto* g = dynamic_cast<const GuardedPattern*>(p)) {
-                auto* guardBB = llvm::BasicBlock::Create(*ctx, "arm.guard", cur->fn);
-                b->CreateCondBr(patternTest(g->pattern.get(), subj), guardBB, nextBB);
-                b->SetInsertPoint(guardBB);
-                b->CreateCondBr(toBool(emitExpr(g->guard.get()), "match guard"), bodyBB, nextBB);
-            } else {
-                b->CreateCondBr(patternTest(p, subj), bodyBB, nextBB);
-            }
-            b->SetInsertPoint(bodyBB);
+            matchPattern(arm.pattern.get(), subj, nextBB);
             emitStmt(arm.body.get());
             popScope();
             if (!terminated()) b->CreateBr(endBB);
             b->SetInsertPoint(nextBB);
         }
-        b->CreateBr(endBB);
+        // Nothing matched: same as the interpreter, this is a runtime error.
+        emitPanic(strConst("no pattern matched the value in `match`"));
         b->SetInsertPoint(endBB);
     }
 
@@ -2727,6 +3962,12 @@ public:
                         auto* li = dynamic_cast<const ListExpr*>(l->expression.get());
                         if (li && li->elements.empty())
                             fail("cannot infer the element type of `[]`; annotate it (e.g. `let " + name + ": [int] = [];`)");
+                        if (t.k == Ty::Option)
+                            fail("cannot infer the type of `" + name + "` from `None`; annotate it (e.g. `let " + name +
+                                 ": Option<int> = None;`)");
+                        if (dynamic_cast<const MapExpr*>(l->expression.get()))
+                            fail("cannot infer the value type of `" + name + "`; annotate it (e.g. `let " + name +
+                                 ": {string: int} = {};`)");
                     }
                     fail("cannot infer the type of `" + name + "`; add a type annotation");
                 }
@@ -2738,8 +3979,7 @@ public:
                 auto* gv = new llvm::GlobalVariable(*mod, llType(t), false, llvm::GlobalValue::InternalLinkage,
                                                     llvm::Constant::getNullValue(llType(t)), name);
                 globals[name] = GlobalVar{gv, t, mut};
-                globalTypes[name] = t;
-                genv.scopes.back()[name] = t;
+                globalTypes[name] = t;  // globals are read directly, never captured
             }
 
             // main(): only when the file has executable top-level code, so a

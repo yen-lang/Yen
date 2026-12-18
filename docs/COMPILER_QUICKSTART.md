@@ -123,6 +123,121 @@ print v.len();
 - `impl Trait for Struct { ... }` checks required trait methods and pulls in
   trait default methods.
 
+### Closures and higher-order functions
+
+Lambdas capture the variables they use **by value** (a snapshot, as in the
+interpreter). Like generic functions, each lambda is specialized for the
+argument types it is called with and inlined, so `xs.map(|x| x * 2)`
+compiles to the same vectorized loop as a hand-written one.
+
+```yen
+let factor = 3;
+let scale = |x| x * factor;
+print scale(7);                          // 21
+
+func make_adder(n: int) { return |x| x + n; }
+let add5 = make_adder(5);                // closures can outlive their scope
+print add5(10);                          // 15
+
+func twice(f, x) { return f(f(x)); }     // functions accept lambdas...
+func inc(n: int) -> int { return n + 1; }
+print twice(inc, 1);                     // ...and named functions: 3
+
+let words = ["pear", "fig", "banana"];
+print words.filter(|w| w.length() > 3).map(|w| w.upper());
+print words.sort_by(|w| w.length());     // [fig, pear, banana]
+print [1, 2, 3].reduce(0, |acc, x| acc + x);
+let ping = || "pong";                    // no parameters
+```
+
+Array methods taking a function: `map`, `filter`, `reduce(init, f)`,
+`each`, `find` (returns an `Option`), `any`, `all`, `count`, `sort_by`
+(stable, returns a sorted copy), `flat_map`. The function forms
+`map(xs, f)`, `filter(xs, f)`, `reduce(xs, init, f)` work too.
+
+Assigning to a captured variable inside a lambda is a compile error, because
+the lambda only has a copy.
+
+### Option and Result
+
+There is no `null` in compiled code. A value that may be missing is an
+`Option<T>`; an operation that may fail returns a `Result<T, E>`.
+
+```yen
+func parse_age(s: string) -> Result<int, string> {
+    if (s.length() == 0) { return Err("empty input"); }
+    return Ok(s as int);
+}
+
+func older(a: string, b: string) -> Result<int, string> {
+    let x = parse_age(a)?;          // `?` returns the Err early
+    let y = parse_age(b)?;
+    return Ok(x > y ? x : y);
+}
+
+match (older("31", "")) {
+    Ok(age) => print "oldest: ${age}";
+    Err(e) => print "error: ${e}";   // error: empty input
+}
+
+let found: Option<int> = [4, 7, 9].find(|x| x > 5);
+print found;                        // Some(7)
+print found ?? 0;                   // 7
+print found.unwrap();               // panics if None
+```
+
+Methods: `is_some`, `is_none`, `is_ok`, `is_err`, `unwrap`, `expect(msg)`,
+`unwrap_or(default)`, `unwrap_err`. `opt == None` works. `None` needs a known
+type: a return type, a parameter type or an annotation such as
+`let x: Option<int> = None;`.
+
+### Enums with data and pattern matching
+
+```yen
+enum Shape {
+    Circle(radius: float),
+    Rect(w: float, h: float),
+    Dot,
+}
+
+func area(s: Shape) -> float {
+    var a = 0.0;
+    match (s) {
+        Shape.Circle(r) => a = 3.14159 * r * r;
+        Shape.Rect(w, h) when w == h => a = w * w;
+        Shape.Rect(w, h) => a = w * h;
+        Shape.Dot => a = 0.0;
+    }
+    return a;
+}
+print area(Shape.Rect(3.0, 4.0));     // 12.0
+print Shape.Circle(1.5);              // Shape.Circle(1.5)
+```
+
+Enums with data are tagged unions (a tag plus the largest variant's payload).
+Variant fields need types. `match` on an enum, `Option`, `Result` or `bool`
+must cover every case (or use `_`), otherwise compilation fails with the missing
+cases listed. Patterns can nest (`Some(Shape.Circle(r))`), combine with `|`,
+add `when` guards, and destructure structs (`Point { x, y }`).
+
+### Maps
+
+`{string: V}` is a hash map with string keys that iterates in insertion order:
+
+```yen
+var ages = {"ana": 31, "bia": 27};
+ages["caio"] = 40;
+ages["ana"] += 1;
+print ages;                         // {ana: 32, bia: 27, caio: 40}
+print ages.get("zed");              // None
+print "bia" in ages;                // true
+for name in ages { print name; }
+let empty: {string: [int]} = {};
+```
+
+Methods: `len`, `is_empty`, `has`, `get` (an `Option`), `get_or(k, default)`,
+`set`, `remove`, `keys`, `values`. Reading a missing key with `m[k]` panics.
+
 ### Arrays
 
 `[T]` is a growable, bounds-checked array:
@@ -206,10 +321,9 @@ These features still need the interpreter. `yenc` reports a clear error when
 it meets them:
 
 - `class` (use `struct` + methods), inheritance
-- lambdas/closures and functions as values
-- maps/dictionaries, `None`/`Option`/`Result`
-- `try`/`catch` (errors panic), `go`
-- enums with data
+- `try`/`catch` (use `Result` and `?`; `throw` panics), `go`
+- tuples (`zip`, `enumerate`), spread `...`, destructuring `let [a, b] = ...`
+- maps with mixed value types (all values of a map share one type)
 - most of the interpreter's runtime modules (`net`, `os`, `regex`, `json`, ...)
 
 See [ROADMAP.md](ROADMAP.md) for the plan.

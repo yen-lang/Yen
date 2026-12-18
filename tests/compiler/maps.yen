@@ -1,0 +1,20 @@
+var ages = {"ana": 31, "bia": 27};
+ages["caio"] = 40;
+ages["ana"] += 1;
+print ages;
+print ages["bia"];
+print len(ages);
+print "bia" in ages;
+print ages.get("zed");
+print ages.get("caio");
+print map_get(ages, "zed", -1);
+ages.remove("bia");
+print ages.keys();
+print ages.values();
+for name in ages { print name + " -> " + str(ages[name]); }
+var words = "a b a c b a".split(" ");
+var wc: {string: int} = {};
+for w in words { wc[w] = wc.get(w).unwrap_or(0) + 1; }
+print wc;
+let groups = {"evens": [2, 4], "odds": [1, 3, 5]};
+print groups["odds"].length();

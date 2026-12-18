@@ -1,0 +1,13 @@
+{ana: 32, bia: 27, caio: 40}
+27
+3
+true
+None
+Some(40)
+-1
+[ana, caio]
+[32, 40]
+ana -> 32
+caio -> 40
+{a: 3, b: 2, c: 1}
+3

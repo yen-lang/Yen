@@ -301,6 +301,54 @@ match (color) {
 }
 ```
 
+## Option and Result
+
+```yen
+func divide(a: int, b: int) -> Result<int, string> {
+    if (b == 0) { return Err("division by zero"); }
+    return Ok(a / b);
+}
+
+func half_of_quotient(a: int, b: int) -> Result<int, string> {
+    let q = divide(a, b)?;      // returns the Err early
+    return Ok(q / 2);
+}
+
+match (divide(10, 0)) {
+    Ok(v) => print v;
+    Err(e) => print "failed: ${e}";
+}
+
+let maybe: Option<int> = Some(3);
+print maybe ?? 0;               // 3
+print maybe.unwrap_or(0);       // 3
+```
+
+## Enums with Data
+
+```yen
+enum Shape {
+    Circle(radius: float),
+    Rect(w: float, h: float),
+}
+
+match (shape) {
+    Shape.Circle(r) => print "circle ${r}";
+    Shape.Rect(w, h) when w == h => print "square";
+    Shape.Rect(w, h) => print "rect";
+}
+```
+
+## Higher-Order Methods
+
+```yen
+let nums = [1, 2, 3, 4];
+print nums.map(|x| x * 2).filter(|x| x > 2);   // [4, 6, 8]
+print nums.reduce(0, |acc, x| acc + x);        // 10
+print nums.find(|x| x > 2);                    // Some(3)
+let ping = || "pong";                          // lambda without parameters
+```
+
 ## Advanced Features
 
 ### Defer Statements
