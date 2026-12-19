@@ -157,6 +157,16 @@ char* yen_i64_to_str(int64_t v) {  /* no printf: this is on hot paths (str(i)) *
     return yen_strndup(p, (size_t)(buf + sizeof buf - p));
 }
 
+/* Formats v into buf (at least 24 bytes); returns the start of the digits. */
+char* yen_i64_fmt(int64_t v, char* buf) {
+    char* p = buf + 23;
+    *p = 0;
+    uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+    do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+    if (v < 0) *--p = '-';
+    return p;
+}
+
 /* a + b + c + ... in one allocation */
 char* yen_str_concat_n(const char** parts, int64_t n) {
     size_t total = 0;

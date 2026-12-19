@@ -4643,11 +4643,33 @@ public:
         return own(TV(call("yen_str_concat", ptrTy(), {ptrTy(), ptrTy()}, {a.v, c.v}), Ty::strT()));
     }
 
-    // Joins string pieces with a single allocation.
-    TV catN(const std::vector<TV>& pieces) {
+    // One piece of a string being built: signed integers (also `str(int)`)
+    // are formatted into a stack buffer, so they cost no allocation.
+    TV pieceStr(const Expression* e, bool& onStack) {
+        const Expression* inner = e;
+        if (auto* c = dynamic_cast<const CallExpr*>(e)) {
+            auto* v = dynamic_cast<const VariableExpr*>(c->callee.get());
+            VarRef dummy;
+            if (v && v->name == "str" && c->arguments.size() == 1 && !functions.count("str") && !lookupVar("str", dummy) &&
+                typeOfNow(c->arguments[0].get()).isInt())
+                inner = c->arguments[0].get();
+        }
+        Ty t = typeOfNow(inner);
+        if (t.isInt() && t.sign) {
+            TV n = emitExpr(inner);
+            auto* buf = entryAlloca(llvm::ArrayType::get(i8(), 24), "intbuf");
+            onStack = true;
+            return TV(call("yen_i64_fmt", ptrTy(), {i64(), ptrTy()}, {intCast(n.v, n.t, Ty::intT()), buf}), Ty::strT());
+        }
+        return toStr(emitExpr(e));
+    }
+
+    // Joins string pieces with a single allocation. `stack`: some pieces live
+    // in stack buffers, so the result must always be a fresh string.
+    TV catN(const std::vector<TV>& pieces, bool stack = false) {
         if (pieces.empty()) return lit("");
-        if (pieces.size() == 1) return pieces[0];
-        if (pieces.size() == 2) return cat(pieces[0], pieces[1]);
+        if (!stack && pieces.size() == 1) return pieces[0];
+        if (!stack && pieces.size() == 2) return cat(pieces[0], pieces[1]);
         auto* arrTy = llvm::ArrayType::get(ptrTy(), pieces.size());
         auto* slot = entryAlloca(arrTy, "concat.parts");
         for (size_t i = 0; i < pieces.size(); ++i)
@@ -5305,10 +5327,18 @@ public:
         if (op == BinaryOp::Add && typeOfNow(bin).k == Ty::Str && !hasUserAdd(bin)) {
             std::vector<const Expression*> ops;
             stringAddPieces(bin, ops);
-            if (ops.size() > 2) {
+            bool anyInt = false;
+            for (auto* o : ops) {
+                Ty t = typeOfNow(o);
+                auto* c = dynamic_cast<const CallExpr*>(o);
+                anyInt = anyInt || (t.isInt() && t.sign) || (c && dynamic_cast<const VariableExpr*>(c->callee.get()) &&
+                                                         static_cast<const VariableExpr*>(c->callee.get())->name == "str");
+            }
+            if (ops.size() > 2 || anyInt) {
                 std::vector<TV> pieces;
-                for (auto* o : ops) pieces.push_back(toStr(emitExpr(o)));
-                return catN(pieces);
+                bool stack = false;
+                for (auto* o : ops) pieces.push_back(pieceStr(o, stack));
+                return catN(pieces, stack);
             }
         }
         if ((op == BinaryOp::Equal || op == BinaryOp::NotEqual) &&
@@ -5574,11 +5604,12 @@ public:
     TV emitInterpolated(const InterpolatedStringExpr* is) {
         auto& parts = interpParts(is);
         std::vector<TV> pieces;
+        bool stack = false;
         for (auto& [text, expr] : parts) {
             if (!expr && text.empty()) continue;
-            pieces.push_back(expr ? toStr(emitExpr(expr.get())) : lit(text));
+            pieces.push_back(expr ? pieceStr(expr.get(), stack) : lit(text));
         }
-        return catN(pieces);
+        return catN(pieces, stack);
     }
 
     std::vector<std::pair<std::string, std::unique_ptr<Expression>>>& interpParts(const InterpolatedStringExpr* is) {
