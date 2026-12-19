@@ -128,6 +128,13 @@ if out=$("$YENC" "$DIR/../examples/calc_interpreter.yen" -o "$WORK/calc" 2>&1) &
    && grep -q "(big / 7.0) = 11972886.428571" <<< "$out" && grep -q "leak check: 0 live" <<< "$out"; then
     report PASS "examples/calc_interpreter"
 else report FAIL "examples/calc_interpreter" "$out"; fi
+printf 'first line\nsecond line\nthird line\n' > "$WORK/notes.txt"
+if out=$("$YENC" "$DIR/../examples/line_editor.yen" -o "$WORK/yed" 2>&1) \
+   && out=$(cd "$WORK" && printf '2 i inserted\ns/line/LINE/\n3 d\nu\n2 c changed\n9 p\nw edited.txt\nq\n' | YEN_LEAKCHECK=1 ./yed notes.txt 2>&1) \
+   && grep -q "? line 9 is out of range (1..4)" <<< "$out" && grep -q "leak check: 0 live" <<< "$out" \
+   && [ "$(cat "$WORK/edited.txt")" = "$(printf 'first LINE\nchanged\nsecond LINE\nthird LINE')" ]; then
+    report PASS "examples/line_editor"
+else report FAIL "examples/line_editor" "$out"; fi
 printf "The cat and the dog. The dog's toy!\nA cat, a CAT, the end.\n" > "$WORK/words.txt"
 if out=$("$YENC" "$DIR/../examples/wordfreq.yen" -o "$WORK/wordfreq" 2>&1) && out=$("$WORK/wordfreq" "$WORK/words.txt" --top 2 2>&1) \
    && [ "$out" = "$(printf '14 words, 8 distinct, in 1 file(s)\n  1. the             4\n  2. cat             3')" ]; then

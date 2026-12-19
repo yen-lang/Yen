@@ -116,7 +116,8 @@ print max_of(2.5, 1.0);
   `examples/space_rocks_sdl.yen` (an asteroid shooter: entities, collisions,
   waves, particles, trait-based drawing) on SDL2
 - Complete examples: `examples/todo_api.yen` (REST API with typed JSON, `--self-test`)
-  `examples/wordfreq.yen` (command-line tool), `examples/calc_interpreter.yen`
+  `examples/wordfreq.yen` (command-line tool), `examples/line_editor.yen` (an `ed`-style
+  editor), `examples/calc_interpreter.yen`
   (a small language: lexer, parser, AST enum, evaluator) and `examples/worker_pool.yen`
   (goroutines, channels, select, atomics and trait objects together)
 

@@ -658,7 +658,8 @@ Value Interpreter::evalExpr(const Expression* expr) {
     // ---- InputExpr ----
     if (auto input = dynamic_cast<const InputExpr*>(expr)) {
         std::string response;
-        std::cout << input->prompt << " ";
+        std::cout << input->prompt;  // exactly the prompt, as in yenc
+        std::cout.flush();
         std::getline(std::cin, response);
 
         if (input->type == "int") {

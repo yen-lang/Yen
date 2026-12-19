@@ -2081,7 +2081,8 @@ std::unique_ptr<Expression> Parser::finishAccessAndCall(std::unique_ptr<Expressi
         } else if (check(TokenType::Question) &&
                    (checkNext(TokenType::Semicolon) || checkNext(TokenType::RParen) ||
                     checkNext(TokenType::Comma) || checkNext(TokenType::RBracket) ||
-                    checkNext(TokenType::RBrace) || checkNext(TokenType::Dot))) {
+                    checkNext(TokenType::RBrace) || checkNext(TokenType::Dot) ||
+                    checkNext(TokenType::Colon))) {  // `c ? f(x)? : y` - a `?` before `:` is a try
             // Error propagation: expr?
             advance();
             expr = std::make_unique<TryExpr>(std::move(expr));
