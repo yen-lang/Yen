@@ -4642,6 +4642,37 @@ public:
     TV cat(const TV& a, const TV& c) {
         return own(TV(call("yen_str_concat", ptrTy(), {ptrTy(), ptrTy()}, {a.v, c.v}), Ty::strT()));
     }
+
+    // Joins string pieces with a single allocation.
+    TV catN(const std::vector<TV>& pieces) {
+        if (pieces.empty()) return lit("");
+        if (pieces.size() == 1) return pieces[0];
+        if (pieces.size() == 2) return cat(pieces[0], pieces[1]);
+        auto* arrTy = llvm::ArrayType::get(ptrTy(), pieces.size());
+        auto* slot = entryAlloca(arrTy, "concat.parts");
+        for (size_t i = 0; i < pieces.size(); ++i)
+            b->CreateStore(pieces[i].v, b->CreateConstInBoundsGEP2_32(arrTy, slot, 0, (unsigned)i));
+        return own(TV(call("yen_str_concat_n", ptrTy(), {ptrTy(), i64()}, {slot, ci64((int64_t)pieces.size())}),
+                      Ty::strT()));
+    }
+
+    // The operands of a chain of string `+` (a + b + c ...), left to right.
+    // Only nodes whose own type is string are flattened, so `1 + 2 + "a"`
+    // still adds the numbers first.
+    void stringAddPieces(const Expression* e, std::vector<const Expression*>& out) {
+        auto* bin = dynamic_cast<const BinaryExpr*>(e);
+        if (bin && bin->op == BinaryOp::Add && typeOfNow(e).k == Ty::Str && !hasUserAdd(bin)) {
+            stringAddPieces(bin->left.get(), out);
+            out.push_back(bin->right.get());
+            return;
+        }
+        out.push_back(e);
+    }
+
+    bool hasUserAdd(const BinaryExpr* bin) {
+        Ty l = typeOfNow(bin->left.get());
+        return l.k == Ty::Class || l.k == Ty::Struct;  // operator overloading: leave to binaryValues
+    }
     TV rtStr(const std::string& fn, std::vector<llvm::Type*> ps, std::vector<llvm::Value*> as) {
         return own(TV(call(fn, ptrTy(), ps, as), Ty::strT()));
     }
@@ -5271,6 +5302,15 @@ public:
 
     TV emitBinary(const BinaryExpr* bin, const Ty* hint) {
         BinaryOp op = bin->op;
+        if (op == BinaryOp::Add && typeOfNow(bin).k == Ty::Str && !hasUserAdd(bin)) {
+            std::vector<const Expression*> ops;
+            stringAddPieces(bin, ops);
+            if (ops.size() > 2) {
+                std::vector<TV> pieces;
+                for (auto* o : ops) pieces.push_back(toStr(emitExpr(o)));
+                return catN(pieces);
+            }
+        }
         if ((op == BinaryOp::Equal || op == BinaryOp::NotEqual) &&
             (isNoneLiteral(bin->left.get()) || isNoneLiteral(bin->right.get()))) {
             const Expression* other = isNoneLiteral(bin->left.get()) ? bin->right.get() : bin->left.get();
@@ -5533,14 +5573,12 @@ public:
 
     TV emitInterpolated(const InterpolatedStringExpr* is) {
         auto& parts = interpParts(is);
-        TV acc;
-        bool first = true;
+        std::vector<TV> pieces;
         for (auto& [text, expr] : parts) {
-            TV piece = expr ? toStr(emitExpr(expr.get())) : lit(text);
-            acc = first ? piece : cat(acc, piece);
-            first = false;
+            if (!expr && text.empty()) continue;
+            pieces.push_back(expr ? toStr(emitExpr(expr.get())) : lit(text));
         }
-        return first ? lit("") : acc;
+        return catN(pieces);
     }
 
     std::vector<std::pair<std::string, std::unique_ptr<Expression>>>& interpParts(const InterpolatedStringExpr* is) {

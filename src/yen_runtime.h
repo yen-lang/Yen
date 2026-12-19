@@ -148,10 +148,33 @@ char* yen_str_concat(const char* a, const char* b) {
 int64_t yen_str_len(const char* s) { return (int64_t)strlen(s); }
 int64_t yen_str_cmp(const char* a, const char* b) { return (int64_t)strcmp(a, b); }
 
-char* yen_i64_to_str(int64_t v) {
-    char buf[32];
-    int n = snprintf(buf, sizeof buf, "%lld", (long long)v);
-    return yen_strndup(buf, (size_t)n);
+char* yen_i64_to_str(int64_t v) {  /* no printf: this is on hot paths (str(i)) */
+    char buf[24];
+    char* p = buf + sizeof buf;
+    uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+    do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+    if (v < 0) *--p = '-';
+    return yen_strndup(p, (size_t)(buf + sizeof buf - p));
+}
+
+/* a + b + c + ... in one allocation */
+char* yen_str_concat_n(const char** parts, int64_t n) {
+    size_t total = 0;
+    size_t lens[64];
+    for (int64_t i = 0; i < n; ++i) {
+        size_t l = strlen(parts[i]);
+        if (i < 64) lens[i] = l;
+        total += l;
+    }
+    char* r = yen_str_alloc(total);
+    char* w = r;
+    for (int64_t i = 0; i < n; ++i) {
+        size_t l = i < 64 ? lens[i] : strlen(parts[i]);
+        memcpy(w, parts[i], l);
+        w += l;
+    }
+    *w = 0;
+    return r;
 }
 
 char* yen_u64_to_str(uint64_t v) {

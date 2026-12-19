@@ -21,6 +21,13 @@ On the development machine (arm64 macOS), with `tests/compiler/bench.yen` (recur
 
 `fib(27)` alone: interpreter 33.5 s, `yenc` under 0.15 s (about 1000x faster).
 
+String building: a chain of `+` on strings, and every `${...}` interpolation,
+is joined with a single allocation, and integers are formatted without
+printf. Building 3M strings like `"id-" + str(i) + "/" + str(i % 7) + "!"`
+plus an interpolation takes 0.44 s (1.33 s before). In allocation-heavy code
+most of the remaining time is `malloc`/`free` itself; reference counting is
+under a tenth of it.
+
 ## What `yenc` supports
 
 See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
