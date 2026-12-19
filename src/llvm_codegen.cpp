@@ -2406,7 +2406,7 @@ public:
 
     void collectImport(const std::string& path, const std::string& alias = "") {
         // Interpreter modules whose functions are built into yenc.
-        static const std::set<std::string> builtinModules = {"async", "regex", "net.socket", "net.http", "net", "os", "path", "math", "datetime", "set", "csv", "color"};
+        static const std::set<std::string> builtinModules = {"async", "regex", "net.socket", "net.http", "net", "os", "path", "math", "datetime", "set", "csv", "color", "testing"};
         if (builtinModules.count(path)) return;
         std::string here = importDirs.empty() ? sourceDir : importDirs.back();
         std::vector<std::string> candidates;
@@ -3690,6 +3690,9 @@ public:
         if (auto sf = stdFns().find(name); sf != stdFns().end()) return stdRetType(sf->second.ret);
         if (name == "socket_accept") return Ty::tupleT({Ty::intT(), Ty::strT()});
         if (name.rfind("color_", 0) == 0) return Ty::strT();
+        if (name == "test_describe" || name == "test_it" || name == "test_reset") return Ty::voidT();
+        if (name == "test_summary") return Ty::mapT(Ty::intT());
+        if (name.rfind("test_assert_", 0) == 0) return Ty::boolT();
         if (name == "csv_parse_header") return Ty::arrayT(Ty::mapT(Ty::strT()));
         if (name == "socket_recv_from") return Ty::tupleT({Ty::strT(), Ty::strT()});
         if (name.rfind("datetime_", 0) == 0 && name != "datetime_now" && name != "datetime_format" &&
@@ -6920,6 +6923,44 @@ public:
             llvm::Value* agg = llvm::UndefValue::get(llType(tt));
             agg = b->CreateInsertValue(b->CreateInsertValue(agg, data, {0}), b->CreateLoad(ptrTy(), peer), {1});
             out = own(TV(agg, tt));
+            return true;
+        }
+        // testing helpers (import 'testing')
+        if (name == "test_describe" || name == "test_it") {
+            if (a.size() != 1 || a[0].t.k != Ty::Str) fail("`" + name + "` takes a name");
+            call(name == "test_describe" ? "yen_test_describe" : "yen_test_it", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {a[0].v});
+            out = {nullptr, Ty::voidT()};
+            return true;
+        }
+        if (name == "test_reset") {
+            call("yen_test_reset", llvm::Type::getVoidTy(*ctx), {}, {});
+            out = {nullptr, Ty::voidT()};
+            return true;
+        }
+        if (name == "test_summary") {
+            out = own(TV(call("yen_test_summary", ptrTy(), {}, {}), Ty::mapT(Ty::intT())));
+            return true;
+        }
+        if (name == "test_assert_eq" || name == "test_assert_neq" || name == "test_assert_true" || name == "test_assert_false") {
+            bool two = name == "test_assert_eq" || name == "test_assert_neq";
+            if (a.size() != (two ? 2u : 1u)) fail("`" + name + "` takes " + std::string(two ? "two values" : "one value"));
+            llvm::Value* ok;
+            const char *failText, *error;
+            if (two) {
+                ok = emitEq(a[0], a[1], nullptr, nullptr);
+                if (name == "test_assert_neq") ok = b->CreateNot(ok);
+                failText = name == "test_assert_eq" ? "expected values to be equal" : "expected values to be not equal";
+                error = name == "test_assert_eq" ? "assert_eq failed: values are not equal" : "assert_neq failed: values are equal";
+            } else {
+                ok = toBool(a[0], "argument of `" + name + "`");
+                if (name == "test_assert_false") ok = b->CreateNot(ok);
+                failText = name == "test_assert_true" ? "expected truthy value" : "expected falsy value";
+                error = name == "test_assert_true" ? "assert_true failed: value is falsy" : "assert_false failed: value is truthy";
+            }
+            markErrorLine();
+            call("yen_test_check", llvm::Type::getVoidTy(*ctx), {i8(), ptrTy(), ptrTy()}, {toI8(ok), strConst(failText), strConst(error)});
+            checkError();
+            out = {b->getTrue(), Ty::boolT()};
             return true;
         }
         static const std::map<std::string, const char*> colors = {

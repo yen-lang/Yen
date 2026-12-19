@@ -1,0 +1,27 @@
+=== 5.2 Testing ===
+
+=== Math Tests ===
+  - addition [PASS]
+  - inequality [PASS]
+  - truthy [PASS]
+  - falsy [PASS]
+
+--- Test Summary ---
+  Passed: 4
+  Failed: 0
+  Total:  4
+  All tests passed!
+4
+0
+4
+
+=== Strings ===
+  - upper [PASS]
+  - deliberate failure [FAIL] expected values to be equal
+caught: assert_eq failed: values are not equal
+
+--- Test Summary ---
+  Passed: 5
+  Failed: 1
+  Total:  6
+1

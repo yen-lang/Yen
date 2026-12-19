@@ -1271,6 +1271,30 @@ int64_t yen_str_char_code(const char* s, int64_t i) {
 double yen_time_now(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0; }
 int64_t yen_time_timestamp(void) { return (int64_t)time(NULL); }
 
+/* ---- testing helpers (same output as the interpreter's `testing` module) ---- */
+static int64_t yen_test_pass = 0, yen_test_fail = 0;
+void yen_test_describe(const char* name) { printf("\n=== %s ===\n", name); }
+void yen_test_it(const char* name) { printf("  - %s ", name); }
+void yen_test_check(int8_t ok, const char* failText, const char* error) {
+    if (ok) { yen_test_pass++; printf("[PASS]\n"); return; }
+    yen_test_fail++;
+    printf("[FAIL] %s\n", failText);
+    yen_raise_c(error);
+}
+void yen_test_reset(void) { yen_test_pass = yen_test_fail = 0; }
+YenMap* yen_test_summary(void) {
+    printf("\n--- Test Summary ---\n  Passed: %lld\n  Failed: %lld\n  Total:  %lld\n",
+           (long long)yen_test_pass, (long long)yen_test_fail, (long long)(yen_test_pass + yen_test_fail));
+    if (yen_test_fail == 0) printf("  All tests passed!\n");
+    YenMap* m = yen_map_new(sizeof(int64_t));
+    *(int64_t*)yen_map_put_slot(m, "passed") = yen_test_pass;
+    *(int64_t*)yen_map_put_slot(m, "failed") = yen_test_fail;
+    *(int64_t*)yen_map_put_slot(m, "total") = yen_test_pass + yen_test_fail;
+    *(int64_t*)yen_map_put_slot(m, "pass") = yen_test_pass;
+    *(int64_t*)yen_map_put_slot(m, "fail") = yen_test_fail;
+    return m;
+}
+
 /* ---- ANSI colors ---- */
 char* yen_color(const char* code, const char* text) {
     size_t lc = strlen(code), lt = strlen(text);
