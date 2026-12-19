@@ -119,6 +119,10 @@ fi
 if out=$("$YENC" "$DIR/../examples/todo_api.yen" -o "$WORK/todo_api" 2>&1) && out=$("$WORK/todo_api" --self-test 2>&1) \
    && ! grep -q FAIL <<< "$out" && grep -q "served 8 requests" <<< "$out"; then report PASS "examples/todo_api"
 else report FAIL "examples/todo_api" "$out"; fi
+if out=$("$YENC" "$DIR/../examples/worker_pool.yen" -o "$WORK/worker_pool" 2>&1) && out=$(YEN_LEAKCHECK=1 "$WORK/worker_pool" 3 2>&1) \
+   && grep -q "completed: 15 of 15 jobs by 3 workers (log lines: 3)" <<< "$out" && grep -q "primes below 200000: 17984" <<< "$out" \
+   && grep -q "leak check: 0 live" <<< "$out"; then report PASS "examples/worker_pool"
+else report FAIL "examples/worker_pool" "$out"; fi
 printf "The cat and the dog. The dog's toy!\nA cat, a CAT, the end.\n" > "$WORK/words.txt"
 if out=$("$YENC" "$DIR/../examples/wordfreq.yen" -o "$WORK/wordfreq" 2>&1) && out=$("$WORK/wordfreq" "$WORK/words.txt" --top 2 2>&1) \
    && [ "$out" = "$(printf '14 words, 8 distinct, in 1 file(s)\n  1. the             4\n  2. cat             3')" ]; then

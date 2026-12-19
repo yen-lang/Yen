@@ -375,6 +375,9 @@ on an empty array, invalid string-to-number conversion, `panic("msg")` and
   it on a free port and checks every route with the HTTP client.
 - `examples/wordfreq.yen`: a command-line tool (`--top N`, `--min N`, `--json`,
   exit code 2 on bad usage).
+- `examples/worker_pool.yen`: jobs of different kinds (trait objects) run by a
+  pool of goroutines; results over a channel, a `select` with a timeout,
+  atomics and a mutex.
 - `examples/snake_sdl.yen`: a game on SDL2.
 
 ## Projects: `yenc new`, `build`, `run`, `test`

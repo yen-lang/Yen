@@ -114,7 +114,8 @@ print max_of(2.5, 1.0);
 - Editor support: `yenc lsp` (diagnostics, completion, hover types, go to definition, references, rename)
 - Games and native apps through C libraries: see `examples/snake_sdl.yen` (SDL2)
 - Complete examples: `examples/todo_api.yen` (REST API with typed JSON, `--self-test`)
-  and `examples/wordfreq.yen` (command-line tool)
+  `examples/wordfreq.yen` (command-line tool) and `examples/worker_pool.yen`
+  (goroutines, channels, select, atomics and trait objects together)
 
 See the [Compiler Quick Start](docs/COMPILER_QUICKSTART.md) and the
 [Roadmap](docs/ROADMAP.md).

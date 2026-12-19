@@ -1473,8 +1473,13 @@ public:
         b->CreateCondBr(ok, bodyBB, endBB);
         b->SetInsertPoint(bodyBB);
         pushScope();
-        bind(own(TV(b->CreateLoad(llType(et), slot), et)));  // received +1
-        cur->loops.push_back({endBB, condBB, cur->scopes.size(), cur->temps.size()});
+        // The received value (+1) belongs to the iteration's scope, so it is
+        // released at the end of each iteration and on break/continue; the
+        // loop variables (or destructured names) borrow from it.
+        TV item = own(TV(b->CreateLoad(llType(et), slot), et));
+        defineLocal(" chan.item", item, false);
+        bind(TV(item.v, et));
+        cur->loops.push_back({endBB, condBB, cur->scopes.size() - 1, cur->temps.size()});
         emitStmt(body);
         cur->loops.pop_back();
         popScope();
@@ -7822,7 +7827,7 @@ public:
         b->SetInsertPoint(bodyBB);
         pushScope();
         if (!var.empty()) cur->scopes.back().vars[var] = Var{idxA, t, false};
-        cur->loops.push_back({endBB, stepBB, cur->scopes.size(), cur->temps.size()});
+        cur->loops.push_back({endBB, stepBB, cur->scopes.size() - 1, cur->temps.size()});
         emitStmt(body);
         cur->loops.pop_back();
         popScope();
@@ -7922,7 +7927,7 @@ public:
         } else {
             bind(TV(el, et));  // retained for the iteration
         }
-        cur->loops.push_back({endBB, stepBB, cur->scopes.size(), cur->temps.size()});
+        cur->loops.push_back({endBB, stepBB, cur->scopes.size() - 1, cur->temps.size()});
         emitStmt(body);
         cur->loops.pop_back();
         popScope();

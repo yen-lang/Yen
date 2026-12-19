@@ -1,0 +1,27 @@
+import 'async';
+let ch = chan<(int, string)>(8);
+for i in 0..5 { ch.send((i, "item" + str(i))); }
+ch.close();
+var seen: [string] = [];
+for (n, name) in ch {
+    if (n == 3) { break; }
+    seen.push(name + "#" + str(n));
+}
+print seen;
+let pairs = chan<(string, [int])>(2);
+pairs.send(("a", [1, 2]));
+pairs.send(("b", [3]));
+pairs.close();
+for (k, vs) in pairs {
+    if (k == "a") { continue; }
+    print k + " " + str(len(vs));
+}
+var xs: [string] = [];
+for i in 0..4 { xs.push("s" + str(i)); }
+var n = 0;
+for x in xs {
+    if (x == "s1") { continue; }
+    if (x == "s3") { break; }
+    n += len(x);
+}
+print n;
