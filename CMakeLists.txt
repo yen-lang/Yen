@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.10)
 project(yen)
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
 
 # Set C++ standard
 set(CMAKE_CXX_STANDARD 17)
@@ -59,8 +61,16 @@ set(COMPILER_SOURCES
 # LLVM DETECTION
 # ============================================================================
 
-# Set LLVM directory hint for find_package
-set(LLVM_DIR "/usr/local/llvm-17/lib/cmake/llvm")
+# LLVM directory hint for find_package (override with -DLLVM_DIR=...).
+if(NOT DEFINED LLVM_DIR)
+    foreach(candidate "/usr/local/llvm-17/lib/cmake/llvm" "/opt/homebrew/opt/llvm@17/lib/cmake/llvm"
+                      "/usr/local/opt/llvm@17/lib/cmake/llvm" "/usr/lib/llvm-17/lib/cmake/llvm")
+        if(EXISTS "${candidate}")
+            set(LLVM_DIR "${candidate}")
+            break()
+        endif()
+    endforeach()
+endif()
 
 # Try to find LLVM
 find_package(LLVM CONFIG QUIET)
@@ -111,6 +121,7 @@ endif()
 
 # Build interpreter (always)
 add_executable(yen ${INTERPRETER_SOURCES})
+target_link_libraries(yen Threads::Threads)  # goroutines (std::thread)
 
 # Link libcurl to interpreter
 if(CURL_FOUND)
