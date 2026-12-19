@@ -129,6 +129,24 @@ if out=$("$YENC" "$DIR/../examples/wordfreq.yen" -o "$WORK/wordfreq" 2>&1) && ou
     report PASS "examples/wordfreq"
 else report FAIL "examples/wordfreq" "$out"; fi
 
+# SDL2 games, headless with their autopilots (needs SDL2; skipped under sanitizers,
+# where Homebrew's sdl2-compat shows a modal error dialog instead of loading).
+SDL_DIR=""
+for d in /opt/homebrew/lib /usr/local/lib /usr/lib /usr/lib/x86_64-linux-gnu; do
+    if ls "$d"/libSDL2.* >/dev/null 2>&1; then SDL_DIR="$d"; break; fi
+done
+if [ -n "$SDL_DIR" ] && [ -z "$YENC_SANITIZE" ]; then
+    for game in snake_sdl space_rocks_sdl; do
+        if out=$("$YENC" "$DIR/../examples/$game.yen" -O2 -L"$SDL_DIR" -lSDL2 -o "$WORK/$game" 2>&1) \
+           && out=$(SDL_VIDEODRIVER=dummy YEN_LEAKCHECK=1 "$WORK/$game" 600 2>&1) \
+           && grep -q "^frames: 600" <<< "$out" && grep -q "leak check: 0 live" <<< "$out"; then
+            report PASS "examples/$game"
+        else
+            report FAIL "examples/$game" "$out"
+        fi
+    done
+fi
+
 # Language server: a scripted LSP session (needs python3).
 if command -v python3 >/dev/null 2>&1; then
     out=$(python3 "$DIR/lsp_client.py" "$YENC_ABS" 2>&1)

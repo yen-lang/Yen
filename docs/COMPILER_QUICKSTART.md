@@ -378,7 +378,9 @@ on an empty array, invalid string-to-number conversion, `panic("msg")` and
 - `examples/worker_pool.yen`: jobs of different kinds (trait objects) run by a
   pool of goroutines; results over a channel, a `select` with a timeout,
   atomics and a mutex.
-- `examples/snake_sdl.yen`: a game on SDL2.
+- `examples/snake_sdl.yen` and `examples/space_rocks_sdl.yen`: games on SDL2
+  (Space Rocks has ships, bullets, splitting rocks and particles drawn through
+  one `Drawable` trait list). Both take a frame count to play themselves.
 
 ## Projects: `yenc new`, `build`, `run`, `test`
 

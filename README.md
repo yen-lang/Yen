@@ -112,7 +112,9 @@ print max_of(2.5, 1.0);
 - Generics (`struct Stack<T>`, `func first<T>`), goroutines and typed channels
 - Native stdlib: typed JSON (`json_parse<Person>(text)`), files, OS, paths, time
 - Editor support: `yenc lsp` (diagnostics, completion, hover types, go to definition, references, rename)
-- Games and native apps through C libraries: see `examples/snake_sdl.yen` (SDL2)
+- Games and native apps through C libraries: `examples/snake_sdl.yen` and
+  `examples/space_rocks_sdl.yen` (an asteroid shooter: entities, collisions,
+  waves, particles, trait-based drawing) on SDL2
 - Complete examples: `examples/todo_api.yen` (REST API with typed JSON, `--self-test`)
   `examples/wordfreq.yen` (command-line tool) and `examples/worker_pool.yen`
   (goroutines, channels, select, atomics and trait objects together)
