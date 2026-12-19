@@ -1,0 +1,51 @@
+// An event emitter with typed callbacks
+class Emitter {
+    let handlers: {string: [fn(string) -> void]};
+
+    func on(event: string, handler: fn(string) -> void) {
+        var list = this.handlers.get_or(event, []);
+        list.push(handler);
+        this.handlers[event] = list;
+    }
+
+    func emit(event: string, data: string) -> int {
+        let list = this.handlers.get_or(event, []);
+        for h in list { h(data); }
+        return len(list);
+    }
+}
+
+func shout(s: string) { print "SHOUT: " + upper(s); }
+
+let em = Emitter();
+let seen = atomic(0);
+let prefix = "got ";
+em.on("msg", |s| { print prefix + s; });
+em.on("msg", shout);
+em.on("msg", |s| { seen.inc(); });
+print em.emit("msg", "hello");
+print em.emit("other", "x");
+print seen.get();
+
+// function values in variables, arrays and struct fields
+let ops: [fn(int, int) -> int] = [|a, b| a + b, |a, b| a * b, |a, b| a - b];
+var results: [int] = [];
+for op in ops { results.push(op(6, 3)); }
+print results;
+
+struct Button { label: string; on_click: fn(string) -> string; }
+let factor = 3;
+let b = Button("ok", |name| name + " x" + str(factor));
+print b.on_click(b.label);
+
+func apply_twice(f: fn(int) -> int, x: int) -> int { return f(f(x)); }
+print apply_twice(|n| n * 2, 5);
+
+func make_counter() -> fn() -> int {
+    let c = atomic(0);
+    return || c.inc();
+}
+let next = make_counter();
+next();
+next();
+print next();

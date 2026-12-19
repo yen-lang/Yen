@@ -1,0 +1,2 @@
+class Box<T> { let value: T; }
+let b: Box = Box(1);

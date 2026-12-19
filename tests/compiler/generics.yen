@@ -1,0 +1,28 @@
+// Unannotated functions are generic: each argument-type combination gets
+// its own specialized native function (like a C++ template).
+func max_of(a, b) { return a > b ? a : b; }
+func sum_all(xs) {
+    var total = xs[0] - xs[0];
+    for x in xs { total += x; }
+    return total;
+}
+func describe(x) { return "value=" + str(x); }
+
+print max_of(3, 9);
+print max_of(2.5, -1.0);
+print max_of("apple", "banana");
+print sum_all([1, 2, 3, 4]);
+print sum_all([0.5, 0.25]);
+print describe(42);
+print describe(true);
+print describe([1, 2]);
+
+// Sized integers keep their width through arithmetic.
+let a: u8 = 200;
+let b: u8 = 100;
+print (a as int) + (b as int);
+let c: i16 = -300;
+print c * 2;
+let bits: u32 = 0xF0;
+print bits >> 4;
+print bits | 1;

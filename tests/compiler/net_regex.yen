@@ -1,0 +1,44 @@
+import 'async';
+import 'regex';
+import 'net.socket';
+
+print regex_match("2024-12-18", "\\d{4}-\\d{2}-\\d{2}");
+print regex_match("hello", "\\d+");
+print regex_search("order #123 and #456", "#\\d+") ?? "none";
+print regex_search("nothing", "#\\d+") ?? "none";
+print regex_find_all("a1 b22 c333", "\\d+");
+print regex_replace("hello world", "o", "0");
+print regex_split("a, b,c ,d", "\\s*,\\s*");
+print regex_captures("user=ana id=42", "user=(\\w+) id=(\\d+)");
+
+func serve(listener: int, done: Chan<string>) {
+    let conn = socket_accept(listener);
+    let client = conn[0];
+    let msg = socket_recv(client);
+    socket_send(client, "echo: " + upper(msg));
+    socket_close(client);
+    done.send(msg);
+}
+
+let port = 40000 + os_pid() % 20000;
+let server = socket_tcp();
+socket_bind(server, "127.0.0.1", port);
+socket_listen(server);
+let done = chan<string>(1);
+go serve(server, done);
+
+let conn = socket_tcp();
+socket_connect(conn, "127.0.0.1", port);
+socket_send(conn, "hi there");
+print socket_recv(conn);
+socket_close(conn);
+print "server got: " + done.recv();
+socket_close(server);
+
+let bad = socket_tcp();
+try {
+    socket_connect(bad, "127.0.0.1", 1);
+} catch (e) {
+    print "connect failed: " + str(regex_match(e, "socket_connect: .*"));
+}
+socket_close(bad);

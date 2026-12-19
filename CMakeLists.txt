@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.10)
 project(yen)
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
 
 # Set C++ standard
 set(CMAKE_CXX_STANDARD 17)
@@ -48,6 +50,8 @@ set(INTERPRETER_SOURCES
 # Compiler sources (requires LLVM)
 set(COMPILER_SOURCES
     src/compiler_main.cpp
+    src/lsp.cpp
+    src/formatter.cpp
     src/lexer.cpp
     src/parser.cpp
     src/type_checker.cpp
@@ -58,8 +62,16 @@ set(COMPILER_SOURCES
 # LLVM DETECTION
 # ============================================================================
 
-# Set LLVM directory hint for find_package
-set(LLVM_DIR "/usr/local/llvm-17/lib/cmake/llvm")
+# LLVM directory hint for find_package (override with -DLLVM_DIR=...).
+if(NOT DEFINED LLVM_DIR)
+    foreach(candidate "/usr/local/llvm-17/lib/cmake/llvm" "/opt/homebrew/opt/llvm@17/lib/cmake/llvm"
+                      "/usr/local/opt/llvm@17/lib/cmake/llvm" "/usr/lib/llvm-17/lib/cmake/llvm")
+        if(EXISTS "${candidate}")
+            set(LLVM_DIR "${candidate}")
+            break()
+        endif()
+    endforeach()
+endif()
 
 # Try to find LLVM
 find_package(LLVM CONFIG QUIET)
@@ -77,6 +89,8 @@ if(LLVM_FOUND)
     add_definitions(-DHAVE_LLVM)
 
     # Get LLVM libraries
+    # The host's target (AArch64, X86, ...), for emitting native code.
+    string(TOLOWER "${LLVM_NATIVE_ARCH}" YEN_NATIVE_ARCH)
     llvm_map_components_to_libnames(LLVM_LIBS
         core
         support
@@ -89,10 +103,10 @@ if(LLVM_FOUND)
         vectorize
         ipo
         nativecodegen
-        aarch64asmparser
-        aarch64codegen
-        aarch64desc
-        aarch64info
+        ${YEN_NATIVE_ARCH}asmparser
+        ${YEN_NATIVE_ARCH}codegen
+        ${YEN_NATIVE_ARCH}desc
+        ${YEN_NATIVE_ARCH}info
     )
 
     set(HAVE_LLVM TRUE)
@@ -110,6 +124,7 @@ endif()
 
 # Build interpreter (always)
 add_executable(yen ${INTERPRETER_SOURCES})
+target_link_libraries(yen Threads::Threads)  # goroutines (std::thread)
 
 # Link libcurl to interpreter
 if(CURL_FOUND)

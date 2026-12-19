@@ -6,14 +6,15 @@
 #include "yen/ast.h"
 #include "yen/value.h"
 #include <unordered_map>
+#include <set>
 #include <unordered_set>
 #include <string>
 #include <memory>
 #include <functional>
 
 // Signal types for loop control flow (not string-based)
-struct BreakSignal {};
-struct ContinueSignal {};
+struct BreakSignal { std::string label; };     // empty: the innermost loop
+struct ContinueSignal { std::string label; };
 
 class Environment {
 public:
@@ -49,10 +50,26 @@ public:
 private:
     std::unordered_map<std::string, Value> variables;
     std::unordered_map<std::string, const FunctionStmt*> functions;
+    std::set<std::string> enumNames;  // for methods from `impl Enum { ... }`
     std::unordered_map<std::string, StructStmt*> structs;
     std::unordered_map<std::string, ClassStmt*> classes;
+    // "Enum.Variant" -> parameter names, for printing and pattern matching
+    std::unordered_map<std::string, std::vector<std::string>> variantParams;
+    Value makeVariant(const std::string& tag, const Value& payload);
+    std::string variantTag(const Value& v);
     std::unordered_set<std::string> immutableVars;
     std::unordered_set<std::string> importedFiles;  // Track imported files to prevent cycles
+    // Function-local variables: names declared by each active call, with the
+    // values they had before it (restored on return).
+    struct LocalFrame {
+        std::unordered_map<std::string, std::pair<bool, Value>> saved;
+        std::unordered_map<std::string, bool> wasImmutable;
+    };
+    std::vector<LocalFrame> localFrames;
+    void noteLocal(const std::string& name);
+    Value& declareLocal(const std::string& name);
+    void executeFunctionBody(const Statement* body);
+    std::vector<std::shared_ptr<std::vector<std::unique_ptr<Statement>>>> importedAsts;  // kept alive
     std::shared_ptr<Environment> environment = std::make_shared<Environment>();
     std::unordered_map<std::string, std::shared_ptr<Environment>> modules;
     std::string currentModule;

@@ -8,11 +8,14 @@
 Parser::Parser(const std::vector<Token>& tokens) : tokens(tokens) {}
 
 const Token& Parser::peek() {
-    return tokens[current];
+    return current < tokens.size() ? tokens[current] : tokens.back();
 }
 
+// Never moves past the final Eof token (error recovery at the end of a
+// truncated file used to read past the token vector and loop forever).
 const Token& Parser::advance() {
-    if (current < tokens.size()) current++;
+    if (current + 1 < tokens.size()) current++;
+    else if (current < tokens.size() && tokens[current].type != TokenType::Eof) current++;
     return tokens[current - 1];
 }
 
@@ -38,6 +41,23 @@ void Parser::consume(TokenType type, const std::string& message) {
 }
 
 void Parser::error(const Token& token, const std::string& message) {
+    // Error recovery must always make progress: repeated errors at the same
+    // token skip it, and after too many errors parsing stops.
+    static thread_local size_t lastPos = (size_t)-1;
+    static thread_local int repeats = 0, total = 0;
+    if (!m_hadError) { total = 0; repeats = 0; lastPos = (size_t)-1; }
+    if (++total > 50) {
+        if (total == 51) std::cerr << "[line " << token.line << "] Error: too many syntax errors, stopping.\n";
+        m_hadError = true;
+        current = tokens.empty() ? 0 : tokens.size() - 1;  // the Eof token: every loop ends
+        return;
+    }
+    if (current == lastPos) {
+        if (++repeats >= 3 && !isAtEnd()) { advance(); repeats = 0; }
+    } else {
+        lastPos = current;
+        repeats = 0;
+    }
     std::cerr << "[line " << token.line << "] Error";
     if (token.type == TokenType::Eof) {
         std::cerr << " at end";
@@ -114,6 +134,132 @@ std::unique_ptr<Expression> Parser::parseExpression() {
 // ============================================================================
 
 std::unique_ptr<Statement> Parser::statement() {
+    int line = peek().line;
+    int column = peek().column;
+    auto stmt = statementImpl();
+    if (stmt && stmt->location.line == 0) {
+        stmt->location = SourceLocation(line, column);
+    }
+    return stmt;
+}
+
+// ============================================================================
+// Type names
+// ============================================================================
+
+bool Parser::isTypeStart() {
+    return check(TokenType::Identifier) || check(TokenType::Int) || check(TokenType::Float) ||
+           check(TokenType::Bool) || check(TokenType::Str) || check(TokenType::LBracket);
+}
+
+void Parser::consumeTypeClose() {
+    if (pendingGreater > 0) { pendingGreater--; return; }
+    if (match(TokenType::Greater)) return;
+    if (match(TokenType::RightShift)) { pendingGreater++; return; }
+    error(peek(), "Expected '>' to close generic type.");
+    throw std::runtime_error("Expected '>'.");
+}
+
+std::string Parser::parseTypeName() {
+    // Array type: [T]
+    if (match(TokenType::LBracket)) {
+        std::string inner = parseTypeName();
+        consume(TokenType::RBracket, "Expected ']' after array element type.");
+        return "[" + inner + "]";
+    }
+    // Map type: {K: V}
+    if (match(TokenType::LBrace)) {
+        std::string key = parseTypeName();
+        consume(TokenType::Colon, "Expected ':' in map type.");
+        std::string value = parseTypeName();
+        consume(TokenType::RBrace, "Expected '}' after map type.");
+        return "{" + key + ": " + value + "}";
+    }
+    // Tuple type: (T, U, ...)
+    if (match(TokenType::LParen)) {
+        std::string t = "(";
+        do {
+            if (t.size() > 1) t += ", ";
+            t += parseTypeName();
+        } while (match(TokenType::Comma));
+        consume(TokenType::RParen, "Expected ')' after tuple type.");
+        return t + ")";
+    }
+    // Option<T>, Result<T, E>
+    if (match(TokenType::Option)) {
+        consume(TokenType::Less, "Expected '<' after Option.");
+        std::string inner = parseTypeName();
+        consumeTypeClose();
+        return "Option<" + inner + ">";
+    }
+    if (match(TokenType::Result)) {
+        consume(TokenType::Less, "Expected '<' after Result.");
+        std::string ok = parseTypeName();
+        consume(TokenType::Comma, "Expected ',' in Result<T, E>.");
+        std::string err = parseTypeName();
+        consumeTypeClose();
+        return "Result<" + ok + ", " + err + ">";
+    }
+    if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
+        match(TokenType::Bool) || match(TokenType::Str)) {
+        std::string name = tokens[current - 1].lexeme;
+        if (moduleAliases.count(name) && check(TokenType::Dot) && checkNext(TokenType::Identifier)) {
+            advance();
+            std::string member = advance().lexeme;
+            name = qualifyModuleNames ? name + "::" + member : member;  // m.Vec2 -> m::Vec2
+        }
+        if (name == "fn" && check(TokenType::LParen)) {  // function type: fn(int, string) -> bool
+            advance();
+            std::string t = "fn(";
+            if (!check(TokenType::RParen)) {
+                do {
+                    if (t.back() != '(') t += ", ";
+                    t += parseTypeName();
+                } while (match(TokenType::Comma));
+            }
+            consume(TokenType::RParen, "Expected ')' in a function type.");
+            t += ")";
+            if (match(TokenType::ReturnArrow)) t += " -> " + parseTypeName();
+            return t;
+        }
+        if (name == "dyn" && check(TokenType::Identifier)) {  // trait object: dyn Shape
+            advance();
+            return "dyn " + previous().lexeme;
+        }
+        if (match(TokenType::Less)) {  // generic type: Pair<int, string>
+            name += "<";
+            do {
+                if (name.back() != '<') name += ", ";
+                name += parseTypeName();
+            } while (match(TokenType::Comma));
+            consumeTypeClose();
+            name += ">";
+        }
+        return name;
+    }
+    error(peek(), "Expected type name.");
+    throw std::runtime_error("Expected type name.");
+}
+
+std::unique_ptr<Statement> Parser::statementImpl() {
+    // A named loop: `outer: for ...` (break outer; / continue outer;)
+    if (check(TokenType::Identifier) && checkNext(TokenType::Colon) && current + 2 < tokens.size()) {
+        TokenType k = tokens[current + 2].type;
+        if (k == TokenType::For || k == TokenType::While || k == TokenType::Loop || k == TokenType::Do ||
+            k == TokenType::Repeat) {
+            std::string label = advance().lexeme;
+            advance();  // ':'
+            auto loop = statementImpl();
+            if (loop) loop->label = label;
+            return loop;
+        }
+    }
+    // `select { ... }` (contextual keyword: `select` stays usable as a name)
+    if (check(TokenType::Identifier) && peek().lexeme == "select" && checkNext(TokenType::LBrace)) {
+        advance();
+        advance();
+        return selectStatement();
+    }
     if (match(TokenType::Struct)) return structStatement();
     if (match(TokenType::Extern)) return externBlock();
     if (match(TokenType::Print)) return printStatement();
@@ -137,12 +283,16 @@ std::unique_ptr<Statement> Parser::statement() {
         return std::make_unique<GoStmt>(std::move(expr));
     }
     if (match(TokenType::Break)) {
+        auto st = std::make_unique<BreakStmt>();
+        if (match(TokenType::Identifier)) st->target = previous().lexeme;
         consume(TokenType::Semicolon, "Expected ';' after 'break'.");
-        return std::make_unique<BreakStmt>();
+        return st;
     }
     if (match(TokenType::Continue)) {
+        auto st = std::make_unique<ContinueStmt>();
+        if (match(TokenType::Identifier)) st->target = previous().lexeme;
         consume(TokenType::Semicolon, "Expected ';' after 'continue'.");
-        return std::make_unique<ContinueStmt>();
+        return st;
     }
     if (match(TokenType::Enum)) return enumStatement();
     if (match(TokenType::Match)) return matchStatement();
@@ -245,6 +395,44 @@ std::unique_ptr<Statement> Parser::printStatement() {
     return std::make_unique<PrintStmt>(std::move(expr));
 }
 
+// Clones a side-effect-free place expression (a, this, a.b.c, a[0], a[i]) so
+// `place op= value` can be desugared into `place = place op value`.
+static std::unique_ptr<Expression> clonePlace(const Expression* e) {
+    if (auto v = dynamic_cast<const VariableExpr*>(e)) return std::make_unique<VariableExpr>(v->name);
+    if (dynamic_cast<const ThisExpr*>(e)) return std::make_unique<ThisExpr>();
+    if (auto n = dynamic_cast<const NumberExpr*>(e)) return std::make_unique<NumberExpr>(n->value, n->isInteger);
+    if (auto l = dynamic_cast<const LiteralExpr*>(e)) return std::make_unique<LiteralExpr>(l->value);
+    if (auto g = dynamic_cast<const GetExpr*>(e)) {
+        auto obj = clonePlace(g->object.get());
+        if (!obj) return nullptr;
+        return std::make_unique<GetExpr>(std::move(obj), g->name);
+    }
+    if (auto ix = dynamic_cast<const IndexExpr*>(e)) {
+        auto list = clonePlace(ix->listExpr.get());
+        auto index = clonePlace(ix->indexExpr.get());
+        if (!list || !index) return nullptr;
+        return std::make_unique<IndexExpr>(std::move(list), std::move(index));
+    }
+    return nullptr;
+}
+
+// Builds `place = place op value` for a field or element place.
+static std::unique_ptr<Statement> desugarPlaceUpdate(std::unique_ptr<Expression> place, BinaryOp op,
+                                                     std::unique_ptr<Expression> value) {
+    auto current = clonePlace(place.get());
+    if (!current) return nullptr;
+    auto combined = std::make_unique<BinaryExpr>(std::move(current), op, std::move(value));
+    if (auto g = dynamic_cast<GetExpr*>(place.get())) {
+        return std::make_unique<SetStmt>(std::move(g->object), std::make_unique<LiteralExpr>(Value(g->name)),
+                                         std::move(combined));
+    }
+    if (auto ix = dynamic_cast<IndexExpr*>(place.get())) {
+        return std::make_unique<IndexAssignStmt>(std::move(ix->listExpr), std::move(ix->indexExpr),
+                                                 std::move(combined));
+    }
+    return nullptr;
+}
+
 std::unique_ptr<Statement> Parser::expressionStatement() {
     auto expr = expression();
 
@@ -279,6 +467,9 @@ std::unique_ptr<Statement> Parser::expressionStatement() {
 
         if (auto varExpr = dynamic_cast<VariableExpr*>(expr.get())) {
             return std::make_unique<IncrementStmt>(varExpr->name, isIncrement);
+        } else if (auto stmt = desugarPlaceUpdate(std::move(expr), isIncrement ? BinaryOp::Add : BinaryOp::Sub,
+                                                  std::make_unique<NumberExpr>(1, true))) {
+            return stmt;
         } else {
             error(previous(), "Increment/decrement target must be a variable.");
             throw std::runtime_error("Invalid increment/decrement target.");
@@ -315,6 +506,8 @@ std::unique_ptr<Statement> Parser::expressionStatement() {
 
         if (auto varExpr = dynamic_cast<VariableExpr*>(expr.get())) {
             return std::make_unique<CompoundAssignStmt>(varExpr->name, op, std::move(value));
+        } else if (auto stmt = desugarPlaceUpdate(std::move(expr), op, std::move(value))) {
+            return stmt;
         } else {
             error(opToken, "Compound assignment target must be a variable.");
             throw std::runtime_error("Invalid compound assignment target.");
@@ -354,14 +547,18 @@ std::unique_ptr<Statement> Parser::assignStatement() {
 // ============================================================================
 
 std::unique_ptr<Statement> Parser::letStatement(bool isMutable) {
-    // Destructuring let: let [a, b, c] = expr;
-    if (match(TokenType::LBracket)) {
+    // Destructuring let: let [a, b, c] = expr;  or  let (a, b) = tuple;
+    if (check(TokenType::LBracket) || check(TokenType::LParen)) {
+        bool paren = match(TokenType::LParen);
+        if (!paren) advance();
         std::vector<std::string> names;
         do {
+            if (match(TokenType::Underscore)) { names.push_back("_"); continue; }
             consume(TokenType::Identifier, "Expected variable name in destructuring.");
             names.push_back(tokens[current - 1].lexeme);
         } while (match(TokenType::Comma));
-        consume(TokenType::RBracket, "Expected ']' after destructuring names.");
+        consume(paren ? TokenType::RParen : TokenType::RBracket,
+                paren ? "Expected ')' after destructuring names." : "Expected ']' after destructuring names.");
         consume(TokenType::Assign, "Expected '=' after destructuring pattern.");
         auto initializer = expression();
         consume(TokenType::Semicolon, "Expected ';' after destructuring declaration.");
@@ -388,12 +585,7 @@ std::unique_ptr<Statement> Parser::letStatement(bool isMutable) {
     // Optional type annotation: let x: int = 10;
     std::optional<std::string> typeAnnotation;
     if (match(TokenType::Colon)) {
-        if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
-            match(TokenType::Bool) || match(TokenType::Str)) {
-            typeAnnotation = tokens[current - 1].lexeme;
-        } else {
-            error(peek(), "Expected type name after ':'.");
-        }
+        typeAnnotation = parseTypeName();
     }
 
     consume(TokenType::Assign, "Expected '=' after variable name.");
@@ -409,14 +601,7 @@ std::unique_ptr<Statement> Parser::constStatement() {
     // Type annotation is required for const
     consume(TokenType::Colon, "Expected ':' and type annotation after constant name.");
 
-    std::string typeAnnotation;
-    if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
-        match(TokenType::Bool) || match(TokenType::Str)) {
-        typeAnnotation = tokens[current - 1].lexeme;
-    } else {
-        error(peek(), "Expected type name after ':'.");
-        throw std::runtime_error("Expected type name in const declaration.");
-    }
+    std::string typeAnnotation = parseTypeName();
 
     consume(TokenType::Assign, "Expected '=' after type annotation.");
     auto initializer = expression();
@@ -428,7 +613,25 @@ std::unique_ptr<Statement> Parser::constStatement() {
 // Control flow statements
 // ============================================================================
 
+// if let PATTERN = EXPR { ... } else { ... }
+//   is   match (EXPR) { PATTERN => { ... }  _ => { ... } }
+std::unique_ptr<Statement> Parser::ifLetStatement() {
+    auto pat = pattern();
+    consume(TokenType::Assign, "Expected '=' after the pattern in `if let`.");
+    auto value = expression();
+    consume(TokenType::LBrace, "Expected '{' after `if let PATTERN = value`.");
+    auto thenBranch = blockStatement();
+    std::unique_ptr<Statement> elseBranch;
+    if (match(TokenType::Else)) elseBranch = statement();
+    else elseBranch = std::make_unique<BlockStmt>(std::vector<std::unique_ptr<Statement>>{});
+    std::vector<MatchArm> arms;
+    arms.emplace_back(std::move(pat), std::move(thenBranch));
+    arms.emplace_back(std::make_unique<WildcardPattern>(), std::move(elseBranch));
+    return std::make_unique<MatchStmt>(std::move(value), std::move(arms));
+}
+
 std::unique_ptr<Statement> Parser::ifStatement() {
+    if (match(TokenType::Let)) return ifLetStatement();
     consume(TokenType::LParen, "Expected '(' after 'if'.");
     auto condition = expression();
     consume(TokenType::RParen, "Expected ')' after if condition.");
@@ -451,8 +654,8 @@ std::unique_ptr<Statement> Parser::blockStatement() {
 }
 
 std::unique_ptr<Statement> Parser::forStatement() {
-    // Check for destructuring: for [a, b] in expr { ... }
-    if (check(TokenType::LBracket)) {
+    // Check for destructuring: for [a, b] in expr { ... }  /  for (a, b) in ...
+    if (check(TokenType::LBracket) || check(TokenType::LParen)) {
         return forDestructureStatement();
     }
 
@@ -466,13 +669,15 @@ std::unique_ptr<Statement> Parser::forStatement() {
 }
 
 std::unique_ptr<Statement> Parser::forDestructureStatement() {
-    consume(TokenType::LBracket, "Expected '[' for destructuring in for loop.");
+    bool paren = match(TokenType::LParen);
+    if (!paren) consume(TokenType::LBracket, "Expected '[' for destructuring in for loop.");
     std::vector<std::string> vars;
     do {
+        if (match(TokenType::Underscore)) { vars.push_back("_"); continue; }
         consume(TokenType::Identifier, "Expected variable name in for destructuring.");
         vars.push_back(tokens[current - 1].lexeme);
     } while (match(TokenType::Comma));
-    consume(TokenType::RBracket, "Expected ']' after destructuring variables.");
+    consume(paren ? TokenType::RParen : TokenType::RBracket, "Expected closing bracket after destructuring variables.");
     consume(TokenType::In, "Expected 'in' after destructuring pattern.");
     auto iterable = expression();
     consume(TokenType::LBrace, "Expected '{' to start for loop body.");
@@ -481,6 +686,20 @@ std::unique_ptr<Statement> Parser::forDestructureStatement() {
 }
 
 std::unique_ptr<Statement> Parser::whileStatement() {
+    // while let PATTERN = EXPR { ... }  is  loop { match (EXPR) { PATTERN => { ... }  _ => break; } }
+    if (match(TokenType::Let)) {
+        auto pat = pattern();
+        consume(TokenType::Assign, "Expected '=' after the pattern in `while let`.");
+        auto value = expression();
+        consume(TokenType::LBrace, "Expected '{' after `while let PATTERN = value`.");
+        auto body = blockStatement();
+        std::vector<MatchArm> arms;
+        arms.emplace_back(std::move(pat), std::move(body));
+        arms.emplace_back(std::make_unique<WildcardPattern>(), std::make_unique<BreakStmt>());
+        std::vector<std::unique_ptr<Statement>> loopBody;
+        loopBody.push_back(std::make_unique<MatchStmt>(std::move(value), std::move(arms)));
+        return std::make_unique<LoopStmt>(std::make_unique<BlockStmt>(std::move(loopBody)));
+    }
     consume(TokenType::LParen, "Expected '(' after 'while'.");
     auto condition = expression();
     consume(TokenType::RParen, "Expected ')' after while condition.");
@@ -536,30 +755,32 @@ std::unique_ptr<Statement> Parser::assertStatement() {
 std::unique_ptr<Statement> Parser::functionStatement() {
     consume(TokenType::Identifier, "Expected function name.");
     std::string name = tokens[current - 1].lexeme;
+    std::vector<std::string> typeParams = parseTypeParams();
+    auto typeBounds = lastTypeBounds;
     consume(TokenType::LParen, "Expected '(' after function name.");
 
     std::vector<std::string> params;
     std::vector<std::string> paramTypes;
     std::vector<std::unique_ptr<Expression>> paramDefaults;
     bool hadDefault = false;
+    bool variadic = false;
 
     if (!check(TokenType::RParen)) {
         do {
+            if (variadic) error(peek(), "A variadic parameter (`...name`) must be the last one.");
+            bool rest = match(TokenType::DotDotDot);
             consume(TokenType::Identifier, "Expected parameter name.");
             params.push_back(tokens[current - 1].lexeme);
 
             // Optional type annotation: func add(a: int, b: int)
+            // For `...nums: int` the parameter is an array of that type.
             if (match(TokenType::Colon)) {
-                if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
-                    match(TokenType::Bool) || match(TokenType::Str)) {
-                    paramTypes.push_back(tokens[current - 1].lexeme);
-                } else {
-                    error(peek(), "Expected type name after ':'.");
-                    paramTypes.push_back("");
-                }
+                std::string t = parseTypeName();
+                paramTypes.push_back(rest ? "[" + t + "]" : t);
             } else {
                 paramTypes.push_back("");
             }
+            if (rest) variadic = true;
 
             // Optional default value: func foo(x, y = 10)
             if (match(TokenType::Assign)) {
@@ -579,22 +800,24 @@ std::unique_ptr<Statement> Parser::functionStatement() {
     // Optional return type annotation: func add(...) -> int { ... }
     std::string returnType = "";
     if (match(TokenType::ReturnArrow)) {
-        if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
-            match(TokenType::Bool) || match(TokenType::Str)) {
-            returnType = tokens[current - 1].lexeme;
-        } else {
-            error(peek(), "Expected return type after '->'.");
-        }
+        returnType = parseTypeName();
     }
 
     // Abstract methods: func name(params); (no body)
     if (match(TokenType::Semicolon)) {
-        return std::make_unique<FunctionStmt>(name, std::move(params), nullptr, std::move(paramTypes), returnType, std::move(paramDefaults));
+        auto decl = std::make_unique<FunctionStmt>(name, std::move(params), nullptr, std::move(paramTypes), returnType, std::move(paramDefaults));
+        decl->typeParams = typeParams;
+        decl->typeBounds = typeBounds;
+        return decl;
     }
 
     consume(TokenType::LBrace, "Expected '{' to open function body.");
     auto body = blockStatement();
-    return std::make_unique<FunctionStmt>(name, std::move(params), std::move(body), std::move(paramTypes), returnType, std::move(paramDefaults));
+    auto fn = std::make_unique<FunctionStmt>(name, std::move(params), std::move(body), std::move(paramTypes), returnType, std::move(paramDefaults));
+    fn->typeParams = typeParams;
+    fn->typeBounds = typeBounds;
+    fn->variadic = variadic;
+    return fn;
 }
 
 std::unique_ptr<Statement> Parser::returnStatement() {
@@ -722,32 +945,39 @@ std::unique_ptr<Statement> Parser::externBlock() {
 std::unique_ptr<Statement> Parser::enumStatement() {
     consume(TokenType::Identifier, "Expected enum name.");
     std::string enumName = tokens[current - 1].lexeme;
+    std::vector<std::string> typeParams = parseTypeParams();
 
     consume(TokenType::LBrace, "Expected '{' after enum name.");
 
     std::vector<std::string> values;
     std::vector<std::vector<std::string>> variantParams;
+    std::vector<std::vector<std::string>> variantParamTypes;
     do {
         consume(TokenType::Identifier, "Expected identifier inside enum.");
         values.push_back(tokens[current - 1].lexeme);
 
         // Check for associated data: Variant(param1, param2)
         std::vector<std::string> params;
+        std::vector<std::string> paramTypes;
         if (match(TokenType::LParen)) {
             if (!check(TokenType::RParen)) {
                 do {
                     consume(TokenType::Identifier, "Expected parameter name in enum variant.");
                     params.push_back(tokens[current - 1].lexeme);
+                    paramTypes.push_back(match(TokenType::Colon) ? parseTypeName() : "");
                 } while (match(TokenType::Comma));
             }
             consume(TokenType::RParen, "Expected ')' after enum variant parameters.");
         }
         variantParams.push_back(std::move(params));
-    } while (match(TokenType::Comma));
+        variantParamTypes.push_back(std::move(paramTypes));
+    } while (match(TokenType::Comma) && !check(TokenType::RBrace));
 
     consume(TokenType::RBrace, "Expected '}' after enum values.");
     auto stmt = std::make_unique<EnumStmt>(enumName, values);
+    stmt->typeParams = typeParams;
     stmt->variantParams = std::move(variantParams);
+    stmt->variantParamTypes = std::move(variantParamTypes);
     return stmt;
 }
 
@@ -804,31 +1034,162 @@ std::unique_ptr<Statement> Parser::switchStatement() {
 // Struct and class
 // ============================================================================
 
+std::unique_ptr<Statement> Parser::selectStatement() {
+    auto sel = std::make_unique<SelectStmt>();
+    while (!check(TokenType::RBrace) && !isAtEnd()) {
+        SelectArm arm;
+        if (match(TokenType::Default)) {
+            arm.kind = SelectArm::Default;
+        } else {
+            consume(TokenType::Identifier, "Expected recv(...), send(...), timeout(...) or default in select.");
+            std::string kw = previous().lexeme;
+            consume(TokenType::LParen, "Expected '(' in select arm.");
+            if (kw == "recv") {
+                arm.kind = SelectArm::Recv;
+                arm.channel = expression();
+            } else if (kw == "send") {
+                arm.kind = SelectArm::Send;
+                arm.channel = expression();
+                consume(TokenType::Comma, "Expected ',' in send(channel, value).");
+                arm.value = expression();
+            } else if (kw == "timeout") {
+                arm.kind = SelectArm::Timeout;
+                arm.value = expression();
+            } else {
+                error(previous(), "Select arms are recv(ch), send(ch, value), timeout(ms) or default.");
+            }
+            consume(TokenType::RParen, "Expected ')' in select arm.");
+            if (arm.kind == SelectArm::Recv && match(TokenType::As)) {
+                consume(TokenType::Identifier, "Expected a name after 'as'.");
+                arm.binding = previous().lexeme;
+            }
+        }
+        consume(TokenType::Arrow, "Expected '=>' after select arm.");
+        consume(TokenType::LBrace, "Expected '{' to start the select arm body.");
+        arm.body = blockStatement();
+        match(TokenType::Comma);
+        sel->arms.push_back(std::move(arm));
+    }
+    consume(TokenType::RBrace, "Expected '}' after select arms.");
+    return sel;
+}
+
+std::vector<std::string> Parser::parseTypeParams() {
+    std::vector<std::string> tps;
+    lastTypeBounds.clear();
+    if (!match(TokenType::Less)) return tps;
+    do {
+        consume(TokenType::Identifier, "Expected a type parameter name.");
+        tps.push_back(previous().lexeme);
+        if (match(TokenType::Colon)) {  // bounds: T: Shape + Named
+            do {
+                consume(TokenType::Identifier, "Expected a trait name in the bound.");
+                lastTypeBounds[tps.back()].push_back(previous().lexeme);
+            } while (match(TokenType::Plus));
+        }
+    } while (match(TokenType::Comma));
+    consumeTypeClose();
+    return tps;
+}
+
+// At `<` after an identifier: does `<types>(` follow? (generic call or
+// construction such as `Stack<int>()`, not a comparison)
+bool Parser::genericCallAhead() {
+    if (!check(TokenType::Less)) return false;
+    size_t i = current + 1;
+    int depth = 1;
+    while (i < tokens.size()) {
+        TokenType t = tokens[i].type;
+        if (t == TokenType::Less) depth++;
+        else if (t == TokenType::Greater) depth--;
+        else if (t == TokenType::RightShift) depth -= 2;
+        else if (!(t == TokenType::Identifier || t == TokenType::Int || t == TokenType::Float ||
+                   t == TokenType::Bool || t == TokenType::Str || t == TokenType::Comma ||
+                   t == TokenType::LBracket || t == TokenType::RBracket || t == TokenType::LParen ||
+                   t == TokenType::RParen || t == TokenType::LBrace || t == TokenType::RBrace ||
+                   t == TokenType::Colon || t == TokenType::Option || t == TokenType::Result))
+            return false;
+        i++;
+        if (depth == 0) return i < tokens.size() && tokens[i].type == TokenType::LParen;
+        if (depth < 0) return false;
+    }
+    return false;
+}
+
 std::unique_ptr<Statement> Parser::structStatement() {
     consume(TokenType::Identifier, "Expected struct name.");
     std::string name = tokens[current - 1].lexeme;
+    std::vector<std::string> typeParams = parseTypeParams();
+    auto typeBounds = lastTypeBounds;
     consume(TokenType::LBrace, "Expected '{' after struct name.");
 
     std::vector<std::string> fields;
+    std::vector<std::string> fieldTypes;
+    std::vector<std::unique_ptr<FunctionStmt>> methods;
+    bool modern = false;  // typed fields or methods
+
     while (!check(TokenType::RBrace) && !isAtEnd()) {
+        if (match(TokenType::Func)) {
+            auto method = functionStatement();
+            methods.push_back(std::unique_ptr<FunctionStmt>(
+                static_cast<FunctionStmt*>(method.release())));
+            modern = true;
+            continue;
+        }
+        match(TokenType::Let) || match(TokenType::Var);  // optional `let x: T;`
         consume(TokenType::Identifier, "Expected field name inside struct.");
         fields.push_back(tokens[current - 1].lexeme);
-        consume(TokenType::Semicolon, "Expected ';' after struct field.");
+        if (match(TokenType::Colon)) {
+            fieldTypes.push_back(parseTypeName());
+            modern = true;
+        } else {
+            fieldTypes.push_back("");
+        }
+        if (!match(TokenType::Comma)) {
+            if (!check(TokenType::RBrace)) {
+                consume(TokenType::Semicolon, "Expected ';' after struct field.");
+            }
+        }
     }
 
     consume(TokenType::RBrace, "Expected '}' to close struct.");
-    return std::make_unique<StructStmt>(name, std::move(fields));
+    auto stmt = std::make_unique<StructStmt>(name, fields);
+    stmt->typeParams = typeParams;
+    stmt->typeBounds = typeBounds;
+    stmt->fieldTypes = std::move(fieldTypes);
+    if (modern) {
+        // Equivalent data class for the interpreter: positional constructor,
+        // methods with `this`, and `Name(a: 1, b: 2)` printing.
+        auto cls = std::make_shared<ClassStmt>(name, fields, std::move(methods));
+        cls->isDataClass = true;
+        cls->fieldAccess.assign(cls->fields.size(), AccessModifier::Public);
+        cls->methodAccess.assign(cls->methods.size(), AccessModifier::Public);
+        for (auto& m : cls->methods) stmt->methods.push_back(m.get());
+        stmt->classForm = cls;
+    }
+    return stmt;
 }
 
 std::unique_ptr<Statement> Parser::classStatement() {
     consume(TokenType::Identifier, "Expected class name.");
     std::string className = tokens[current - 1].lexeme;
+    std::vector<std::string> classTypeParams = parseTypeParams();
+    auto classTypeBounds = lastTypeBounds;
 
     // Optional inheritance: class Dog extends Animal
-    std::string parentName;
+    std::string parentName, parentTypeArgs;
     if (match(TokenType::Extends)) {
         consume(TokenType::Identifier, "Expected parent class name after 'extends'.");
         parentName = tokens[current - 1].lexeme;
+        if (match(TokenType::Less)) {  // extends Stack<int> / extends Base<T>
+            parentTypeArgs = "<";
+            do {
+                if (parentTypeArgs.size() > 1) parentTypeArgs += ", ";
+                parentTypeArgs += parseTypeName();
+            } while (match(TokenType::Comma));
+            consumeTypeClose();
+            parentTypeArgs += ">";
+        }
     }
 
     // Optional trait implementation: class User impl Serializable, Loggable
@@ -843,6 +1204,8 @@ std::unique_ptr<Statement> Parser::classStatement() {
     consume(TokenType::LBrace, "Expected '{' after class name.");
 
     std::vector<std::string> fields;
+    std::vector<std::string> fieldTypes;
+    std::vector<std::shared_ptr<Expression>> fieldDefaults;
     std::vector<AccessModifier> fieldAccess;
     std::vector<std::unique_ptr<FunctionStmt>> methods;
     std::vector<AccessModifier> methodAccess;
@@ -922,11 +1285,13 @@ std::unique_ptr<Statement> Parser::classStatement() {
                 static_cast<FunctionStmt*>(method.release())));
             methodAccess.push_back(access);
         }
-        // Field
-        else if (match(TokenType::Let)) {
+        // Field: let name;  let name: Type;  let name = default;  let name: Type = default;
+        else if (match(TokenType::Let) || match(TokenType::Var)) {
             consume(TokenType::Identifier, "Expected field name.");
             fields.push_back(tokens[current - 1].lexeme);
             fieldAccess.push_back(access);
+            fieldTypes.push_back(match(TokenType::Colon) ? parseTypeName() : "");
+            fieldDefaults.push_back(match(TokenType::Assign) ? std::shared_ptr<Expression>(expression()) : nullptr);
             consume(TokenType::Semicolon, "Expected ';' after field.");
         } else {
             error(peek(), "Expected 'func', 'let', 'lazy', 'static', 'get', 'set', 'pub', or 'priv' inside class.");
@@ -936,7 +1301,12 @@ std::unique_ptr<Statement> Parser::classStatement() {
 
     consume(TokenType::RBrace, "Expected '}' to close class.");
     auto classStmt = std::make_unique<ClassStmt>(className, std::move(fields), std::move(methods), parentName);
+    classStmt->typeParams = classTypeParams;
+    classStmt->parentTypeArgs = parentTypeArgs;
+    classStmt->typeBounds = classTypeBounds;
     classStmt->fieldAccess = std::move(fieldAccess);
+    classStmt->fieldTypes = std::move(fieldTypes);
+    classStmt->fieldDefaults = std::move(fieldDefaults);
     classStmt->methodAccess = std::move(methodAccess);
     classStmt->staticFields = std::move(staticFields);
     classStmt->staticMethods = std::move(staticMethods);
@@ -1007,11 +1377,19 @@ std::unique_ptr<Statement> Parser::extendStatement() {
 }
 
 std::unique_ptr<Statement> Parser::implStatement() {
-    consume(TokenType::Identifier, "Expected trait name after 'impl'.");
+    consume(TokenType::Identifier, "Expected trait or type name after 'impl'.");
     std::string traitName = tokens[current - 1].lexeme;
-    consume(TokenType::For, "Expected 'for' after trait name in impl.");
-    consume(TokenType::Identifier, "Expected class name after 'for' in impl.");
-    std::string className = tokens[current - 1].lexeme;
+    parseTypeParams();  // impl Stack<T> { ... }: the parameters are the struct's
+    std::string className;
+    if (check(TokenType::LBrace)) {
+        // Inherent impl: impl Point { func ... }
+        className = traitName;
+        traitName = "";
+    } else {
+        consume(TokenType::For, "Expected 'for' after trait name in impl.");
+        consume(TokenType::Identifier, "Expected class name after 'for' in impl.");
+        className = tokens[current - 1].lexeme;
+    }
 
     consume(TokenType::LBrace, "Expected '{' after impl declaration.");
 
@@ -1038,8 +1416,16 @@ std::unique_ptr<Statement> Parser::implStatement() {
 std::unique_ptr<Statement> Parser::importStatement() {
     consume(TokenType::String, "Expected module path as string after 'import'.");
     std::string path = tokens[current - 1].lexeme;
+    std::string alias;
+    if (match(TokenType::As)) {  // import "mathx" as m;
+        consume(TokenType::Identifier, "Expected a module name after 'as'.");
+        alias = previous().lexeme;
+        moduleAliases.insert(alias);
+    }
     consume(TokenType::Semicolon, "Expected ';' after import path.");
-    return std::make_unique<ImportStmt>(path);
+    auto imp = std::make_unique<ImportStmt>(path);
+    imp->alias = alias;
+    return imp;
 }
 
 std::unique_ptr<Statement> Parser::exportStatement() {
@@ -1057,7 +1443,14 @@ std::unique_ptr<Statement> Parser::tryCatchStatement() {
     consume(TokenType::LBrace, "Expected '{' after 'try'.");
     auto tryBlock = blockStatement();
 
-    consume(TokenType::Catch, "Expected 'catch' after try block.");
+    // try { ... } finally { ... }: no handler, errors keep propagating.
+    if (match(TokenType::Finally)) {
+        consume(TokenType::LBrace, "Expected '{' after 'finally'.");
+        auto fin = blockStatement();
+        return std::make_unique<TryCatchStmt>(std::move(tryBlock), "", nullptr, std::move(fin));
+    }
+
+    consume(TokenType::Catch, "Expected 'catch' or 'finally' after try block.");
     consume(TokenType::LParen, "Expected '(' after 'catch'.");
     consume(TokenType::Identifier, "Expected identifier in catch clause.");
     std::string firstIdent = tokens[current - 1].lexeme;
@@ -1338,14 +1731,7 @@ std::unique_ptr<Expression> Parser::cast() {
     auto expr = range();
 
     while (match(TokenType::As)) {
-        std::string targetType;
-        if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
-            match(TokenType::Bool) || match(TokenType::Str)) {
-            targetType = tokens[current - 1].lexeme;
-        } else {
-            error(peek(), "Expected type name after 'as'.");
-            throw std::runtime_error("Expected type name in cast expression.");
-        }
+        std::string targetType = parseTypeName();
         expr = std::make_unique<CastExpr>(std::move(expr), targetType);
     }
 
@@ -1444,6 +1830,15 @@ std::unique_ptr<Expression> Parser::primary() {
         current--;
     }
 
+    // Zero-argument lambda: || expr  or  || { ... }  ('||' is lexed as one token)
+    if (match(TokenType::OrOr)) {
+        if (match(TokenType::LBrace)) {
+            auto block = blockStatement();
+            return std::make_unique<LambdaExpr>(std::vector<std::string>{}, std::move(block));
+        }
+        return std::make_unique<LambdaExpr>(std::vector<std::string>{}, expression());
+    }
+
     // Lambda expression: |a, b| a + b  or  |a, b = 10| a + b
     if (match(TokenType::Pipe)) {
         std::vector<std::string> params;
@@ -1479,35 +1874,26 @@ std::unique_ptr<Expression> Parser::primary() {
         return lambdaExpr;
     }
 
-    // Number literals with isInteger flag.
-    // NOTE: TokenType::Int/Float are shared between numeric literals and the
-    // type keywords `int`/`float`. Only treat the token as a numeric literal
-    // when its lexeme actually starts with a digit (or '.'); otherwise it is
-    // the type keyword (e.g. `int(x)`) and must fall through to the identifier
-    // branch below so it resolves to the conversion function.
-    auto looksNumeric = [](const std::string& s) {
-        if (s.empty()) return false;
-        char c = s[0];
-        return (c >= '0' && c <= '9') || c == '.';
-    };
-    if (check(TokenType::Int) && looksNumeric(peek().lexeme)) {
-        advance();
+    // Number literals with isInteger flag. The type keywords `int` and
+    // `float` share these token types: they fall through to identifiers.
+    bool typeKeyword = (check(TokenType::Int) && peek().lexeme == "int") ||
+                       (check(TokenType::Float) && peek().lexeme == "float");
+    if (!typeKeyword && match(TokenType::Int)) {
         std::string numStr = tokens[current - 1].lexeme;
-        double value;
-        if (numStr.size() > 2 && numStr[0] == '0' && numStr[1] == 'b') {
-            // Binary literal: 0b1010
-            value = static_cast<double>(std::stoi(numStr.substr(2), nullptr, 2));
-        } else if (numStr.size() > 2 && numStr[0] == '0' && numStr[1] == 'x') {
-            // Hex literal: 0xFF
-            value = static_cast<double>(std::stoi(numStr, nullptr, 16));
-        } else {
-            value = std::stod(numStr);
+        unsigned long long bits = 0;
+        try {
+            if (numStr.size() > 2 && numStr[0] == '0' && numStr[1] == 'b') bits = std::stoull(numStr.substr(2), nullptr, 2);
+            else if (numStr.size() > 2 && numStr[0] == '0' && numStr[1] == 'x') bits = std::stoull(numStr, nullptr, 16);
+            else bits = std::stoull(numStr);
+        } catch (const std::out_of_range&) {
+            error(previous(), "Integer literal is too large (the limit is 18446744073709551615).");
         }
-        auto numExpr = std::make_unique<NumberExpr>(value, true);
+        auto numExpr = std::make_unique<NumberExpr>(static_cast<double>(bits), true);
+        numExpr->intValue = static_cast<int64_t>(bits);
+        numExpr->aboveI64 = bits > 9223372036854775807ULL;
         return finishAccessAndCall(std::move(numExpr));
     }
-    if (check(TokenType::Float) && looksNumeric(peek().lexeme)) {
-        advance();
+    if (!typeKeyword && match(TokenType::Float)) {
         std::string numStr = tokens[current - 1].lexeme;
         auto numExpr = std::make_unique<NumberExpr>(std::stod(numStr), false);
         return finishAccessAndCall(std::move(numExpr));
@@ -1519,6 +1905,11 @@ std::unique_ptr<Expression> Parser::primary() {
 
     // None literal (null value)
     if (match(TokenType::None)) return std::make_unique<LiteralExpr>(Value());
+    // Some(x), Ok(x), Err(e): constructors of Option / Result
+    if (match(TokenType::Some) || match(TokenType::Ok) || match(TokenType::Err)) {
+        std::string ctor = tokens[current - 1].lexeme;
+        return finishAccessAndCall(std::make_unique<VariableExpr>(ctor));
+    }
 
     // String literals (with interpolation check)
     if (match(TokenType::String)) {
@@ -1569,13 +1960,42 @@ std::unique_ptr<Expression> Parser::primary() {
     if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
         match(TokenType::Bool) || match(TokenType::Str)) {
         std::string name = tokens[current - 1].lexeme;
-        std::unique_ptr<Expression> expr = std::make_unique<VariableExpr>(name);
+        // m.name where m is a module alias: the qualified name m::name
+        if (moduleAliases.count(name) && check(TokenType::Dot) && checkNext(TokenType::Identifier)) {
+            advance();
+            std::string member = advance().lexeme;
+            name = qualifyModuleNames ? name + "::" + member : member;
+        }
+        auto var = std::make_unique<VariableExpr>(name);
+        if (genericCallAhead()) {  // Stack<int>(), first<int>(xs)
+            advance();  // '<'
+            std::string args = "<";
+            do {
+                if (args.size() > 1) args += ", ";
+                args += parseTypeName();
+            } while (match(TokenType::Comma));
+            consumeTypeClose();
+            var->typeArgs = args + ">";
+        }
+        std::unique_ptr<Expression> expr = std::move(var);
         return finishAccessAndCall(std::move(expr));
     }
 
-    // Parenthesized expression
+    // Parenthesized expression, or a tuple: (a, b)
     if (match(TokenType::LParen)) {
         auto expr = expression();
+        if (match(TokenType::Comma)) {
+            std::vector<std::unique_ptr<Expression>> elems;
+            elems.push_back(std::move(expr));
+            if (!check(TokenType::RParen)) {
+                do {
+                    if (check(TokenType::RParen)) break;  // trailing comma
+                    elems.push_back(expression());
+                } while (match(TokenType::Comma));
+            }
+            consume(TokenType::RParen, "Expected ')' after tuple elements.");
+            return finishAccessAndCall(std::make_unique<TupleExpr>(std::move(elems)));
+        }
         consume(TokenType::RParen, "Expected ')' after expression.");
         return finishAccessAndCall(std::move(expr));
     }
@@ -1709,6 +2129,10 @@ std::unique_ptr<Expression> Parser::finishAccessAndCall(std::unique_ptr<Expressi
             auto field = previous().lexeme;
             expr = std::make_unique<OptionalGetExpr>(std::move(expr), field);
         } else if (match(TokenType::Dot)) {
+            if (match(TokenType::Int)) {  // tuple element: t.0
+                expr = std::make_unique<GetExpr>(std::move(expr), previous().lexeme);
+                continue;
+            }
             consume(TokenType::Identifier, "Expected property name after '.'.");
             auto field = previous().lexeme;
             expr = std::make_unique<GetExpr>(std::move(expr), field);
@@ -1740,6 +2164,14 @@ std::unique_ptr<Expression> Parser::finishAccessAndCall(std::unique_ptr<Expressi
             for (const auto& n : argNames) if (!n.empty()) { hasNamed = true; break; }
             if (hasNamed) callNode->argumentNames = std::move(argNames);
             expr = std::move(callNode);
+        } else if (check(TokenType::Question) &&
+                   (checkNext(TokenType::Semicolon) || checkNext(TokenType::RParen) ||
+                    checkNext(TokenType::Comma) || checkNext(TokenType::RBracket) ||
+                    checkNext(TokenType::RBrace) || checkNext(TokenType::Dot) ||
+                    checkNext(TokenType::Colon))) {  // `c ? f(x)? : y` - a `?` before `:` is a try
+            // Error propagation: expr?
+            advance();
+            expr = std::make_unique<TryExpr>(std::move(expr));
         } else if (match(TokenType::LBracket)) {
             // Check for slice syntax: [start:end], [:end], [start:], [:]
             if (check(TokenType::Colon)) {
@@ -1887,9 +2319,38 @@ std::unique_ptr<Pattern> Parser::primaryPattern() {
         return std::make_unique<TuplePattern>(std::move(patterns));
     }
 
+    // Option / Result variants
+    if (match(TokenType::None)) {
+        return std::make_unique<VariantPattern>("", "None");
+    }
+    if (match(TokenType::Some) || match(TokenType::Ok) || match(TokenType::Err)) {
+        std::string variant = previous().lexeme;
+        std::vector<std::unique_ptr<Pattern>> args;
+        consume(TokenType::LParen, "Expected '(' after " + variant + " in pattern.");
+        args.push_back(pattern());
+        consume(TokenType::RParen, "Expected ')' after pattern.");
+        return std::make_unique<VariantPattern>("", variant, std::move(args));
+    }
+
     // Struct pattern or variable binding: Name or Name { field1, field2 }
     if (match(TokenType::Identifier)) {
         std::string name = previous().lexeme;
+
+        // Enum variant pattern: Enum.Variant or Enum.Variant(p1, p2)
+        if (match(TokenType::Dot)) {
+            consume(TokenType::Identifier, "Expected variant name after '.' in pattern.");
+            std::string variant = previous().lexeme;
+            std::vector<std::unique_ptr<Pattern>> args;
+            if (match(TokenType::LParen)) {
+                if (!check(TokenType::RParen)) {
+                    do {
+                        args.push_back(pattern());
+                    } while (match(TokenType::Comma));
+                }
+                consume(TokenType::RParen, "Expected ')' after variant pattern.");
+            }
+            return std::make_unique<VariantPattern>(name, variant, std::move(args));
+        }
 
         // Check for struct pattern: Name { fields }
         if (match(TokenType::LBrace)) {

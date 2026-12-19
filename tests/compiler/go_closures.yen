@@ -1,0 +1,18 @@
+import 'async';
+let results = chan<int>(8);
+let base = 100;
+for i in 0..4 {
+    go || results.send(base + i * i);
+}
+let words = ["go", "rust", "yen"];
+let done = chan<string>(1);
+go || {
+    var s = "";
+    for w in words { s = s + upper(w) + " "; }
+    done.send(s);
+};
+var total = 0;
+for k in 0..4 { total += results.recv(); }
+print total;
+print done.recv();
+wait_all();

@@ -1,0 +1,277 @@
+// A small expression language, written in YEN: a tokenizer, a recursive
+// descent parser that builds an AST (an enum with data), and an evaluator
+// that reports errors through Result and `?`.
+//
+//   yenc examples/calc_interpreter.yen -O2 -o calc
+//   ./calc                    # runs the built-in demo script
+//   ./calc "let r = 2" "pi * r ^ 2"
+//
+// Grammar:  stmt := "let" NAME "=" expr | expr
+//           expr := term (("+" | "-") term)*
+//           term := power (("*" | "/" | "%") power)*
+//           power := unary ("^" power)?
+//           unary := "-" unary | call
+//           call := NAME "(" args ")" | NAME | NUMBER | "(" expr ")"
+
+enum Tok {
+    Num(value: float),
+    Name(text: string),
+    Op(text: string),
+    End,
+}
+
+enum Expr {
+    Number(value: float),
+    Var(name: string),
+    Neg(inner: [Expr]),
+    Binary(op: string, sides: [Expr]),
+    Call(fname: string, args: [Expr]),
+}
+
+// ---------------------------------------------------------------- lexer
+func tokenize(src: string) -> Result<[Tok], string> {
+    var toks: [Tok] = [];
+    var i = 0;
+    let n = len(src);
+    while (i < n) {
+        let c = src[i];
+        if (c == " " || c == "\t") {
+            i += 1;
+        } else if (regex_match(c, "[0-9.]")) {
+            var j = i;
+            while (j < n && regex_match(src[j], "[0-9.]")) { j += 1; }
+            let text = src[i:j];
+            if (!str_is_numeric(text)) { return Err("bad number `" + text + "`"); }
+            toks.push(Tok.Num(float(text)));
+            i = j;
+        } else if (regex_match(c, "[A-Za-z_]")) {
+            var j = i;
+            while (j < n && regex_match(src[j], "[A-Za-z_0-9]")) { j += 1; }
+            toks.push(Tok.Name(src[i:j]));
+            i = j;
+        } else if (contains("+-*/%^()=,", c)) {
+            toks.push(Tok.Op(c));
+            i += 1;
+        } else {
+            return Err("unexpected character `" + c + "` at " + str(i));
+        }
+    }
+    toks.push(Tok.End);
+    return Ok(toks);
+}
+
+// ---------------------------------------------------------------- parser
+class Parser {
+    let toks: [Tok];
+    let pos: int;
+
+    func init(toks: [Tok]) { this.toks = toks; this.pos = 0; }
+
+    func peek_op() -> string {
+        match (this.toks[this.pos]) {
+            Tok.Op(t) => { return t; }
+            _ => { return ""; }
+        }
+    }
+
+    func expect(op: string) -> Result<bool, string> {
+        if (this.peek_op() != op) { return Err("expected `" + op + "`"); }
+        this.pos += 1;
+        return Ok(true);
+    }
+
+    func expr() -> Result<Expr, string> {
+        var left = this.term()?;
+        while (this.peek_op() == "+" || this.peek_op() == "-") {
+            let op = this.peek_op();
+            this.pos += 1;
+            let right = this.term()?;
+            left = Expr.Binary(op, [left, right]);
+        }
+        return Ok(left);
+    }
+
+    func term() -> Result<Expr, string> {
+        var left = this.power()?;
+        while (this.peek_op() == "*" || this.peek_op() == "/" || this.peek_op() == "%") {
+            let op = this.peek_op();
+            this.pos += 1;
+            let right = this.power()?;
+            left = Expr.Binary(op, [left, right]);
+        }
+        return Ok(left);
+    }
+
+    func power() -> Result<Expr, string> {
+        let base = this.unary()?;
+        if (this.peek_op() == "^") {
+            this.pos += 1;
+            let exponent = this.power()?;  // right-associative
+            return Ok(Expr.Binary("^", [base, exponent]));
+        }
+        return Ok(base);
+    }
+
+    func unary() -> Result<Expr, string> {
+        if (this.peek_op() == "-") {
+            this.pos += 1;
+            let inner = this.unary()?;
+            return Ok(Expr.Neg([inner]));
+        }
+        return this.call();
+    }
+
+    func call() -> Result<Expr, string> {
+        let tok = this.toks[this.pos];
+        match (tok) {
+            Tok.Num(v) => {
+                this.pos += 1;
+                return Ok(Expr.Number(v));
+            }
+            Tok.Name(name) => {
+                this.pos += 1;
+                if (this.peek_op() != "(") { return Ok(Expr.Var(name)); }
+                this.pos += 1;
+                var args: [Expr] = [];
+                if (this.peek_op() != ")") {
+                    args.push(this.expr()?);
+                    while (this.peek_op() == ",") {
+                        this.pos += 1;
+                        args.push(this.expr()?);
+                    }
+                }
+                this.expect(")")?;
+                return Ok(Expr.Call(name, args));
+            }
+            Tok.Op(t) => {
+                if (t != "(") { return Err("unexpected `" + t + "`"); }
+                this.pos += 1;
+                let inner = this.expr()?;
+                this.expect(")")?;
+                return Ok(inner);
+            }
+            Tok.End => { return Err("unexpected end of input"); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- evaluator
+func apply(fname: string, args: [float]) -> Result<float, string> {
+    let n = len(args);
+    if (fname == "sqrt" && n == 1) {
+        if (args[0] < 0.0) { return Err("sqrt of a negative number"); }
+        return Ok(sqrt(args[0]));
+    }
+    if (fname == "abs" && n == 1) { return Ok(abs(args[0])); }
+    if (fname == "max" && n >= 1) {
+        var m = args[0];
+        for a in args { if (a > m) { m = a; } }
+        return Ok(m);
+    }
+    if (fname == "min" && n >= 1) {
+        var m = args[0];
+        for a in args { if (a < m) { m = a; } }
+        return Ok(m);
+    }
+    if (fname == "hypot" && n == 2) { return Ok(sqrt(args[0] * args[0] + args[1] * args[1])); }
+    return Err("unknown function " + fname + "/" + str(n));
+}
+
+func eval(e: Expr, env: {string: float}) -> Result<float, string> {
+    match (e) {
+        Expr.Number(v) => { return Ok(v); }
+        Expr.Var(name) => {
+            match (env.get(name)) {
+                Some(v) => { return Ok(v); }
+                None => { return Err("undefined variable `" + name + "`"); }
+            }
+        }
+        Expr.Neg(inner) => { return Ok(-(eval(inner[0], env)?)); }
+        Expr.Binary(op, sides) => {
+            let a = eval(sides[0], env)?;
+            let b = eval(sides[1], env)?;
+            if (op == "+") { return Ok(a + b); }
+            if (op == "-") { return Ok(a - b); }
+            if (op == "*") { return Ok(a * b); }
+            if (op == "/") {
+                if (b == 0.0) { return Err("division by zero"); }
+                return Ok(a / b);
+            }
+            if (op == "%") { return Ok(a - b * floor(a / b)); }
+            return Ok(pow(a, b));
+        }
+        Expr.Call(fname, args) => {
+            var values: [float] = [];
+            for a in args { values.push(eval(a, env)?); }
+            return apply(fname, values);
+        }
+    }
+}
+
+func show(e: Expr) -> string {
+    match (e) {
+        Expr.Number(v) => { return str(v); }
+        Expr.Var(name) => { return name; }
+        Expr.Neg(inner) => { return "(-" + show(inner[0]) + ")"; }
+        Expr.Binary(op, sides) => { return "(" + show(sides[0]) + " " + op + " " + show(sides[1]) + ")"; }
+        Expr.Call(fname, args) => {
+            var parts: [string] = [];
+            for a in args { parts.push(show(a)); }
+            return fname + "(" + join(parts, ", ") + ")";
+        }
+    }
+}
+
+// A session keeps the variables between lines.
+class Session {
+    let env: {string: float};
+
+    func init() {
+        this.env["pi"] = 3.141592653589793;
+        this.env["e"] = 2.718281828459045;
+    }
+
+    // One line: `let name = expr` or an expression. Returns what to print.
+    func run(line: string) -> Result<string, string> {
+        return run_line(line, this);
+    }
+}
+
+func run_line(line: string, session: Session) -> Result<string, string> {
+    var toks = tokenize(line)?;
+    var target = "";
+    match (toks[0]) {
+        Tok.Name(word) => {
+            if (word == "let") {
+                match (toks[1]) {
+                    Tok.Name(n) => { target = n; }
+                    _ => { return Err("expected a name after `let`"); }
+                }
+                toks = toks.drop(2);
+            }
+        }
+        _ => {}
+    }
+    var parser = Parser(toks);
+    if (target != "") { parser.expect("=")?; }
+    let tree = parser.expr()?;
+    if (parser.peek_op() != "") { return Err("unexpected `" + parser.peek_op() + "` after the expression"); }
+    let value = eval(tree, session.env)?;
+    if (target != "") {
+        session.env[target] = value;
+        return Ok(target + " = " + str(value));
+    }
+    return Ok(show(tree) + " = " + str(value));
+}
+
+let demo = ["let r = 3", "pi * r ^ 2", "2 ^ 3 ^ 2", "-(1 + 2) * 4 - -5", "max(1, hypot(3, 4), sqrt(16)) % 3",
+            "10 / (5 - 5)", "sqrt(-1)", "1 + * 2", "unknown + 1", "let big = 12345 * 6789", "big / 7"];
+let session = Session();
+let argv = os_args();
+let lines = len(argv) > 0 ? argv : demo;
+for line in lines {
+    match (session.run(line)) {
+        Ok(out) => { print "> " + line + "\n  " + out; }
+        Err(msg) => { print "> " + line + "\n  error: " + msg; }
+    }
+}

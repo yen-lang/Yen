@@ -1,0 +1,21 @@
+import 'csv';
+import 'color';
+
+let text = "name,age,city\nAna,31,\"Recife, PE\"\nBia,25,\"São \"\"SP\"\"\"\n";
+let rows = csv_parse(text);
+print len(rows);
+print rows[1];
+print rows[2][2];
+let people = csv_parse_header(text);
+print people[0]["city"];
+print people[1]["name"] + " " + people[1]["age"];
+let out = csv_stringify(rows);
+print out == text;
+csv_write("yen_csv_test.csv", [["x", "y"], ["1", "a,b"]]);
+print csv_read("yen_csv_test.csv");
+fs_remove("yen_csv_test.csv");
+print len(color_red("err")) > 3;
+print color_bold("x") == "\u001b[1mx\u001b[0m";
+print str_length(color_rgb(255, 128, 0, "o")) > 1;
+print "caf\u00e9 \u{1F680} \x41";
+print len("\u00e9") == 2;

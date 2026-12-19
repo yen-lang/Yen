@@ -1,0 +1,67 @@
+func divmod(a: int, b: int) -> (int, int) {
+    return (a / b, a % b);
+}
+
+func min_max(xs: [int]) {
+    var lo = xs[0];
+    var hi = xs[0];
+    for x in xs {
+        if (x < lo) { lo = x; }
+        if (x > hi) { hi = x; }
+    }
+    return (lo, hi);
+}
+
+let (q, r) = divmod(17, 5);
+print "17 / 5 = ${q} rest ${r}";
+
+let t = ("Ana", 31, true);
+print t;
+print t.0 + " has " + str(t.1) + " years";
+
+var p = (1.5, 2.5);
+p.0 = 10.0;
+print p;
+
+let (lo, hi) = min_max([4, 9, 1, 7]);
+print "min=${lo} max=${hi}";
+
+let names = ["alpha", "beta", "gamma"];
+for (i, name) in enumerate(names) {
+    print "${i}: ${name}";
+}
+for pair in names.enumerate() {
+    let [idx, val] = pair;
+    print "${idx} -> ${val}";
+}
+
+let keys = ["a", "b", "c"];
+let vals = [1, 2, 3];
+for (k, v) in zip(keys, vals) {
+    print k + "=" + str(v);
+}
+print len(zip(keys, [10, 20]));
+
+let [x, y, z] = [10, 20, 30];
+print x + y + z;
+var [a, b] = [1, 2];
+a = 99;
+print a + b;
+
+let ages: {string: int} = {"ana": 31, "bia": 25};
+for (name, age) in ages {
+    print name + " is " + str(age);
+}
+
+let pts: [(int, int)] = [(1, 2), (3, 4)];
+var sum = 0;
+for (px, py) in pts {
+    sum += px * py;
+}
+print sum;
+print (1, "a") == (1, "a");
+print (1, "a") == (2, "a");
+let nested = ((1, 2), "pair");
+print nested.0.1;
+let (_, second) = divmod(9, 4);
+print second;

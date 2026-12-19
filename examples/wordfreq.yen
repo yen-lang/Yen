@@ -1,0 +1,79 @@
+// wordfreq: the most frequent words in text files.
+//
+//   yenc examples/wordfreq.yen -O2 -o wordfreq
+//   ./wordfreq README.md docs/*.md --top 5
+//   ./wordfreq notes.txt --min 4 --json
+//
+// Options: --top N (default 10), --min N (shortest word counted, default 1),
+// --json (machine-readable output). Exits with 2 on bad usage.
+
+import 'regex';
+
+struct Options { files: [string]; top: int; min_len: int; json: bool; }
+struct Entry { word: string; count: int; }
+struct Report { files: int; words: int; unique: int; top: [Entry]; }
+
+func usage(msg: string) {
+    print "wordfreq: " + msg;
+    print "usage: wordfreq <file>... [--top N] [--min N] [--json]";
+    exit(2);
+}
+
+func parse_args(args: [string]) -> Options {
+    var opts = Options([], 10, 1, false);
+    var i = 0;
+    while (i < len(args)) {
+        let a = args[i];
+        if (a == "--json") {
+            opts.json = true;
+        } else if (a == "--top" || a == "--min") {
+            if (i + 1 >= len(args) || !regex_match(args[i + 1], "\\d+")) { usage(a + " needs a number"); }
+            let n = int(args[i + 1]);
+            if (a == "--top") { opts.top = n; } else { opts.min_len = n; }
+            i += 1;
+        } else if (starts_with(a, "--")) {
+            usage("unknown option " + a);
+        } else {
+            opts.files.push(a);
+        }
+        i += 1;
+    }
+    if (len(opts.files) == 0) { usage("no input files"); }
+    return opts;
+}
+
+func count_words(text: string, min_len: int) -> {string: int} {
+    var counts: {string: int} = {};
+    for w in regex_find_all(lower(text), "[a-z\\u00e0-\\u00ff]+(?:'[a-z]+)?") {
+        if (len(w) >= min_len) { counts[w] = counts.get_or(w, 0) + 1; }
+    }
+    return counts;
+}
+
+func run(opts: Options) -> Report {
+    var counts: {string: int} = {};
+    var total = 0;
+    for f in opts.files {
+        if (!fs_is_file(f)) { usage("cannot read " + f); }
+        for (word, n) in count_words(io_read_file(f), opts.min_len) {
+            counts[word] = counts.get_or(word, 0) + n;
+            total += n;
+        }
+    }
+    var entries: [Entry] = [];
+    for (word, n) in counts { entries.push(Entry(word, n)); }
+    // most frequent first; ties alphabetical
+    let sorted = entries.sort_by(|e| e.word).sort_by(|e| -e.count);
+    return Report(len(opts.files), total, len(entries), sorted.take(opts.top));
+}
+
+let opts = parse_args(os_args());
+let report = run(opts);
+if (opts.json) {
+    print json_to_string(report);
+} else {
+    print "${report.words} words, ${report.unique} distinct, in ${report.files} file(s)";
+    for (i, e) in enumerate(report.top) {
+        print str_pad_left(str(i + 1), 3, " ") + ". " + str_pad_right(e.word, 16, " ") + str(e.count);
+    }
+}

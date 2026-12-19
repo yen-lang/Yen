@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <map>
 #include <iostream>
 #include <optional>
 #include <variant>
@@ -159,6 +160,15 @@ struct OrPattern : Pattern {
     explicit OrPattern(std::vector<std::unique_ptr<Pattern>> p) : patterns(std::move(p)) {}
 };
 
+// Enum / Option / Result variant: Some(x), None, Ok(v), Err(e), Shape.Circle(r), Color.Red
+struct VariantPattern : Pattern {
+    std::string enumName;   // empty for Some/None/Ok/Err
+    std::string variant;
+    std::vector<std::unique_ptr<Pattern>> args;
+    VariantPattern(std::string e, std::string v, std::vector<std::unique_ptr<Pattern>> a = {})
+        : enumName(std::move(e)), variant(std::move(v)), args(std::move(a)) {}
+};
+
 struct GuardedPattern : Pattern {
     std::unique_ptr<Pattern> pattern;
     std::unique_ptr<struct Expression> guard;
@@ -192,7 +202,11 @@ enum class UnaryOp {
 struct NumberExpr : Expression {
     double value;
     bool isInteger;
-    NumberExpr(double val, bool isInt = false) : value(val), isInteger(isInt) {}
+    // Exact integer value (doubles lose precision above 2^53). `aboveI64`:
+    // the literal only fits in a u64 (intValue holds its bits).
+    int64_t intValue = 0;
+    bool aboveI64 = false;
+    NumberExpr(double val, bool isInt = false) : value(val), isInteger(isInt), intValue((int64_t)val) {}
     void accept(Visitor& v) override { v.visit(*this); }
 };
 
@@ -211,6 +225,7 @@ struct InputExpr : Expression {
 
 struct VariableExpr : Expression {
     std::string name;
+    std::string typeArgs;  // explicit generic arguments: `Stack<int>(...)` -> "<int>"
     VariableExpr(const std::string& n) : name(n) {}
     void accept(Visitor& v) override { v.visit(*this); }
 };
@@ -349,6 +364,13 @@ struct NullCoalesceExpr : Expression {
     void accept(Visitor& v) override { /* handled directly in interpreter */ }
 };
 
+// Tuple literal: (a, b, c). Fixed size, each element with its own type.
+struct TupleExpr : Expression {
+    std::vector<std::unique_ptr<Expression>> elements;
+    explicit TupleExpr(std::vector<std::unique_ptr<Expression>> e) : elements(std::move(e)) {}
+    void accept(Visitor& v) override { /* handled directly */ }
+};
+
 // Spread expression: ...expr (used in list literals and function calls)
 struct SpreadExpr : Expression {
     std::unique_ptr<Expression> expression;
@@ -368,9 +390,17 @@ struct SliceExpr : Expression {
     void accept(Visitor& v) override { /* handled directly in interpreter */ }
 };
 
+// Error propagation: expr? (returns early on None / Err)
+struct TryExpr : Expression {
+    std::unique_ptr<Expression> expression;
+    explicit TryExpr(std::unique_ptr<Expression> e) : expression(std::move(e)) {}
+    void accept(Visitor&) override { /* handled directly */ }
+};
+
 // ---------------- Statements ----------------
 struct Statement {
     SourceLocation location;
+    std::string label;  // `outer: for ...`: loops can be named for break/continue
 
     virtual ~Statement() = default;
     virtual void accept(StatementVisitor&) const = 0;
@@ -445,6 +475,9 @@ struct FunctionStmt : Statement {
     std::vector<std::unique_ptr<Expression>> parameterDefaults;  // default values (nullptr = required)
     std::string returnType;
     std::unique_ptr<Statement> body;
+    std::vector<std::string> typeParams;  // func first<T>(...)
+    std::map<std::string, std::vector<std::string>> typeBounds;  // T: Shape + Named
+    bool variadic = false;  // func sum(...nums: int): the last parameter collects the rest as an array
 
     FunctionStmt(std::string n, std::vector<std::string> params, std::unique_ptr<Statement> b,
                  std::vector<std::string> paramTypes = {}, std::string retType = "",
@@ -525,10 +558,12 @@ struct LoopStmt : Statement {
 };
 
 struct BreakStmt : Statement {
+    std::string target;  // break outer;  (empty: the innermost loop)
     DEFINE_ACCEPT();
 };
 
 struct ContinueStmt : Statement {
+    std::string target;
     DEFINE_ACCEPT();
 };
 
@@ -537,6 +572,9 @@ struct EnumStmt : Statement {
     std::vector<std::string> values;
     // Associated data: maps variant name to its parameter names (empty vector = no params)
     std::vector<std::vector<std::string>> variantParams;
+    // Optional parameter types, parallel to variantParams ("" = untyped)
+    std::vector<std::vector<std::string>> variantParamTypes;
+    std::vector<std::string> typeParams;  // enum Either<L, R> { ... }
     EnumStmt(const std::string& n, const std::vector<std::string>& v) : name(n), values(v) {}
     DEFINE_ACCEPT();
 };
@@ -571,6 +609,16 @@ class StructStmt : public Statement {
 public:
     std::string name;
     std::vector<std::string> fields;
+    // Typed fields (`x: f64;`). Empty string = untyped (legacy dynamic struct).
+    std::vector<std::string> fieldTypes;
+    // Methods declared inside the struct body. Owned by `classForm`.
+    std::vector<FunctionStmt*> methods;
+    std::vector<std::string> typeParams;  // struct Pair<A, B> { ... }
+    std::map<std::string, std::vector<std::string>> typeBounds;
+    // For typed / method-bearing structs the parser also builds an equivalent
+    // data class so the interpreter can run them (positional constructor,
+    // methods, `Name(field: value)` printing). Null for legacy structs.
+    std::shared_ptr<Statement> classForm;
 
     StructStmt(std::string name, std::vector<std::string> fields)
         : name(std::move(name)), fields(std::move(fields)) {}
@@ -584,8 +632,13 @@ enum class AccessModifier { Public, Private };
 
 struct ClassStmt : Statement {
     std::string name;
+    std::vector<std::string> typeParams;  // class Box<T> { ... }
+    std::map<std::string, std::vector<std::string>> typeBounds;
     std::string parentName;  // inheritance: class Dog extends Animal
+    std::string parentTypeArgs;  // class IntStack extends Stack<int> -> "<int>"
     std::vector<std::string> fields;
+    std::vector<std::string> fieldTypes;      // `let x: int;` ("" = untyped)
+    std::vector<std::shared_ptr<Expression>> fieldDefaults;  // `let x = 0;` (null = none)
     std::vector<AccessModifier> fieldAccess;  // access modifier per field
     std::vector<std::unique_ptr<FunctionStmt>> methods;
     std::vector<AccessModifier> methodAccess;  // access modifier per method
@@ -651,6 +704,7 @@ struct ThisExpr : Expression {
 
 struct ImportStmt : Statement {
     std::string path;
+    std::string alias;  // import "x" as m;  -> the module's names are m::name
     ImportStmt(const std::string& path) : path(path) {}
     DEFINE_ACCEPT();
 };
@@ -815,6 +869,19 @@ struct ExtendStmt : Statement {
     ExtendStmt(const std::string& type, std::vector<std::unique_ptr<FunctionStmt>> meths)
         : typeName(type), methods(std::move(meths)) {}
     DEFINE_ACCEPT();
+};
+
+// select { recv(ch) as v => {...}  send(ch, x) => {...}  timeout(ms) => {...}  default => {...} }
+struct SelectArm {
+    enum Kind { Recv, Send, Timeout, Default } kind = Default;
+    std::unique_ptr<Expression> channel;  // recv/send
+    std::unique_ptr<Expression> value;    // send value, or timeout milliseconds
+    std::string binding;                  // recv ... as name ("" = discard)
+    std::unique_ptr<Statement> body;
+};
+struct SelectStmt : Statement {
+    std::vector<SelectArm> arms;
+    void accept(StatementVisitor&) const override {}
 };
 
 // let {name, age} = person;

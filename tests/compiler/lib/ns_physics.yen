@@ -1,0 +1,2 @@
+struct Vec2 { x: int; y: int; }    // a different Vec2!
+func length(v: Vec2) -> int { return v.x + v.y; }

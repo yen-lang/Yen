@@ -1,0 +1,350 @@
+// Space Rocks: an asteroid shooter in YEN on SDL2.
+//
+//   yenc examples/space_rocks_sdl.yen -O2 -L/opt/homebrew/lib -lSDL2 -o space_rocks && ./space_rocks
+//
+// Left/Right turn, Up thrusts, Space fires, Esc quits. `./space_rocks 1500`
+// plays itself for 1500 frames with a deterministic autopilot (also works
+// with SDL_VIDEODRIVER=dummy, without a display).
+//
+// Entities are plain structs updated by the World; everything visible is
+// drawn through the `Drawable` trait, so one list holds ships, bullets,
+// rocks and particles alike.
+
+struct Rect { x: i32; y: i32; w: i32; h: i32; }
+
+extern "C" {
+    func SDL_Init(flags: u32) -> i32;
+    func SDL_CreateWindow(title: *const char, x: i32, y: i32, w: i32, h: i32, flags: u32) -> *mut void;
+    func SDL_CreateRenderer(window: *mut void, index: i32, flags: u32) -> *mut void;
+    func SDL_SetRenderDrawColor(r: *mut void, red: u8, green: u8, blue: u8, alpha: u8) -> i32;
+    func SDL_RenderClear(r: *mut void) -> i32;
+    func SDL_RenderDrawLine(r: *mut void, x1: i32, y1: i32, x2: i32, y2: i32) -> i32;
+    func SDL_RenderFillRect(r: *mut void, rect: *const Rect) -> i32;
+    func SDL_RenderPresent(r: *mut void);
+    func SDL_PollEvent(event: *mut void) -> i32;
+    func SDL_SetWindowTitle(window: *mut void, title: *const char);
+    func SDL_Delay(ms: u32);
+    func SDL_DestroyRenderer(r: *mut void);
+    func SDL_DestroyWindow(w: *mut void);
+    func SDL_Quit();
+    func SDL_GetError() -> *const char;
+}
+
+const W: float = 800.0;
+const H: float = 600.0;
+const TAU: float = 6.283185307179586;
+
+// ---------------------------------------------------------------- helpers
+struct Rng {
+    state: int;
+    func next() -> float {
+        this.state = (this.state * 1103515245 + 12345) % 2147483648;
+        return (this.state as float) / 2147483648.0;
+    }
+    func range(lo: float, hi: float) -> float { return lo + (hi - lo) * this.next(); }
+}
+
+struct Vec { x: float; y: float; }
+
+func wrap(v: float, size: float) -> float {
+    if (v < 0.0) { return v + size; }
+    if (v >= size) { return v - size; }
+    return v;
+}
+
+func dist2(a: Vec, b: Vec) -> float {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    return dx * dx + dy * dy;
+}
+
+// ---------------------------------------------------------------- drawing
+struct Color { r: int; g: int; b: int; }
+
+trait Drawable {
+    func draw(ren: ptr);
+}
+
+func set_color(ren: ptr, c: Color) {
+    SDL_SetRenderDrawColor(ren, c.r as u8, c.g as u8, c.b as u8, 255);
+}
+
+func line(ren: ptr, x1: float, y1: float, x2: float, y2: float) {
+    SDL_RenderDrawLine(ren, x1 as i32, y1 as i32, x2 as i32, y2 as i32);
+}
+
+// A closed polygon around (cx, cy), rotated by `angle`.
+func polygon(ren: ptr, cx: float, cy: float, angle: float, radii: [float]) {
+    let n = len(radii);
+    for i in 0..n {
+        let a1 = angle + TAU * (i as float) / (n as float);
+        let a2 = angle + TAU * (((i + 1) % n) as float) / (n as float);
+        line(ren, cx + cos(a1) * radii[i], cy + sin(a1) * radii[i],
+                  cx + cos(a2) * radii[(i + 1) % n], cy + sin(a2) * radii[(i + 1) % n]);
+    }
+}
+
+// ---------------------------------------------------------------- entities
+struct Ship { pos: Vec; vel: Vec; angle: float; cooldown: int; invulnerable: int; }
+struct Bullet { pos: Vec; vel: Vec; life: int; }
+struct Rock { pos: Vec; vel: Vec; size: int; spin: float; angle: float; shape: [float]; }
+struct Particle { pos: Vec; vel: Vec; life: int; color: Color; }
+
+impl Drawable for Ship {
+    func draw(ren: ptr) {
+        if (this.invulnerable > 0 && (this.invulnerable / 6) % 2 == 0) { return; }  // blinking
+        set_color(ren, Color(120, 220, 255));
+        let a = this.angle;
+        let nose = Vec(this.pos.x + cos(a) * 16.0, this.pos.y + sin(a) * 16.0);
+        let left = Vec(this.pos.x + cos(a + 2.5) * 12.0, this.pos.y + sin(a + 2.5) * 12.0);
+        let right = Vec(this.pos.x + cos(a - 2.5) * 12.0, this.pos.y + sin(a - 2.5) * 12.0);
+        line(ren, nose.x, nose.y, left.x, left.y);
+        line(ren, left.x, left.y, right.x, right.y);
+        line(ren, right.x, right.y, nose.x, nose.y);
+    }
+}
+
+impl Drawable for Bullet {
+    func draw(ren: ptr) {
+        set_color(ren, Color(255, 240, 160));
+        SDL_RenderFillRect(ren, Rect((this.pos.x - 1.5) as i32, (this.pos.y - 1.5) as i32, 3, 3));
+    }
+}
+
+impl Drawable for Rock {
+    func draw(ren: ptr) {
+        set_color(ren, Color(200, 200, 210));
+        polygon(ren, this.pos.x, this.pos.y, this.angle, this.shape);
+    }
+}
+
+impl Drawable for Particle {
+    func draw(ren: ptr) {
+        let fade = max(40, this.life * 8);
+        set_color(ren, Color(min(255, this.color.r * fade / 255), min(255, this.color.g * fade / 255), min(255, this.color.b * fade / 255)));
+        SDL_RenderFillRect(ren, Rect(this.pos.x as i32, this.pos.y as i32, 2, 2));
+    }
+}
+
+func rock_radius(size: int) -> float { return 12.0 * (size as float); }
+
+func new_rock(rng: Rng, pos: Vec, size: int) -> Rock {
+    var shape: [float] = [];
+    for i in 0..10 { shape.push(rock_radius(size) * rng.range(0.75, 1.15)); }
+    let speed = rng.range(0.6, 1.8) * (4.0 - (size as float)) * 0.7;
+    let dir = rng.range(0.0, TAU);
+    return Rock(pos, Vec(cos(dir) * speed, sin(dir) * speed), size, rng.range(-0.03, 0.03), 0.0, shape);
+}
+
+// ---------------------------------------------------------------- world
+struct Input { left: bool; right: bool; thrust: bool; fire: bool; }
+
+class World {
+    let ship: Ship;
+    let bullets: [Bullet];
+    let rocks: [Rock];
+    let particles: [Particle];
+    let rng: Rng;
+    let score: int;
+    let lives: int;
+    let wave: int;
+    let over: bool;
+
+    func init(seed: int) {
+        this.rng = Rng(seed);
+        this.ship = Ship(Vec(W / 2.0, H / 2.0), Vec(0.0, 0.0), -1.5707963, 0, 120);
+        this.lives = 3;
+        this.next_wave();
+    }
+
+    func next_wave() {
+        this.wave += 1;
+        for i in 0..(3 + this.wave) {
+            var p = Vec(this.rng.range(0.0, W), this.rng.range(0.0, H));
+            while (dist2(p, this.ship.pos) < 150.0 * 150.0) { p = Vec(this.rng.range(0.0, W), this.rng.range(0.0, H)); }
+            this.rocks.push(new_rock(this.rng, p, 3));
+        }
+    }
+
+    func burst(at: Vec, count: int, color: Color) {
+        for i in 0..count {
+            let dir = this.rng.range(0.0, TAU);
+            let speed = this.rng.range(0.5, 3.0);
+            this.particles.push(Particle(at, Vec(cos(dir) * speed, sin(dir) * speed), 20 + (this.rng.next() * 20.0) as int, color));
+        }
+    }
+
+    func update(input: Input) {
+        if (this.over) { return; }
+        // ship
+        if (input.left) { this.ship.angle -= 0.08; }
+        if (input.right) { this.ship.angle += 0.08; }
+        if (input.thrust) {
+            this.ship.vel.x += cos(this.ship.angle) * 0.15;
+            this.ship.vel.y += sin(this.ship.angle) * 0.15;
+        }
+        this.ship.vel.x *= 0.99;
+        this.ship.vel.y *= 0.99;
+        this.ship.pos = Vec(wrap(this.ship.pos.x + this.ship.vel.x, W), wrap(this.ship.pos.y + this.ship.vel.y, H));
+        if (this.ship.cooldown > 0) { this.ship.cooldown -= 1; }
+        if (this.ship.invulnerable > 0) { this.ship.invulnerable -= 1; }
+        if (input.fire && this.ship.cooldown == 0) {
+            let a = this.ship.angle;
+            this.bullets.push(Bullet(Vec(this.ship.pos.x + cos(a) * 16.0, this.ship.pos.y + sin(a) * 16.0),
+                                     Vec(this.ship.vel.x + cos(a) * 7.0, this.ship.vel.y + sin(a) * 7.0), 60));
+            this.ship.cooldown = 8;
+        }
+        // bullets
+        var bullets: [Bullet] = [];
+        for b in this.bullets {
+            if (b.life <= 0) { continue; }
+            bullets.push(Bullet(Vec(wrap(b.pos.x + b.vel.x, W), wrap(b.pos.y + b.vel.y, H)), b.vel, b.life - 1));
+        }
+        this.bullets = bullets;
+        // rocks, and collisions with bullets
+        var rocks: [Rock] = [];
+        var spent: [bool] = [];
+        for i in 0..len(this.bullets) { spent.push(false); }
+        for r in this.rocks {
+            let moved = Rock(Vec(wrap(r.pos.x + r.vel.x, W), wrap(r.pos.y + r.vel.y, H)), r.vel, r.size, r.spin,
+                             r.angle + r.spin, r.shape);
+            var hit = false;
+            for i in 0..len(this.bullets) {
+                if (!spent[i] && dist2(this.bullets[i].pos, moved.pos) < rock_radius(moved.size) * rock_radius(moved.size)) {
+                    spent[i] = true;
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) {
+                rocks.push(moved);
+                continue;
+            }
+            this.score += (4 - moved.size) * 20;
+            this.burst(moved.pos, 8 * moved.size, Color(255, 180, 90));
+            if (moved.size > 1) {
+                rocks.push(new_rock(this.rng, moved.pos, moved.size - 1));
+                rocks.push(new_rock(this.rng, moved.pos, moved.size - 1));
+            }
+        }
+        this.rocks = rocks;
+        var live: [Bullet] = [];
+        for (i, b) in enumerate(this.bullets) { if (!spent[i]) { live.push(b); } }
+        this.bullets = live;
+        // the ship against rocks
+        if (this.ship.invulnerable == 0) {
+            for r in this.rocks {
+                let reach = rock_radius(r.size) + 10.0;
+                if (dist2(r.pos, this.ship.pos) < reach * reach) {
+                    this.burst(this.ship.pos, 40, Color(120, 220, 255));
+                    this.lives -= 1;
+                    if (this.lives == 0) {
+                        this.over = true;
+                    } else {
+                        this.ship = Ship(Vec(W / 2.0, H / 2.0), Vec(0.0, 0.0), -1.5707963, 0, 120);
+                    }
+                    break;
+                }
+            }
+        }
+        // particles
+        var ps: [Particle] = [];
+        for p in this.particles {
+            if (p.life > 1) { ps.push(Particle(Vec(p.pos.x + p.vel.x, p.pos.y + p.vel.y), p.vel, p.life - 1, p.color)); }
+        }
+        this.particles = ps;
+        if (len(this.rocks) == 0) { this.next_wave(); }
+    }
+
+    // Everything to draw this frame, through one trait.
+    func drawables() -> [Drawable] {
+        var out: [Drawable] = [];
+        for p in this.particles { out.push(p); }
+        for r in this.rocks { out.push(r); }
+        for b in this.bullets { out.push(b); }
+        if (!this.over) { out.push(this.ship); }
+        return out;
+    }
+}
+
+// A deterministic pilot: turn toward the nearest rock, fire when aimed,
+// thrust away when a rock gets close.
+func autopilot(world: World) -> Input {
+    var best = -1;
+    var bestD = 1000000000.0;
+    for (i, r) in enumerate(world.rocks) {
+        let d = dist2(r.pos, world.ship.pos);
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    if (best < 0) { return Input(false, false, false, false); }
+    let target = world.rocks[best].pos;
+    let want = atan2(target.y - world.ship.pos.y, target.x - world.ship.pos.x);
+    var diff = want - world.ship.angle;
+    while (diff > 3.14159265) { diff -= TAU; }
+    while (diff < -3.14159265) { diff += TAU; }
+    let danger = bestD < 90.0 * 90.0;
+    return Input(diff < -0.05, diff > 0.05, danger && abs(diff) > 2.0, abs(diff) < 0.2);
+}
+
+// ---------------------------------------------------------------- main
+const SDL_QUIT: int = 256;
+const SDL_KEYDOWN: int = 768;
+const SDL_KEYUP: int = 769;
+
+let argv = os_args();
+let maxFrames = len(argv) > 0 ? int(argv[0]) : 0;
+let autoplay = maxFrames > 0;
+
+if (SDL_Init(32) != 0) { print "SDL_Init failed: " + SDL_GetError(); exit(1); }
+let win = SDL_CreateWindow("Space Rocks", 805240832, 805240832, W as i32, H as i32, 4);
+if (is_null(win)) { print "SDL_CreateWindow failed: " + SDL_GetError(); exit(1); }
+var ren = SDL_CreateRenderer(win, -1, 0);
+if (is_null(ren)) { ren = SDL_CreateRenderer(win, -1, 1); }
+if (is_null(ren)) { print "SDL_CreateRenderer failed: " + SDL_GetError(); exit(1); }
+
+let event = mem_alloc(64);
+let world = World(2025);
+var keys = Input(false, false, false, false);
+var frame = 0;
+var running = true;
+var drawn = 0;
+var shownScore = -1;
+
+while (running) {
+    while (SDL_PollEvent(event) != 0) {
+        let kind = mem_get_u32(event, 0) as int;
+        if (kind == SDL_QUIT) { running = false; }
+        if (kind == SDL_KEYDOWN || kind == SDL_KEYUP) {
+            let down = kind == SDL_KEYDOWN;
+            let key = mem_get_i32(event, 16) as int;
+            if (key == 41) { running = false; }
+            if (key == 80) { keys.left = down; }
+            if (key == 79) { keys.right = down; }
+            if (key == 82) { keys.thrust = down; }
+            if (key == 44) { keys.fire = down; }
+        }
+    }
+    world.update(autoplay ? autopilot(world) : keys);
+
+    SDL_SetRenderDrawColor(ren, 8, 10, 20, 255);
+    SDL_RenderClear(ren);
+    let items = world.drawables();
+    for d in items { d.draw(ren); }
+    drawn += len(items);
+    SDL_RenderPresent(ren);
+
+    if (world.score != shownScore) {
+        let status = world.over ? "game over" : "lives ${world.lives}";
+        SDL_SetWindowTitle(win, "Space Rocks - score ${world.score} - wave ${world.wave} - " + status);
+        shownScore = world.score;
+    }
+    frame += 1;
+    if (autoplay && (frame >= maxFrames || world.over)) { running = false; }
+    if (!autoplay) { SDL_Delay(16); }
+}
+
+print "frames: ${frame}, score: ${world.score}, wave: ${world.wave}, lives: ${world.lives}, over: ${world.over}, drawn: ${drawn}";
+mem_free(event);
+SDL_DestroyRenderer(ren);
+SDL_DestroyWindow(win);
+SDL_Quit();

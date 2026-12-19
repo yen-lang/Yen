@@ -1,0 +1,10 @@
+struct Node {
+    v: int;
+    func grow() {
+        items.push(Node(this.v + 1));   // grows the array that holds `this`
+        this.v = 99;
+    }
+}
+var items = [Node(1)];
+items[0].grow();
+print items[0].v;

@@ -1,0 +1,60 @@
+func safe_div(a: int, b: int) -> Result<int, string> {
+    if (b == 0) { return Err("division by zero"); }
+    return Ok(a / b);
+}
+func find_index(xs: [int], target: int) -> Option<int> {
+    var i = 0;
+    for x in xs {
+        if (x == target) { return Some(i); }
+        i += 1;
+    }
+    return None;
+}
+func compute(a: int, b: int, c: int) -> Result<int, string> {
+    let first = safe_div(a, b)?;
+    let second = safe_div(first, c)?;
+    return Ok(first + second);
+}
+print safe_div(10, 2);
+print safe_div(1, 0);
+print compute(100, 5, 2);
+print compute(100, 0, 2);
+match (compute(8, 2, 0)) {
+    Ok(v) => print "value ${v}";
+    Err(e) => print "error: ${e}";
+}
+let idx = find_index([4, 7, 9], 9);
+print idx;
+print idx.unwrap();
+print find_index([1], 5).is_none();
+print find_index([1], 5) ?? -1;
+print safe_div(9, 3).unwrap_or(0);
+match (find_index([3, 4], 4)) {
+    Some(i) when i > 0 => print "found late at ${i}";
+    Some(i) => print "found at ${i}";
+    None => print "missing";
+}
+enum Shape {
+    Circle(radius: float),
+    Rect(w: float, h: float),
+    Dot,
+}
+func area(s: Shape) -> float {
+    var a = 0.0;
+    match (s) {
+        Shape.Circle(r) => a = 3.0 * r * r;
+        Shape.Rect(w, h) => a = w * h;
+        Shape.Dot => a = 0.0;
+    }
+    return a;
+}
+print area(Shape.Circle(2.0));
+print area(Shape.Rect(3.0, 4.0));
+print Shape.Rect(1.5, 2.0);
+print Shape.Circle(1.0).radius;
+enum Color { Red, Green, Blue }
+let c = Color.Blue;
+match (c) {
+    Color.Red | Color.Green => print "warm-ish";
+    Color.Blue => print "blue";
+}

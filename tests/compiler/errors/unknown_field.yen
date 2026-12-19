@@ -1,0 +1,3 @@
+struct P { x: int; }
+let p = P(1);
+print p.y;

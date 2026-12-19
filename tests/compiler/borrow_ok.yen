@@ -1,0 +1,14 @@
+struct Counter {
+    name: string;
+    hits: int;
+    func bump(by: int) { this.hits += by; this.name = this.name + "!"; }
+}
+var cs = [Counter("a", 0), Counter("b", 0)];
+for i in 0..3 { cs[i % 2].bump(i); }
+cs.push(Counter("c", 0));           // fine: no method running
+cs[2].bump(5);
+print cs[0].name + " " + str(cs[0].hits) + " " + cs[2].name + " " + str(cs[2].hits);
+var m: {string: Counter} = {"x": Counter("x", 1)};
+m["x"].bump(2);
+m["y"] = Counter("y", 0);
+print m["x"].hits;

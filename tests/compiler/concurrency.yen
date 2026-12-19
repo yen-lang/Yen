@@ -1,0 +1,69 @@
+import 'async';
+
+func producer(ch: Chan<int>, n: int) {
+    for i in 1..=n {
+        send(ch, i * i);
+    }
+    close_chan(ch);
+}
+
+func worker(id: int, jobs: Chan<string>, results: Chan<string>) {
+    for job in jobs {
+        results.send("worker ${id} did ${job}");
+    }
+}
+
+let ch: Chan<int> = chan(4);
+go producer(ch, 5);
+var total = 0;
+for v in ch {
+    total += v;
+}
+print "sum of squares: ${total}";
+
+let jobs = chan<string>(10);
+let results = chan<string>(10);
+for w in 1..=3 {
+    go worker(w, jobs, results);
+}
+let names = ["a", "b", "c", "d", "e", "f"];
+for n in names {
+    jobs.send(n);
+}
+jobs.close();
+var got = [];
+for i in 0..len(names) {
+    got.push(results.recv());
+}
+print len(got);
+
+let ping = chan<int>(0);
+let factor = 7;
+go (|x| {
+    send(ping, x * factor);
+})(6);
+print recv(ping);
+
+let empty: Chan<int> = chan(1);
+print try_recv(empty);
+send(empty, 3);
+print empty.try_recv();
+print empty.len();
+
+// many goroutines updating through a channel
+let done = chan<int>(100);
+func count_to(n: int, out: Chan<int>) {
+    var s = 0;
+    for i in 0..n { s += i; }
+    out.send(s);
+}
+for k in 0..100 {
+    go count_to(1000, done);
+}
+var grand = 0;
+for k in 0..100 {
+    grand += recv(done);
+}
+print grand;
+wait_all();
+print "done";

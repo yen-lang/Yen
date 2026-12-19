@@ -1,0 +1,11 @@
+struct Vec2 { x: float; y: float; }
+enum Axis { X, Y }
+func length(v: Vec2) -> float { return sqrt(v.x * v.x + v.y * v.y); }
+func scale(v: Vec2, k: float) -> Vec2 { return Vec2(v.x * k, v.y * k); }
+func describe(v: Vec2) -> string { return "Vec2 of length ${length(v)}"; }
+func pick(v: Vec2, a: Axis) -> float {
+    match (a) {
+        Axis.X => { return v.x; }
+        Axis.Y => { return v.y; }
+    }
+}

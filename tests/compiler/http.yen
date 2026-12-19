@@ -1,0 +1,38 @@
+import 'async';
+import 'net.http';
+
+func serve(srv: int, n: int, done: Chan<int>) {
+    for i in 0..n {
+        let req = http_server_next(srv);
+        if (req.method == "POST") {
+            http_server_respond(req.client, 201, {"Content-Type": "application/json"},
+                                json_to_string({"echo": req.body, "type": req.headers.get_or("content-type", "?")}));
+        } else {
+            http_server_respond(req.client, 200, {"X-Yen": "1"}, "hello from " + req.path);
+        }
+    }
+    done.send(n);
+}
+
+let port = 40000 + os_pid() % 20000;
+let srv = http_server(port);
+let done = chan<int>(1);
+go serve(srv, 2, done);
+
+let base = "http://127.0.0.1:" + str(port);
+let r = http_get(base + "/greet");
+print r.status;
+print r.body;
+print r.headers.get_or("x-yen", "missing");
+
+let p = http_post(base + "/items", "{\"name\": \"pen\"}", "application/json");
+print p.status;
+print p.body;
+print done.recv();
+http_server_close(srv);
+
+try {
+    http_get("http://127.0.0.1:1/");
+} catch (e) {
+    print "request failed: " + str(starts_with(e, "http:"));
+}

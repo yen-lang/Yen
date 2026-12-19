@@ -34,14 +34,26 @@ Value stdlib_exit(std::vector<Value>& args) {
 }
 
 // Type conversion functions
+static std::string formatFloatLikePrint(double v) {
+    std::string s = std::to_string(v);
+    size_t dot = s.find('.');
+    if (dot != std::string::npos) {
+        size_t last = s.find_last_not_of('0');
+        if (last == dot) last++;  // keep "3.0"
+        s.erase(last + 1);
+    }
+    return s;
+}
+
 Value stdlib_str(std::vector<Value>& args) {
     if (args.size() != 1) throw std::runtime_error("str() expects 1 argument.");
 
     return std::visit(overloaded {
         [](const std::string& s) -> Value { return s; },
         [](int i) -> Value { return std::to_string(i); },
-        [](double d) -> Value { return std::to_string(d); },
-        [](float f) -> Value { return std::to_string(f); },
+        // Same format as `print`: trailing zeros trimmed, at least one decimal.
+        [](double d) -> Value { return formatFloatLikePrint(d); },
+        [](float f) -> Value { return formatFloatLikePrint(f); },
         [](bool b) -> Value { return b ? "true" : "false"; },
         [](std::monostate) -> Value { return std::string("null"); },
         [](const std::vector<Value>&) -> Value { return std::string("[list]"); },
@@ -237,6 +249,9 @@ Value stdlib_list_remove(std::vector<Value>& args) {
 
 Value stdlib_list_contains(std::vector<Value>& args) {
     if (args.size() != 2) throw std::runtime_error("contains() expects 2 arguments (list, value).");
+    // contains(text, part): substring test, as in yenc
+    if (args[0].holds_alternative<std::string>() && args[1].holds_alternative<std::string>())
+        return args[0].get<std::string>().find(args[1].get<std::string>()) != std::string::npos;
     if (!args[0].holds_alternative<std::vector<Value>>()) {
         throw std::runtime_error("contains() requires a list.");
     }

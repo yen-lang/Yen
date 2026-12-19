@@ -1,0 +1,28 @@
+// 5.2 Testing
+print "=== 5.2 Testing ===";
+import 'testing';
+test_reset();
+test_describe("Math Tests");
+test_it("addition");
+test_assert_eq(1 + 1, 2);
+test_it("inequality");
+test_assert_neq(1, 2);
+test_it("truthy");
+test_assert_true(true);
+test_it("falsy");
+test_assert_false(false);
+let summary = test_summary();
+print summary["pass"];                // 4
+print summary["fail"];                // 0
+print summary["total"];               // 4
+test_describe("Strings");
+test_it("upper");
+test_assert_eq(upper("ab"), "AB");
+try {
+    test_it("deliberate failure");
+    test_assert_eq(1, 2);
+} catch (e) {
+    print "caught: " + e;
+}
+let s2 = test_summary();
+print s2["failed"];

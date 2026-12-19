@@ -1,0 +1,223 @@
+// Snake, written in YEN and compiled to a native binary with SDL2.
+//
+//   yenc examples/snake_sdl.yen -O2 -L/opt/homebrew/lib -lSDL2 -o snake && ./snake
+// (use the directory where your SDL2 is installed, e.g. /usr/local/lib)
+//
+// Arrow keys steer, Esc quits. `./snake 600` plays itself for 600 frames
+// (a deterministic autopilot), which also works without a display:
+//   SDL_VIDEODRIVER=dummy ./snake 600
+
+struct Rect { x: i32; y: i32; w: i32; h: i32; }
+
+extern "C" {
+    func SDL_Init(flags: u32) -> i32;
+    func SDL_CreateWindow(title: *const char, x: i32, y: i32, w: i32, h: i32, flags: u32) -> *mut void;
+    func SDL_CreateRenderer(window: *mut void, index: i32, flags: u32) -> *mut void;
+    func SDL_SetRenderDrawColor(r: *mut void, red: u8, green: u8, blue: u8, alpha: u8) -> i32;
+    func SDL_RenderClear(r: *mut void) -> i32;
+    func SDL_RenderFillRect(r: *mut void, rect: *const Rect) -> i32;
+    func SDL_RenderPresent(r: *mut void);
+    func SDL_PollEvent(event: *mut void) -> i32;
+    func SDL_SetWindowTitle(window: *mut void, title: *const char);
+    func SDL_Delay(ms: u32);
+    func SDL_DestroyRenderer(r: *mut void);
+    func SDL_DestroyWindow(w: *mut void);
+    func SDL_Quit();
+    func SDL_GetError() -> *const char;
+}
+
+const CELL: int = 20;
+const COLS: int = 32;
+const ROWS: int = 24;
+
+// SDL constants
+const SDL_INIT_VIDEO: int = 32;
+const SDL_WINDOWPOS_CENTERED: int = 805240832;
+const SDL_WINDOW_SHOWN: int = 4;
+const SDL_QUIT: int = 256;
+const SDL_KEYDOWN: int = 768;
+const KEY_ESCAPE: int = 41;
+const KEY_RIGHT: int = 79;
+const KEY_LEFT: int = 80;
+const KEY_DOWN: int = 81;
+const KEY_UP: int = 82;
+
+struct Point { x: int; y: int; }
+
+// A small deterministic random generator, so runs can be reproduced.
+struct Rng {
+    state: int;
+    func next(n: int) -> int {
+        this.state = (this.state * 1103515245 + 12345) % 2147483648;
+        return this.state % n;
+    }
+}
+
+struct Game {
+    body: [Point];
+    dir: Point;
+    food: Point;
+    score: int;
+    alive: bool;
+    rng: Rng;
+
+    func occupied(p: Point) -> bool {
+        for s in this.body {
+            if (s.x == p.x && s.y == p.y) { return true; }
+        }
+        return false;
+    }
+
+    func place_food() {
+        var p = Point(this.rng.next(COLS), this.rng.next(ROWS));
+        while (this.occupied(p)) {
+            p = Point(this.rng.next(COLS), this.rng.next(ROWS));
+        }
+        this.food = p;
+    }
+
+    func turn(dx: int, dy: int) {
+        if (dx == -this.dir.x && dy == -this.dir.y) { return; }  // no reversing
+        this.dir = Point(dx, dy);
+    }
+
+    func ahead(d: Point) -> Point {
+        let head = this.body[0];
+        return Point((head.x + d.x + COLS) % COLS, (head.y + d.y + ROWS) % ROWS);
+    }
+
+    func step() {
+        let next = this.ahead(this.dir);
+        let eating = next.x == this.food.x && next.y == this.food.y;
+        // The tail moves away this step unless the snake grows.
+        var body = [next];
+        let keep = eating ? len(this.body) : len(this.body) - 1;
+        for i in 0..keep {
+            body.push(this.body[i]);
+        }
+        for i in 1..len(body) {
+            if (body[i].x == next.x && body[i].y == next.y) {
+                this.alive = false;
+                return;
+            }
+        }
+        this.body = body;
+        if (eating) {
+            this.score += 1;
+            this.place_food();
+        }
+    }
+}
+
+func new_game() -> Game {
+    var g = Game([Point(5, 12), Point(4, 12), Point(3, 12)], Point(1, 0), Point(0, 0), 0, true, Rng(2024));
+    g.place_food();
+    return g;
+}
+
+// Wrap-aware distance on the torus.
+func dist(a: Point, b: Point) -> int {
+    let dx = abs(a.x - b.x);
+    let dy = abs(a.y - b.y);
+    return min(dx, COLS - dx) + min(dy, ROWS - dy);
+}
+
+// Greedy autopilot: the safe direction that gets closest to the food.
+func autopilot(g: Game) -> Point {
+    let dirs = [Point(1, 0), Point(-1, 0), Point(0, 1), Point(0, -1)];
+    var best = g.dir;
+    var bestScore = 1000000;
+    for d in dirs {
+        if (d.x == -g.dir.x && d.y == -g.dir.y) { continue; }
+        let p = g.ahead(d);
+        if (g.occupied(p)) { continue; }
+        let s = dist(p, g.food);
+        if (s < bestScore) {
+            bestScore = s;
+            best = d;
+        }
+    }
+    return best;
+}
+
+func cell(p: Point) -> Rect {
+    return Rect((p.x * CELL + 1) as i32, (p.y * CELL + 1) as i32, (CELL - 2) as i32, (CELL - 2) as i32);
+}
+
+func draw(ren: ptr, g: Game) {
+    SDL_SetRenderDrawColor(ren, 18, 18, 26, 255);
+    SDL_RenderClear(ren);
+    SDL_SetRenderDrawColor(ren, 235, 76, 66, 255);
+    SDL_RenderFillRect(ren, cell(g.food));
+    for (i, p) in enumerate(g.body) {
+        let shade = max(90, 220 - i * 6);
+        SDL_SetRenderDrawColor(ren, 60, shade, 120, 255);
+        SDL_RenderFillRect(ren, cell(p));
+    }
+    SDL_RenderPresent(ren);
+}
+
+let argv = os_args();
+let maxFrames = len(argv) > 0 ? int(argv[0]) : 0;
+let autoplay = maxFrames > 0;
+
+if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+    print "SDL_Init failed: " + SDL_GetError();
+    exit(1);
+}
+let win = SDL_CreateWindow("YEN Snake", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                           COLS * CELL, ROWS * CELL, SDL_WINDOW_SHOWN);
+if (is_null(win)) {
+    print "SDL_CreateWindow failed: " + SDL_GetError();
+    exit(1);
+}
+var ren = SDL_CreateRenderer(win, -1, 0);
+if (is_null(ren)) {
+    ren = SDL_CreateRenderer(win, -1, 1);  // software fallback
+}
+if (is_null(ren)) {
+    print "SDL_CreateRenderer failed: " + SDL_GetError();
+    exit(1);
+}
+
+let event = mem_alloc(64);
+var game = new_game();
+var frame = 0;
+var running = true;
+var shownScore = -1;
+
+while (running && game.alive) {
+    while (SDL_PollEvent(event) != 0) {
+        let kind = mem_get_u32(event, 0) as int;
+        if (kind == SDL_QUIT) { running = false; }
+        if (kind == SDL_KEYDOWN) {
+            let key = mem_get_i32(event, 16) as int;
+            if (key == KEY_ESCAPE) { running = false; }
+            if (key == KEY_RIGHT) { game.turn(1, 0); }
+            if (key == KEY_LEFT) { game.turn(-1, 0); }
+            if (key == KEY_DOWN) { game.turn(0, 1); }
+            if (key == KEY_UP) { game.turn(0, -1); }
+        }
+    }
+    if (autoplay) {
+        let d = autopilot(game);
+        game.turn(d.x, d.y);
+    }
+    if (frame % 4 == 0) {
+        game.step();
+    }
+    draw(ren, game);
+    if (game.score != shownScore) {
+        SDL_SetWindowTitle(win, "YEN Snake - score ${game.score}");
+        shownScore = game.score;
+    }
+    frame += 1;
+    if (autoplay && frame >= maxFrames) { running = false; }
+    if (!autoplay) { SDL_Delay(16); }
+}
+
+print "frames: ${frame}, score: ${game.score}, length: ${len(game.body)}, alive: ${game.alive}";
+mem_free(event);
+SDL_DestroyRenderer(ren);
+SDL_DestroyWindow(win);
+SDL_Quit();

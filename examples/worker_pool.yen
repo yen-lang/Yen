@@ -1,0 +1,107 @@
+// A worker pool: jobs of different kinds (trait objects) are processed by
+// goroutines; results come back on a channel; a collector waits with select
+// and a timeout; shared counters use atomics and a mutex-protected log.
+//
+//   yenc examples/worker_pool.yen -O2 -o worker_pool && ./worker_pool 4
+
+import 'async';
+
+trait Job {
+    func run() -> int;
+    func describe() -> string;
+}
+
+struct CountPrimes { from: int; to: int; }
+struct SumSquares { n: int; }
+struct Fib { n: int; }
+
+impl Job for CountPrimes {
+    func run() -> int {
+        var count = 0;
+        for x in this.from..this.to {
+            if (x < 2) { continue; }
+            var prime = true;
+            var d = 2;
+            while (d * d <= x) {
+                if (x % d == 0) { prime = false; break; }
+                d += 1;
+            }
+            if (prime) { count += 1; }
+        }
+        return count;
+    }
+    func describe() -> string { return "primes in [${this.from}, ${this.to})"; }
+}
+
+impl Job for SumSquares {
+    func run() -> int {
+        var s = 0;
+        for i in 1..=this.n { s += i * i; }
+        return s;
+    }
+    func describe() -> string { return "sum of squares to ${this.n}"; }
+}
+
+impl Job for Fib {
+    func run() -> int {
+        var a = 0;
+        var b = 1;
+        for i in 0..this.n {
+            let t = a + b;
+            a = b;
+            b = t;
+        }
+        return a;
+    }
+    func describe() -> string { return "fib(${this.n})"; }
+}
+
+struct JobResult { id: int; label: string; value: int; }
+struct Report { jobs: int; workers: int; results: [JobResult]; }
+
+func worker(id: int, jobs: Chan<(int, Job)>, results: Chan<JobResult>, done: Atomic, log: [string], lock: Mutex) {
+    var handled = 0;
+    for (jid, job) in jobs {
+        results.send(JobResult(jid, job.describe(), job.run()));
+        done.inc();
+        handled += 1;
+    }
+    lock.lock();
+    defer lock.unlock();
+    log.push("worker ${id} handled ${handled}");
+}
+
+let argv = os_args();
+let workers = len(argv) > 0 ? int(argv[0]) : 4;
+
+var jobs: [Job] = [];
+for k in 0..8 { jobs.push(CountPrimes(k * 25000, (k + 1) * 25000)); }
+for n in [1000, 2000, 3000] { jobs.push(SumSquares(n)); }
+for n in [30, 50, 70, 90] { jobs.push(Fib(n)); }
+
+let queue = chan<(int, Job)>(len(jobs));
+let results = chan<JobResult>(len(jobs));
+let done = atomic(0);
+let lock = mutex();
+var log: [string] = [];
+
+for w in 0..workers { go worker(w, queue, results, done, log, lock); }
+for (i, j) in enumerate(jobs) { queue.send((i, j)); }
+queue.close();
+
+var collected: [JobResult] = [];
+var timedOut = false;
+while (len(collected) < len(jobs) && !timedOut) {
+    select {
+        recv(results) as r => { collected.push(r); }
+        timeout(5000) => { timedOut = true; }
+    }
+}
+wait_all();
+
+let ordered = collected.sort_by(|r| r.id);
+for r in ordered { print str_pad_left(str(r.id), 2, " ") + "  " + str_pad_right(r.label, 28, " ") + str(r.value); }
+print "completed: ${done.get()} of ${len(jobs)} jobs by ${workers} workers (log lines: ${len(log)})";
+let total_primes = ordered.filter(|r| starts_with(r.label, "primes")).map(|r| r.value).reduce(0, |a, b| a + b);
+print "primes below 200000: ${total_primes}";
+if (len(argv) > 1 && argv[1] == "--json") { print json_to_string(Report(len(jobs), workers, ordered)); }

@@ -1,0 +1,38 @@
+// tests/test_scoping.yen - function locals do not leak into callers
+
+func inner() -> int {
+    var x = 100;
+    let label = "inner";
+    return x;
+}
+
+func outer() -> int {
+    var x = 1;
+    let y = inner();
+    return x + y;
+}
+assert_eq(outer(), 101);
+
+// recursion with locals
+func depth(n: int) -> int {
+    let here = n;
+    if (n == 0) { return 0; }
+    let below = depth(n - 1);
+    return here + below;
+}
+assert_eq(depth(4), 10);
+
+// a callee's `let` does not make the caller's variable immutable or defined
+func helper() { let total = 5; }
+var total = 1;
+helper();
+total = total + 1;
+assert_eq(total, 2);
+
+// assigning a global from a function still works
+var counter = 0;
+func bump() { counter = counter + 1; }
+bump();
+bump();
+assert_eq(counter, 2);
+print "scoping ok";

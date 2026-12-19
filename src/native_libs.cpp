@@ -20,6 +20,7 @@
 #include <netdb.h>
 #endif
 #include <mutex>
+#include <cstring>
 #include <condition_variable>
 #include <queue>
 #include <atomic>
@@ -38,6 +39,12 @@
 #endif
 
 namespace YenNative {
+    // Arguments after the script name: `yen script.yen a b` -> os_args() == ["a", "b"].
+    std::vector<std::string>& scriptArgs() {
+        static std::vector<std::string> args;
+        return args;
+    }
+
 
 // Helper: extract double from Value
 static double toDouble(const Value& val) {
@@ -2008,6 +2015,46 @@ namespace NetSocket {
         #endif
     }
 
+    Value send_to_fn(std::vector<Value>& args) {
+        #ifndef _WIN32
+        if (args.size() < 4) throw std::runtime_error("socket_send_to: requires handle, host, port, data.");
+        int fd = toInt(args[0]);
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof addr);
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(toInt(args[2]));
+        std::string host = args[1].holds_alternative<std::string>() ? args[1].get<std::string>() : "127.0.0.1";
+        if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+            struct hostent* he = gethostbyname(host.c_str());
+            if (!he) throw std::runtime_error("socket_send_to: unknown host");
+            memcpy(&addr.sin_addr, he->h_addr_list[0], sizeof addr.sin_addr);
+        }
+        std::string data = args[3].holds_alternative<std::string>() ? args[3].get<std::string>() : "";
+        ssize_t k = ::sendto(fd, data.data(), data.size(), 0, (struct sockaddr*)&addr, sizeof addr);
+        if (k < 0) throw std::runtime_error("socket_send_to: send failed.");
+        return static_cast<int>(k);
+        #else
+        throw std::runtime_error("socket_send_to: not supported on Windows.");
+        #endif
+    }
+    Value recv_from_fn(std::vector<Value>& args) {
+        #ifndef _WIN32
+        if (args.empty()) throw std::runtime_error("socket_recv_from: requires handle.");
+        int fd = toInt(args[0]);
+        int maxlen = args.size() >= 2 ? toInt(args[1]) : 65536;
+        std::vector<char> buffer(maxlen);
+        struct sockaddr_in addr;
+        socklen_t len = sizeof addr;
+        ssize_t k = ::recvfrom(fd, buffer.data(), maxlen, 0, (struct sockaddr*)&addr, &len);
+        if (k < 0) throw std::runtime_error("socket_recv_from: recv failed.");
+        std::vector<Value> out{Value(std::string(buffer.data(), k)),
+                               Value(std::string(inet_ntoa(addr.sin_addr)) + ":" + std::to_string(ntohs(addr.sin_port)))};
+        return out;
+        #else
+        throw std::runtime_error("socket_recv_from: not supported on Windows.");
+        #endif
+    }
+
     Value recv_fn(std::vector<Value>& args) {
         #ifndef _WIN32
         if (args.empty()) throw std::runtime_error("socket_recv: requires handle.");
@@ -2060,6 +2107,8 @@ namespace NetSocket {
         globals["socket_send"] = NativeFunction{send_fn, 2};
         globals["socket_recv"] = NativeFunction{recv_fn, -1};
         globals["socket_close"] = NativeFunction{close_fn, 1};
+        globals["socket_send_to"] = NativeFunction{send_to_fn, 4};
+        globals["socket_recv_from"] = NativeFunction{recv_from_fn, -1};
         globals["socket_set_option"] = NativeFunction{set_option_fn, 3};
     }
 }
@@ -2764,7 +2813,9 @@ namespace OS {
     }
 
     Value args_fn(std::vector<Value>& args) {
-        return std::vector<Value>();
+        std::vector<Value> out;
+        for (auto& a : scriptArgs()) out.push_back(Value(a));
+        return out;
     }
 
     Value exit_fn(std::vector<Value>& args) {
@@ -2989,7 +3040,149 @@ namespace Async {
         return Value();
     }
 
+    bool isChannel(int id) {
+        std::lock_guard<std::mutex> lock(registryMutex);
+        return channels.count(id) > 0;
+    }
+
+    bool recvOrClosed(int id, Value& out) {
+        std::shared_ptr<Channel> ch;
+        {
+            std::lock_guard<std::mutex> lock(registryMutex);
+            auto it = channels.find(id);
+            if (it == channels.end()) return false;
+            ch = it->second;
+        }
+        std::unique_lock<std::mutex> lock(ch->mtx);
+        ch->cv_recv.wait(lock, [&] { return !ch->buffer.empty() || ch->closed; });
+        if (ch->buffer.empty()) return false;
+        out = ch->buffer.front();
+        ch->buffer.pop();
+        ch->cv_send.notify_one();
+        return true;
+    }
+
+    static std::shared_ptr<Channel> findChannel(int id) {
+        std::lock_guard<std::mutex> lock(registryMutex);
+        auto it = channels.find(id);
+        if (it == channels.end()) throw std::runtime_error("select: not a channel.");
+        return it->second;
+    }
+    bool trySend(int id, const Value& v) {
+        auto ch = findChannel(id);
+        std::lock_guard<std::mutex> lock(ch->mtx);
+        if (ch->closed || (ch->capacity > 0 && ch->buffer.size() >= ch->capacity)) return false;
+        ch->buffer.push(v);
+        ch->cv_recv.notify_one();
+        return true;
+    }
+    bool tryRecv(int id, Value& out) {
+        auto ch = findChannel(id);
+        std::lock_guard<std::mutex> lock(ch->mtx);
+        if (ch->buffer.empty()) return false;
+        out = ch->buffer.front();
+        ch->buffer.pop();
+        ch->cv_send.notify_one();
+        return true;
+    }
+    bool isDone(int id) {
+        auto ch = findChannel(id);
+        std::lock_guard<std::mutex> lock(ch->mtx);
+        return ch->closed && ch->buffer.empty();
+    }
+
+    Value callMethod(int id, const std::string& method, std::vector<Value>& args) {
+        std::vector<Value> full{Value(id)};
+        full.insert(full.end(), args.begin(), args.end());
+        if (method == "send") return send_fn(full);
+        if (method == "recv") return recv_fn(full);
+        if (method == "try_recv") return try_recv_fn(full);
+        if (method == "close" || method == "close_chan") return close_fn(full);
+        if (method == "len") {
+            std::shared_ptr<Channel> ch;
+            {
+                std::lock_guard<std::mutex> lock(registryMutex);
+                ch = channels.at(id);
+            }
+            std::lock_guard<std::mutex> lock(ch->mtx);
+            return Value(static_cast<int>(ch->buffer.size()));
+        }
+        throw std::runtime_error("Unknown channel method: " + method);
+    }
+
+    static std::mutex goMutex;
+    static std::condition_variable goCv;
+    static int goRunning = 0;
+    void goroutineStarted() { std::lock_guard<std::mutex> l(goMutex); goRunning++; }
+    void goroutineFinished() {
+        std::lock_guard<std::mutex> l(goMutex);
+        goRunning--;
+        goCv.notify_all();
+    }
+    void waitAll() {
+        std::unique_lock<std::mutex> l(goMutex);
+        goCv.wait(l, [] { return goRunning == 0; });
+    }
+    Value wait_all_fn(std::vector<Value>&) { waitAll(); return Value(); }
+
+    // atomic(n) / mutex(): handles (ints) like channels, from the same id space.
+    static std::unordered_map<int, std::shared_ptr<std::atomic<long long>>> atomics;
+    static std::unordered_map<int, std::shared_ptr<std::mutex>> mutexes;
+
+    Value atomic_fn(std::vector<Value>& args) {
+        int id = nextChannelId++;
+        auto a = std::make_shared<std::atomic<long long>>(args.empty() ? 0 : toInt(args[0]));
+        std::lock_guard<std::mutex> lock(registryMutex);
+        atomics[id] = a;
+        return id;
+    }
+    Value mutex_fn(std::vector<Value>&) {
+        int id = nextChannelId++;
+        std::lock_guard<std::mutex> lock(registryMutex);
+        mutexes[id] = std::make_shared<std::mutex>();
+        return id;
+    }
+
+    bool isSyncHandle(int id) {
+        std::lock_guard<std::mutex> lock(registryMutex);
+        return atomics.count(id) || mutexes.count(id);
+    }
+
+    Value callSyncMethod(int id, const std::string& method, std::vector<Value>& args) {
+        std::shared_ptr<std::atomic<long long>> a;
+        std::shared_ptr<std::mutex> m;
+        {
+            std::lock_guard<std::mutex> lock(registryMutex);
+            if (atomics.count(id)) a = atomics[id];
+            if (mutexes.count(id)) m = mutexes[id];
+        }
+        auto arg = [&](size_t i) { return i < args.size() ? (long long)toInt(args[i]) : 0LL; };
+        if (a) {
+            if (method == "get") return Value(static_cast<int>(a->load()));
+            if (method == "set") { a->store(arg(0)); return Value(); }
+            if (method == "add") return Value(static_cast<int>(a->fetch_add(arg(0)) + arg(0)));
+            if (method == "sub") return Value(static_cast<int>(a->fetch_sub(arg(0)) - arg(0)));
+            if (method == "inc") return Value(static_cast<int>(a->fetch_add(1) + 1));
+            if (method == "dec") return Value(static_cast<int>(a->fetch_sub(1) - 1));
+            if (method == "cas" || method == "compare_and_swap") {
+                long long expected = arg(0);
+                return Value(a->compare_exchange_strong(expected, arg(1)));
+            }
+            throw std::runtime_error("Unknown atomic method: " + method);
+        }
+        if (m) {
+            if (method == "lock") { m->lock(); return Value(); }
+            if (method == "unlock") { m->unlock(); return Value(); }
+            if (method == "try_lock") return Value(m->try_lock());
+            throw std::runtime_error("Unknown mutex method: " + method);
+        }
+        throw std::runtime_error("Unknown handle method: " + method);
+    }
+
     void registerFunctions(std::unordered_map<std::string, Value>& globals) {
+        globals["wait_all"] = NativeFunction{wait_all_fn, 0};
+        globals["atomic"] = NativeFunction{atomic_fn, -1};
+        globals["mutex"] = NativeFunction{mutex_fn, 0};
         globals["chan"] = NativeFunction{chan_fn, -1};
         globals["send"] = NativeFunction{send_fn, 2};
         globals["recv"] = NativeFunction{recv_fn, 1};
@@ -3246,6 +3439,8 @@ namespace Testing {
         std::unordered_map<std::string, Value> result;
         result["passed"] = Value(test_pass_count);
         result["failed"] = Value(test_fail_count);
+        result["pass"] = Value(test_pass_count);   // short names, as used in the docs/tests
+        result["fail"] = Value(test_fail_count);
         result["total"] = Value(test_pass_count + test_fail_count);
         return result;
     }
@@ -3988,6 +4183,18 @@ void registerAllLibraries(std::unordered_map<std::string, Value>& globals) {
     Path::registerFunctions(globals);
     CSV::registerFunctions(globals);
     Event::registerFunctions(globals);
+    // Short math names (sqrt, sin, pow, ...) as in yenc, unless already defined.
+    for (const char* n : {"sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log10",
+                          "pow", "floor", "ceil", "round", "sign", "clamp", "lerp", "gcd", "lcm", "factorial"}) {
+        std::string full = std::string("math_") + n;
+        if (!globals.count(n) && globals.count(full)) globals[n] = globals[full];
+    }
+    // Short string names, as in yenc.
+    for (const char* n : {"upper", "lower", "replace", "starts_with", "ends_with", "char_at", "index_of",
+                          "pad_left", "pad_right", "reverse_str"}) {
+        std::string full = std::string("str_") + n;
+        if (!globals.count(n) && globals.count(full)) globals[n] = globals[full];
+    }
 }
 
 } // namespace YenNative

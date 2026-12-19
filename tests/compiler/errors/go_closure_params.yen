@@ -1,0 +1,2 @@
+import "async";
+go |x| x + 1;

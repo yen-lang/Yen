@@ -4,6 +4,7 @@
 #include "yen/value.h"
 #include "yen/ast.h"
 #include <vector>
+#include <set>
 #include <memory>
 #include "yen/token.h"
 #include <iostream>
@@ -39,6 +40,22 @@ private:
     void synchronize();
 
     std::unique_ptr<Statement> statement();
+    std::unique_ptr<Statement> statementImpl();
+    // Parses a type name: int, i32, u8, f64, string, Point, [int], [[f64]]
+    bool isTypeStart();
+    std::string parseTypeName();
+    std::unique_ptr<Statement> selectStatement();
+    std::set<std::string> moduleAliases;  // from `import "x" as m;`
+public:
+    // `m.name` for a module alias m: `m::name` (yenc keeps modules apart) or
+    // plain `name` (the interpreter loads modules into one namespace).
+    static inline bool qualifyModuleNames = true;
+private:
+    std::vector<std::string> parseTypeParams();  // <T, U> after a declaration name
+    std::map<std::string, std::vector<std::string>> lastTypeBounds;  // bounds read by parseTypeParams
+    bool genericCallAhead();                     // `Name<...>(` at the current `<`
+    void consumeTypeClose();
+    int pendingGreater = 0;  // '>>' closing two generic lists
     std::unique_ptr<Statement> expressionStatement();
     std::unique_ptr<Statement> printStatement();
     std::unique_ptr<Statement> assignStatement();
@@ -68,6 +85,7 @@ private:
     std::unique_ptr<Statement> deferStatement();
     std::unique_ptr<Statement> assertStatement();
     std::unique_ptr<Statement> ifStatement();
+    std::unique_ptr<Statement> ifLetStatement();
     std::unique_ptr<Statement> blockStatement();
     std::unique_ptr<Statement> functionStatement();
     std::unique_ptr<Statement> externBlock();

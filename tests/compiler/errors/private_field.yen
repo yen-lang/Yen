@@ -1,0 +1,6 @@
+class Account {
+    priv let balance = 0;
+    func deposit(n) { this.balance = this.balance + n; }
+}
+let a = Account();
+print a.balance;

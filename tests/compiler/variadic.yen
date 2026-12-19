@@ -1,0 +1,27 @@
+func sum(...nums: int) -> int {
+    var t = 0;
+    for n in nums { t += n; }
+    return t;
+}
+func log(level: string, ...parts: string) {
+    var line = "[" + level + "]";
+    for p in parts { line = line + " " + p; }
+    print line;
+}
+func max_of(first: float, ...rest: float) -> float {
+    var m = first;
+    for r in rest { if (r > m) { m = r; } }
+    return m;
+}
+print sum(1, 2, 3);
+print sum();
+let xs = [10, 20, 30];
+print sum(...xs);
+print sum(1, ...xs, 4);
+log("info", "server", "started", "on", "8080");
+log("warn");
+print max_of(1.5, 9.25, 3.0);
+print max_of(2.0);
+func count(...items) -> int { return len(items); }
+print count("a", "b");
+print count(1, 2, 3);

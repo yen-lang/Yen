@@ -1,0 +1,46 @@
+trait Shape {
+    func area() -> float;
+    func name() -> string;
+}
+
+struct Circle { r: float; }
+struct Square { side: float; }
+struct Label { text: string; w: float; h: float; }
+
+impl Shape for Circle {
+    func area() -> float { return 3.0 * this.r * this.r; }
+    func name() -> string { return "circle"; }
+}
+impl Shape for Square {
+    func area() -> float { return this.side * this.side; }
+    func name() -> string { return "square"; }
+}
+impl Shape for Label {
+    func area() -> float { return this.w * this.h; }
+    func name() -> string { return "label '" + this.text + "'"; }
+}
+
+func total_area(shapes: [Shape]) -> float {
+    var t = 0.0;
+    for s in shapes { t += s.area(); }
+    return t;
+}
+
+let shapes: [Shape] = [Circle(1.0), Square(2.0), Label("hi", 2.0, 0.5)];
+for s in shapes {
+    print s.name() + ": " + str(s.area());
+}
+print total_area(shapes);
+
+var biggest: dyn Shape = Square(1.0);
+for s in shapes {
+    if (s.area() > biggest.area()) { biggest = s; }
+}
+print "biggest: " + biggest.name();
+
+let mixed = [Circle(2.0), Square(3.0)];   // inferred as [dyn Shape]
+print len(mixed);
+print mixed[1];
+var more = mixed;
+more.push(Label("x", 1.0, 1.0));
+print total_area(more);

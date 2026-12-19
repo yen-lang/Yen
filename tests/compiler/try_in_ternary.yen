@@ -1,0 +1,11 @@
+func half(n: int) -> Result<int, string> {
+    if (n % 2 != 0) { return Err("odd: " + str(n)); }
+    return Ok(n / 2);
+}
+func pick(flag: bool, n: int) -> Result<int, string> {
+    let v = flag ? half(n)? : 0;
+    return Ok(v + 1);
+}
+print pick(true, 8);
+print pick(false, 7);
+print pick(true, 7);

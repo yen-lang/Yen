@@ -1,0 +1,93 @@
+func parse_age(s: string) -> int {
+    let n = int(s);
+    if (n < 0) {
+        throw "ValueError: negative age " + str(n);
+    }
+    return n;
+}
+
+func total(xs: [string]) -> int {
+    var t = 0;
+    for x in xs {
+        t += parse_age(x);
+    }
+    return t;
+}
+
+try {
+    throw "Something went wrong";
+} catch (e) {
+    print "Caught: " + e;
+}
+
+try {
+    let z = 0;
+    let x = 10 / z;
+    print "no";
+} catch (e) {
+    print "Division error caught: " + e;
+}
+
+try {
+    try {
+        throw "inner error";
+    } catch (e) {
+        print "Inner: " + e;
+        throw "outer error";
+    }
+} catch (e) {
+    print "Outer: " + e;
+}
+
+print total(["1", "2", "3"]);
+try {
+    print total(["1", "-4", "3"]);
+} catch (ValueError as e) {
+    print "bad: " + e;
+}
+try {
+    print total(["1", "abc"]);
+} catch (e) {
+    print "parse: " + e;
+} finally {
+    print "finally runs";
+}
+
+let xs = [1, 2, 3];
+try {
+    print xs[10];
+} catch (e) {
+    print e;
+}
+let m: {string: int} = {"a": 1};
+try {
+    print m["zz"];
+} catch (e) {
+    print e;
+}
+
+func find_first(xs: [int], target: int) -> int {
+    for i in 0..len(xs) {
+        try {
+            if (xs[i] == target) { return i; }
+        } finally {
+            print "  checked ${i}";
+        }
+    }
+    throw "not found";
+}
+print find_first([5, 6, 7], 6);
+try { find_first([1], 9); } catch (e) { print "err: " + e; }
+
+try {
+    try {
+        throw "IOError: disk";
+    } catch (ValueError as e) {
+        print "wrong";
+    } finally {
+        print "inner finally";
+    }
+} catch (e) {
+    print "rethrown: " + e;
+}
+print "After try/catch";

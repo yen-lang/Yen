@@ -1,0 +1,4 @@
+struct Rect { w: float; h: float;
+    func area() -> float { return this.w * this.h; }
+}
+func double_it(x) { return x * 2; }

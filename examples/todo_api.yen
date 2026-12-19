@@ -1,0 +1,166 @@
+// A small REST API for a to-do list: typed JSON in and out, routing with
+// regular expressions, errors as HTTP statuses.
+//
+//   yenc examples/todo_api.yen -O2 -o todo_api
+//   ./todo_api 8080                 # serve forever on port 8080
+//   ./todo_api --self-test          # start on a free port and exercise every route
+//
+//   curl localhost:8080/todos
+//   curl -X POST localhost:8080/todos -d '{"title": "write docs"}'
+//   curl -X POST localhost:8080/todos/1/done
+//   curl -X DELETE localhost:8080/todos/1
+
+import 'async';
+import 'net.http';
+import 'regex';
+
+struct Todo { id: int; title: string; done: bool; }
+struct NewTodo { title: string; }
+struct ApiError { error: string; }
+
+class Store {
+    let todos: [Todo];
+    let next_id: int;
+
+    func init() { this.next_id = 1; }
+
+    func add(title: string) -> Todo {
+        let t = Todo(this.next_id, title, false);
+        this.next_id += 1;
+        this.todos.push(t);
+        return t;
+    }
+
+    func find(id: int) -> Option<int> {
+        for i in 0..len(this.todos) {
+            if (this.todos[i].id == id) { return Some(i); }
+        }
+        return None;
+    }
+
+    func complete(id: int) -> Option<Todo> {
+        match (this.find(id)) {
+            Some(i) => {
+                this.todos[i].done = true;
+                return Some(this.todos[i]);
+            }
+            None => { return None; }
+        }
+    }
+
+    func remove(id: int) -> bool {
+        match (this.find(id)) {
+            Some(i) => {
+                var kept: [Todo] = [];
+                for t in this.todos { if (t.id != id) { kept.push(t); } }
+                this.todos = kept;
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+}
+
+struct Reply { status: int; body: string; }
+
+func error_reply(status: int, message: string) -> Reply {
+    return Reply(status, json_to_string(ApiError(message)));
+}
+
+func handle(store: Store, method: string, path: string, body: string) -> Reply {
+    if (path == "/todos" && method == "GET") {
+        return Reply(200, json_to_string(store.todos));
+    }
+    if (path == "/todos" && method == "POST") {
+        match (json_parse<NewTodo>(body)) {
+            Ok(input) => {
+                if (len(trim(input.title)) == 0) { return error_reply(400, "title is required"); }
+                return Reply(201, json_to_string(store.add(trim(input.title))));
+            }
+            Err(e) => { return error_reply(400, e); }
+        }
+    }
+    let parts = regex_captures(path, "^/todos/(\\d+)(/done)?$");
+    if (len(parts) == 3) {
+        let id = int(parts[1]);
+        if (parts[2] == "/done" && method == "POST") {
+            match (store.complete(id)) {
+                Some(t) => { return Reply(200, json_to_string(t)); }
+                None => { return error_reply(404, "no todo " + str(id)); }
+            }
+        }
+        if (parts[2] == "" && method == "DELETE") {
+            if (store.remove(id)) { return Reply(204, ""); }
+            return error_reply(404, "no todo " + str(id));
+        }
+        if (parts[2] == "" && method == "GET") {
+            match (store.find(id)) {
+                Some(i) => { return Reply(200, json_to_string(store.todos[i])); }
+                None => { return error_reply(404, "no todo " + str(id)); }
+            }
+        }
+    }
+    return error_reply(404, "no route for " + method + " " + path);
+}
+
+func serve(srv: int, store: Store, limit: int, done: Chan<int>) {
+    var served = 0;
+    while (limit == 0 || served < limit) {
+        let req = http_server_next(srv);
+        let reply = handle(store, req.method, req.path, req.body);
+        http_server_respond(req.client, reply.status, {"Content-Type": "application/json"}, reply.body);
+        served += 1;
+    }
+    done.send(served);
+}
+
+func check(label: string, ok: bool) {
+    print (ok ? "ok   " : "FAIL ") + label;
+    if (!ok) { exit(1); }
+}
+
+func self_test() {
+    let port = 40000 + os_pid() % 20000;
+    let srv = http_server(port);
+    let store = Store();
+    let done = chan<int>(1);
+    go serve(srv, store, 8, done);
+    let base = "http://127.0.0.1:" + str(port);
+
+    let created = http_post(base + "/todos", "{\"title\": \"write docs\"}", "application/json");
+    check("create returns 201", created.status == 201);
+    let todo = json_parse<Todo>(created.body).unwrap();
+    check("created todo has id 1", todo.id == 1 && todo.title == "write docs" && !todo.done);
+
+    http_post(base + "/todos", "{\"title\": \"ship it\"}", "application/json");
+    let all = json_parse<[Todo]>(http_get(base + "/todos").body).unwrap();
+    check("list has two todos", len(all) == 2);
+
+    let finished = http_post(base + "/todos/1/done", "", "application/json");
+    check("complete marks done", json_parse<Todo>(finished.body).unwrap().done);
+
+    let bad = http_post(base + "/todos", "{\"title\": ", "application/json");
+    check("invalid JSON is a 400", bad.status == 400);
+
+    let missing = http_get(base + "/todos/99");
+    check("unknown todo is a 404", missing.status == 404 &&
+          json_parse<ApiError>(missing.body).unwrap().error == "no todo 99");
+
+    check("delete returns 204", http_delete(base + "/todos/2").status == 204);
+    let after = json_parse<[Todo]>(http_get(base + "/todos").body).unwrap();
+    check("one todo left, done", len(after) == 1 && after[0].done);
+
+    print "served " + str(done.recv()) + " requests";
+    http_server_close(srv);
+}
+
+let argv = os_args();
+if (len(argv) > 0 && argv[0] == "--self-test") {
+    self_test();
+} else {
+    let port = len(argv) > 0 ? int(argv[0]) : 8080;
+    let srv = http_server(port);
+    print "todo API on http://localhost:" + str(port);
+    let done = chan<int>(1);
+    serve(srv, Store(), 0, done);
+}

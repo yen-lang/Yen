@@ -352,6 +352,27 @@ void Lexer::identifier() {
 
     auto it = keywords.find(text);
     TokenType type = it != keywords.end() ? it->second : TokenType::Identifier;
+    // `input` is a keyword only as a call, `input(...)`; elsewhere it is a name.
+    if (type == TokenType::Input) {
+        size_t j = current;
+        while (j < source.size() && (source[j] == ' ' || source[j] == '\t')) j++;
+        if (j >= source.size() || source[j] != '(') type = TokenType::Identifier;
+    }
+    // `repeat N { }` is a loop; `repeat = ...` and `repeat(...)` use it as a name.
+    if (type == TokenType::Repeat) {
+        size_t j = current;
+        while (j < source.size() && (source[j] == ' ' || source[j] == '\t')) j++;
+        bool assign = j < source.size() && source[j] == '=' && (j + 1 >= source.size() || source[j + 1] != '=');
+        if (assign || (j < source.size() && source[j] == '(')) type = TokenType::Identifier;
+    }
+    // `data` is a keyword only in `data class`; elsewhere it is a name.
+    if (type == TokenType::Data) {
+        size_t j = current;
+        while (j < source.size() && (source[j] == ' ' || source[j] == '\t')) j++;
+        bool cls = source.compare(j, 5, "class") == 0 &&
+                   (j + 5 >= source.size() || !(std::isalnum((unsigned char)source[j + 5]) || source[j + 5] == '_'));
+        if (!cls) type = TokenType::Identifier;
+    }
     addToken(type);
 }
 
@@ -378,7 +399,9 @@ void Lexer::number() {
 
     while (std::isdigit(peek())) advance();
 
-    if (peek() == '.' && std::isdigit(peekNext())) {
+    // `t.0.1` is two tuple indices, not the float 0.1.
+    bool afterDot = !tokens.empty() && tokens.back().type == TokenType::Dot;
+    if (!afterDot && peek() == '.' && std::isdigit(peekNext())) {
         isFloat = true;
         advance(); // consume '.'
         while (std::isdigit(peek())) advance();
@@ -411,6 +434,32 @@ void Lexer::string(char quote) {
                     char h2 = isAtEnd() ? '0' : advance();
                     std::string hex = {h1, h2};
                     value += static_cast<char>(std::stoi(hex, nullptr, 16));
+                    break;
+                }
+                case 'e': value += '\x1b'; break;  // escape (ANSI colors)
+                case 'u': {
+                    // \uXXXX or \u{X...}: a Unicode code point, written as UTF-8
+                    std::string hex;
+                    if (peek() == '{') {
+                        advance();
+                        while (!isAtEnd() && peek() != '}' && hex.size() < 6) hex += advance();
+                        if (peek() == '}') advance();
+                    } else {
+                        for (int k = 0; k < 4 && !isAtEnd() && std::isxdigit((unsigned char)peek()); ++k) hex += advance();
+                    }
+                    unsigned long cp = hex.empty() ? 0 : std::stoul(hex, nullptr, 16);
+                    if (cp < 0x80) value += static_cast<char>(cp);
+                    else if (cp < 0x800) { value += static_cast<char>(0xC0 | (cp >> 6)); value += static_cast<char>(0x80 | (cp & 0x3F)); }
+                    else if (cp < 0x10000) {
+                        value += static_cast<char>(0xE0 | (cp >> 12));
+                        value += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                        value += static_cast<char>(0x80 | (cp & 0x3F));
+                    } else {
+                        value += static_cast<char>(0xF0 | (cp >> 18));
+                        value += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+                        value += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                        value += static_cast<char>(0x80 | (cp & 0x3F));
+                    }
                     break;
                 }
                 default:

@@ -1,0 +1,161 @@
+// yed: a small line editor in the spirit of `ed`, written in YEN.
+//
+//   yenc examples/line_editor.yen -O2 -o yed && ./yed notes.txt
+//
+// Commands (N, M are 1-based line numbers; `$` is the last line):
+//   p | N p | N,M p     print lines (with numbers)
+//   a TEXT              append a line at the end
+//   N i TEXT            insert before line N
+//   N d | N,M d         delete lines
+//   N c TEXT            change line N
+//   s/RE/TEXT/          replace in every line (regex)
+//   / RE                find lines matching RE
+//   u                   undo the last change
+//   w [FILE]            write (to FILE, or the file being edited)
+//   q                   quit
+//   ?                   this help
+
+import 'regex';
+
+struct Range { from: int; to: int; }
+
+class Buffer {
+    let lines: [string];
+    let history: [[string]];
+    let path: string;
+    let dirty: bool;
+
+    func init(path: string) {
+        this.path = path;
+        if (path != "" && fs_is_file(path)) { this.lines = io_read_lines(path); }
+    }
+
+    func save_undo() {
+        this.history.push(this.lines.take(len(this.lines)));
+        this.dirty = true;
+    }
+
+    func undo() -> bool {
+        if (len(this.history) == 0) { return false; }
+        this.lines = this.history.pop();
+        return true;
+    }
+}
+
+func parse_line_no(text: string, buf: Buffer) -> Result<int, string> {
+    if (text == "$") { return Ok(len(buf.lines)); }
+    if (!regex_match(text, "\\d+")) { return Err("bad line number `" + text + "`"); }
+    let n = int(text);
+    if (n < 1 || n > len(buf.lines)) { return Err("line " + text + " is out of range (1.." + str(len(buf.lines)) + ")"); }
+    return Ok(n);
+}
+
+func parse_range(text: string, buf: Buffer) -> Result<Range, string> {
+    if (text == "") { return Ok(Range(1, len(buf.lines))); }
+    let parts = split(text, ",");
+    let from = parse_line_no(parts[0], buf)?;
+    let to = len(parts) > 1 ? parse_line_no(parts[1], buf)? : from;
+    if (to < from) { return Err("empty range"); }
+    return Ok(Range(from, to));
+}
+
+func show(buf: Buffer, r: Range) {
+    for i in (r.from - 1)..r.to {
+        print str_pad_left(str(i + 1), 4, " ") + "  " + buf.lines[i];
+    }
+}
+
+// Runs one command; returns false to quit.
+func run(cmd: string, buf: Buffer) -> Result<bool, string> {
+    let line = trim(cmd);
+    if (line == "q") { return Ok(false); }
+    if (line == "?") {
+        print "p | N,M p | a TEXT | N i TEXT | N d | N c TEXT | s/RE/TEXT/ | / RE | u | w [FILE] | q";
+        return Ok(true);
+    }
+    if (line == "u") {
+        if (!buf.undo()) { return Err("nothing to undo"); }
+        print "undone (" + str(len(buf.lines)) + " lines)";
+        return Ok(true);
+    }
+    if (starts_with(line, "a ")) {
+        buf.save_undo();
+        buf.lines.push(line[2:]);
+        return Ok(true);
+    }
+    if (starts_with(line, "/ ")) {
+        let re = line[2:];
+        var hits = 0;
+        for (i, l) in enumerate(buf.lines) {
+            if (len(regex_find_all(l, re)) > 0) {
+                print str_pad_left(str(i + 1), 4, " ") + "  " + l;
+                hits += 1;
+            }
+        }
+        print str(hits) + " match(es)";
+        return Ok(true);
+    }
+    if (starts_with(line, "s/")) {
+        let parts = split(line, "/");
+        if (len(parts) < 3) { return Err("usage: s/RE/TEXT/"); }
+        buf.save_undo();
+        var changed = 0;
+        for i in 0..len(buf.lines) {
+            let after = regex_replace(buf.lines[i], parts[1], parts[2]);
+            if (after != buf.lines[i]) { changed += 1; }
+            buf.lines[i] = after;
+        }
+        print str(changed) + " line(s) changed";
+        return Ok(true);
+    }
+    if (line == "w" || starts_with(line, "w ")) {
+        let target = line == "w" ? buf.path : trim(line[2:]);
+        if (target == "") { return Err("no file name"); }
+        io_write_file(target, join(buf.lines, "\n") + (len(buf.lines) > 0 ? "\n" : ""));
+        buf.path = target;
+        buf.dirty = false;
+        print str(len(buf.lines)) + " lines written to " + target;
+        return Ok(true);
+    }
+    // [range] command [text]
+    let m = regex_captures(line, "^([0-9$]+(?:,[0-9$]+)?)?\\s*([pdic])\\s?(.*)$");
+    if (len(m) == 0) { return Err("unknown command `" + line + "` (? for help)"); }
+    let range = parse_range(m[1], buf)?;
+    let op = m[2];
+    if (op == "p") {
+        show(buf, range);
+    } else if (op == "d") {
+        buf.save_undo();
+        var kept: [string] = [];
+        for (i, l) in enumerate(buf.lines) {
+            if (i + 1 < range.from || i + 1 > range.to) { kept.push(l); }
+        }
+        buf.lines = kept;
+    } else if (op == "i") {
+        buf.save_undo();
+        var out: [string] = [];
+        for (i, l) in enumerate(buf.lines) {
+            if (i + 1 == range.from) { out.push(m[3]); }
+            out.push(l);
+        }
+        buf.lines = out;
+    } else {
+        buf.save_undo();
+        buf.lines[range.from - 1] = m[3];
+    }
+    return Ok(true);
+}
+
+let argv = os_args();
+let buf = Buffer(len(argv) > 0 ? argv[0] : "");
+print "yed: " + str(len(buf.lines)) + " lines (? for help)";
+var going = true;
+while (going) {
+    let cmd = input("");
+    if (cmd == "") { break; }  // end of input
+    match (run(cmd, buf)) {
+        Ok(more) => { going = more; }
+        Err(msg) => { print "? " + msg; }
+    }
+}
+if (buf.dirty) { print "warning: unsaved changes"; }

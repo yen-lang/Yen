@@ -1,0 +1,5 @@
+func counter() {
+    var n = 0;
+    let inc = || { n += 1; };
+}
+counter();

@@ -1,0 +1,59 @@
+let square = |x| x * x;
+print square(5);
+print square(1.5);
+let add = |a, b| a + b;
+print add(10, 20);
+
+let nums = [1, 2, 3, 4, 5];
+let doubled = map(nums, |x| x * 2);
+print doubled;
+let evens = filter(nums, |x| x % 2 == 0);
+print evens;
+print reduce(nums, 0, |acc, x| acc + x);
+print nums.map(|n| "n" + str(n));
+
+func apply(f, val) { return f(val); }
+print apply(|x| x + 100, 42);
+
+func double(n: int) -> int { return n * 2; }
+print apply(double, 21);
+print nums.map(double);
+
+// captures (by value)
+let factor = 3;
+let scale = |x| x * factor;
+print scale(7);
+
+func make_adder(n: int) {
+    return |x| x + n;
+}
+let add5 = make_adder(5);
+print add5(10);
+
+// block lambda
+let classify = |n| {
+    if (n < 0) { return "neg"; }
+    if (n == 0) { return "zero"; }
+    return "pos";
+};
+print classify(-3);
+print classify(9);
+
+let words = ["pear", "fig", "banana", "kiwi"];
+print words.sort_by(|w| w.length());
+print words.find(|w| w.starts_with("b"));
+print words.find(|w| w == "nope");
+print words.any(|w| w.length() > 5);
+print words.all(|w| w.length() > 2);
+print words.count(|w| w.contains("i"));
+print [[1, 2], [3], [4, 5]].flat_map(|x| x);
+print take(nums, 2);
+print drop(nums, 3);
+nums.each(|x| { print x * 10; });
+
+struct Item { name: string; price: float; }
+let items = [Item("a", 3.5), Item("b", 1.25), Item("c", 9.0)];
+let cheap = items.filter(|it| it.price < 5.0).map(|it| it.name);
+print cheap;
+let limit = 2.0;
+print items.filter(|it| it.price > limit).length();

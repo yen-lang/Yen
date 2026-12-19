@@ -1,0 +1,51 @@
+var names = [];
+names.push("ana");
+names.push("bia");
+print names;
+
+var scores = {};
+scores["ana"] = 10;
+scores["bia"] = 7;
+print scores;
+
+func evens(n: int) {
+    var out = [];
+    for i in 0..n {
+        if (i % 2 == 0) {
+            out.push(i);
+        }
+    }
+    return out;
+}
+print evens(9);
+
+func longest(words: [string]) {
+    var best = None;
+    for w in words {
+        if (best == None || len(w) > len(best.unwrap())) {
+            best = Some(w);
+        }
+    }
+    return best;
+}
+print longest(["a", "abc", "ab"]);
+
+func group(words: [string]) {
+    var groups = {};
+    for w in words {
+        let k = str(len(w));
+        if (!groups.has(k)) {
+            groups[k] = [];
+        }
+        var g = groups[k];
+        g.push(w);
+        groups[k] = g;
+    }
+    return groups;
+}
+print group(["a", "bb", "c"]);
+func boom() { print "boom"; return true; }
+print true || boom();
+print false && boom();
+let x: Option<int> = None;
+print x == None || x.unwrap() > 1;

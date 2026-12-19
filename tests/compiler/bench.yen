@@ -1,0 +1,28 @@
+func fib(n: int) -> int {
+    if (n < 2) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+func sieve(limit: int) -> int {
+    var flags: [bool] = [];
+    for i in 0..=limit { flags.push(true); }
+    var count = 0;
+    for i in 2..=limit {
+        if (flags[i]) {
+            count += 1;
+            var j = i * i;
+            while (j <= limit) { flags[j] = false; j += i; }
+        }
+    }
+    return count;
+}
+
+func sum_floats(n: int) -> float {
+    var acc = 0.0;
+    for i in 0..n { acc += (i as float) * 0.5; }
+    return acc;
+}
+
+print fib(32);
+print sieve(5000000);
+print sum_floats(50000000);

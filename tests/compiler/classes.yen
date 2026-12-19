@@ -1,0 +1,96 @@
+class Animal {
+    let name;
+    let sound;
+    func init(name) {
+        this.name = name;
+        this.sound = "...";
+    }
+    func speak() {
+        return this.name + " says " + this.sound;
+    }
+    func kind() { return "animal"; }
+}
+
+class Dog extends Animal {
+    func init(name) {
+        super.init(name);
+        this.sound = "Woof!";
+    }
+    func fetch() { return this.name + " fetches the ball!"; }
+    func kind() { return "dog"; }
+}
+
+class Cat extends Animal {
+    let lives = 9;
+    func init(name) {
+        super.init(name);
+        this.sound = "Meow";
+    }
+    func kind() { return "cat with " + str(this.lives) + " lives"; }
+}
+
+let dog = Dog("Rex");
+print dog.speak();
+print dog.fetch();
+let pets = [Dog("Bolt"), Cat("Tom"), Animal("Generic")];
+for p in pets {
+    print p.kind() + ": " + p.speak();
+}
+print pets[1] is Cat;
+print pets[0] is Cat;
+print dog is Animal;
+
+class Counter {
+    let count = 0;
+    func inc() { this.count = this.count + 1; return this; }
+}
+let c = Counter();
+c.inc().inc().inc();
+print c.count;
+let alias = c;
+alias.inc();
+print c.count;
+
+class MathUtils {
+    static let PI = 3.14159;
+    static func square(x) { return x * x; }
+}
+print MathUtils.PI;
+print MathUtils.square(7);
+
+class Vec {
+    let x;
+    let y;
+    func init(x, y) { this.x = x; this.y = y; }
+    func __add(o) { return Vec(this.x + o.x, this.y + o.y); }
+    func __eq(o) { return this.x == o.x && this.y == o.y; }
+    func toString() { return "Vec(" + str(this.x) + ", " + str(this.y) + ")"; }
+}
+let v = Vec(1, 2) + Vec(3, 4);
+print v;
+print v == Vec(4, 6);
+
+class Temp {
+    let celsius;
+    func init(c) { this.celsius = c; }
+    get fahrenheit() { return this.celsius * 9.0 / 5.0 + 32.0; }
+    set fahrenheit(f) { this.celsius = (f - 32.0) * 5.0 / 9.0; }
+}
+var t = Temp(100.0);
+print t.fahrenheit;
+t.fahrenheit = 32.0;
+print t.celsius;
+
+data class Point { let x; let y; }
+let p1 = Point(1, 2);
+print p1;
+print p1 == Point(1, 2);
+let p2 = p1.clone();
+print p2;
+
+class Builder {
+    let parts: [string];
+    func add(p) { this.parts = this.parts + [p]; return this; }
+    func build() { return this.parts.join(", "); }
+}
+print Builder().add("a").add("b").build();

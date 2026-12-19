@@ -2,35 +2,10 @@
 #define LLVM_CODEGEN_H
 
 #pragma once
-#include <string>
+#include <iostream>
 #include <memory>
+#include <string>
 #include <vector>
-#include <unordered_map>
-
-#ifdef HAVE_LLVM
-#include <llvm/IR/LLVMContext.h>
-#include <llvm/IR/IRBuilder.h>
-#include <llvm/IR/Module.h>
-#include <llvm/IR/Value.h>
-#include <llvm/IR/Function.h>
-#include <llvm/IR/Type.h>
-#include <llvm/IR/Verifier.h>
-#include <llvm/IR/LegacyPassManager.h>
-#include <llvm/IR/DIBuilder.h>
-#include <llvm/IR/DebugInfo.h>
-#include <llvm/TargetParser/Host.h>
-#include <llvm/Support/TargetSelect.h>
-#include <llvm/Support/FileSystem.h>
-#include <llvm/Support/raw_ostream.h>
-#include <llvm/Target/TargetMachine.h>
-#include <llvm/Target/TargetOptions.h>
-#include <llvm/MC/TargetRegistry.h>
-#include <llvm/Passes/PassBuilder.h>
-#include <llvm/Transforms/InstCombine/InstCombine.h>
-#include <llvm/Transforms/Scalar.h>
-#include <llvm/Transforms/Scalar/GVN.h>
-#include <llvm/Transforms/Utils.h>
-#endif
 
 #include "yen/ast.h"
 #include "yen/type_checker.h"
@@ -39,96 +14,61 @@ namespace yen {
 
 #ifdef HAVE_LLVM
 
+class CodeGenImpl;
+
 // ============================================================================
 // LLVM CODE GENERATOR
+//
+// Compiles a YEN program to native code. The generator is statically typed:
+//   * every value has a concrete machine type (i8..i64, u8..u64, f32/f64,
+//     bool, string, struct, [T]);
+//   * types of `let`/`var` and of function results are inferred, so the
+//     source keeps the simple, annotation-free syntax;
+//   * functions without parameter annotations are generic: each distinct set
+//     of argument types produces its own specialized native function, like a
+//     C++ template, so `add(1, 2)` and `add(1.5, 2.5)` both run at full speed;
+//   * structs are value types laid out like C structs; arrays are growable,
+//     bounds-checked buffers; misuse (out-of-bounds index, division by zero,
+//     failed assert) panics with the source line, like Rust.
 // ============================================================================
-
 class LLVMCodeGen {
-private:
-    std::unique_ptr<llvm::LLVMContext> context;
-    std::unique_ptr<llvm::IRBuilder<>> builder;
-    std::unique_ptr<llvm::Module> module;
-
-    // Symbol table: variable name -> LLVM value
-    std::unordered_map<std::string, llvm::Value*> namedValues;
-
-    // Type checker for type information
-    TypeChecker* typeChecker;
-
-    // Current function being compiled
-    llvm::Function* currentFunction;
-
-    // Debug information
-    std::unique_ptr<llvm::DIBuilder> debugBuilder;
-    llvm::DICompileUnit* debugCompileUnit;
-    llvm::DIFile* debugFile;
-    llvm::DIScope* debugScope;
-    std::string sourceFilename;
-    bool enableDebugInfo;
-
 public:
     LLVMCodeGen(const std::string& moduleName, TypeChecker* tc);
     ~LLVMCodeGen();
 
-    // Main code generation entry point
+    // Main code generation entry point. Returns false on any compile error
+    // (already printed to stderr).
     bool generate(const std::vector<std::unique_ptr<Statement>>& statements);
 
-    // Statement code generation
-    void codegen(const Statement* stmt);
-    void codegenLetStmt(const LetStmt* stmt);
-    void codegenAssignStmt(const AssignStmt* stmt);
-    void codegenFunctionStmt(const FunctionStmt* stmt);
-    void codegenReturnStmt(const ReturnStmt* stmt);
-    void codegenIfStmt(const IfStmt* stmt);
-    void codegenWhileStmt(const WhileStmt* stmt);
-    void codegenForStmt(const ForStmt* stmt);
-    void codegenBlockStmt(const BlockStmt* stmt);
-    void codegenPrintStmt(const PrintStmt* stmt);
-    void codegenExprStmt(const ExpressionStmt* stmt);
-    void codegenExternBlock(const ExternBlock* stmt);
-
-    // Expression code generation
-    llvm::Value* codegen(const Expression* expr);
-    llvm::Value* codegenNumberExpr(const NumberExpr* expr);
-    llvm::Value* codegenLiteralExpr(const LiteralExpr* expr);
-    llvm::Value* codegenVariableExpr(const VariableExpr* expr);
-    llvm::Value* codegenBinaryExpr(const BinaryExpr* expr);
-    llvm::Value* codegenUnaryExpr(const UnaryExpr* expr);
-    llvm::Value* codegenCallExpr(const CallExpr* expr);
-    llvm::Value* codegenListExpr(const ListExpr* expr);
-    llvm::Value* codegenIndexExpr(const IndexExpr* expr);
-    llvm::Value* codegenBoolExpr(const BoolExpr* expr);
-
-    // Type conversion: YEN type -> LLVM type
-    llvm::Type* getLLVMType(const TypePtr& yenType);
-
     // Output generation
-    void emitLLVMIR(const std::string& filename);
-    void emitObjectFile(const std::string& filename);
-    void emitExecutable(const std::string& filename);
+    bool emitLLVMIR(const std::string& filename);
+    bool emitObjectFile(const std::string& filename);
+    bool emitExecutable(const std::string& filename);
 
-    // Optimization
-    void optimize(int level = 2); // 0 = none, 1 = basic, 2 = default, 3 = aggressive
+    // Optimization: 0 = none, 1 = basic, 2 = default, 3 = aggressive
+    void optimize(int level = 2);
 
     // Utility
     void printModule();
     bool verifyModule();
 
-    // Debug information
+    // Source file: used for diagnostics, debug info and resolving imports.
     void setSourceFile(const std::string& filename);
     void setDebugInfo(bool enable);
-    void finalizeDebugInfo();
+
+    // Extra flags passed to the linker (e.g. -lcurl) and target CPU tuning.
+    void addLinkFlag(const std::string& flag);
+    // A package dependency: `import "name";` loads `entryFile`.
+    void addPackage(const std::string& name, const std::string& entryFile);
+    // Editor support: the inferred type of each declaration (line, name, type).
+    struct TypeNote { int line; std::string name; std::string type; };
+    const std::vector<TypeNote>& typeNotes() const;
+    void setNativeCPU(bool enable);
+    // Panic on integer overflow and oversized shifts (default at -O0).
+    void setOverflowChecks(bool enable);
 
 private:
-    // Helper functions
-    llvm::Function* createPrintfFunction();
-    llvm::Function* createMallocFunction();
-    llvm::Function* createFreeFunction();
-    llvm::Type* getLLVMTypeFromString(const std::string& typeStr);
-
-    // Error handling
-    void reportError(const std::string& message);
-    std::vector<std::string> errors;
+    std::unique_ptr<CodeGenImpl> impl;
 };
 
 #else // !HAVE_LLVM
@@ -136,45 +76,28 @@ private:
 // Stub implementation when LLVM is not available
 class LLVMCodeGen {
 public:
-    LLVMCodeGen(const std::string& moduleName, TypeChecker* tc) {
-        (void)moduleName;
-        (void)tc;
-    }
+    LLVMCodeGen(const std::string&, TypeChecker*) {}
 
-    bool generate(const std::vector<std::unique_ptr<Statement>>& statements) {
-        (void)statements;
+    bool generate(const std::vector<std::unique_ptr<Statement>>&) {
         std::cerr << "Error: YEN was not compiled with LLVM support.\n";
         std::cerr << "Please install LLVM and rebuild to use the compiler.\n";
-        std::cerr << "See LLVM_SETUP.md for installation instructions.\n";
+        std::cerr << "See docs/LLVM_SETUP.md for installation instructions.\n";
         return false;
     }
-
-    void emitLLVMIR(const std::string& filename) {
-        (void)filename;
-        std::cerr << "Error: LLVM support not available.\n";
-    }
-
-    void emitObjectFile(const std::string& filename) {
-        (void)filename;
-        std::cerr << "Error: LLVM support not available.\n";
-    }
-
-    void emitExecutable(const std::string& filename) {
-        (void)filename;
-        std::cerr << "Error: LLVM support not available.\n";
-    }
-
-    void optimize(int level = 2) {
-        (void)level;
-    }
-
-    void printModule() {
-        std::cerr << "Error: LLVM support not available.\n";
-    }
-
-    bool verifyModule() {
-        return false;
-    }
+    bool emitLLVMIR(const std::string&) { return false; }
+    bool emitObjectFile(const std::string&) { return false; }
+    bool emitExecutable(const std::string&) { return false; }
+    void optimize(int = 2) {}
+    void printModule() {}
+    bool verifyModule() { return false; }
+    void setSourceFile(const std::string&) {}
+    void setDebugInfo(bool) {}
+    void addLinkFlag(const std::string&) {}
+    void addPackage(const std::string&, const std::string&) {}
+    struct TypeNote { int line; std::string name; std::string type; };
+    const std::vector<TypeNote>& typeNotes() const { static std::vector<TypeNote> none; return none; }
+    void setNativeCPU(bool) {}
+    void setOverflowChecks(bool) {}
 };
 
 #endif // HAVE_LLVM

@@ -1,0 +1,12 @@
+// yenc-flags: -O0
+// Overflow checks are on at -O0; wrapping and checked arithmetic are explicit.
+let x: u8 = 250;
+print x.checked_add(5);
+print x.checked_add(6);
+print x.wrapping_add(10);
+let y: i32 = 2147483647;
+print y.wrapping_add(1);
+print y.checked_mul(2);
+print (300 as u8);
+let s = 3;
+print 1 << s;

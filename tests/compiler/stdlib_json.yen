@@ -1,0 +1,55 @@
+enum Role { Admin, User }
+
+struct Address { city: string; zip: string; }
+
+struct Person {
+    name: string;
+    age: int;
+    score: float;
+    active: bool;
+    tags: [string];
+    address: Address;
+    nickname: Option<string>;
+    role: Role;
+}
+
+let p = Person("Ana \"A\"", 31, 9.5, true, ["dev", "go"], Address("Recife", "50000"), None, Role.Admin);
+let text = json_to_string(p);
+print text;
+
+let back = json_parse<Person>(text);
+match (back) {
+    Ok(q) => { print q.name + " " + str(q.age) + " " + q.address.city + " " + str(q.tags) + " " + str(q.role); }
+    Err(e) => { print "error: " + e; }
+}
+
+let r: Result<{string: [int]}, string> = json_parse("{\"a\": [1, 2], \"b\": []}");
+print r;
+print json_parse<[int]>("[1, 2, oops]");
+print json_parse<(int, string)>("[7, \"seven\"]");
+print json_parse<Person>("{\"name\": \"Bia\", \"extra\": {\"x\": [1, {\"y\": null}]}, \"nickname\": \"bb\"}");
+print json_to_string({"k": [1.5, 2.0]});
+print json_to_string((1, "x", [true]));
+
+let dir = "yen_stdlib_test_dir";
+fs_create_dir(dir);
+io_write_file(path_join(dir, "a.txt"), "line1\nline2\n");
+io_write_file(path_join(dir, "b.json"), text);
+print fs_list_dir(dir);
+print io_read_lines(path_join(dir, "a.txt"));
+print fs_file_size(path_join(dir, "a.txt"));
+print fs_exists(path_join(dir, "a.txt"));
+print path_basename("/x/y/file.tar.gz") + " " + path_dirname("/x/y/f.txt") + " " + path_extension("f.txt") + " " + path_stem("/a/f.txt");
+print str_pad_left("7", 3, "0") + " " + str_pad_right("ab", 5, ".") + " " + str_reverse("abc");
+print str_count("banana", "an");
+print str_is_numeric("12.5");
+print os_exec("echo hi");
+print os_exec_status("exit 3");
+print env_get("NO_SUCH_VAR_X") == "";
+env_set("YEN_TEST_VAR", "ok");
+print env_get("YEN_TEST_VAR");
+print time_timestamp() > 1000;
+fs_remove(path_join(dir, "a.txt"));
+fs_remove(path_join(dir, "b.json"));
+fs_remove(dir);
+print fs_exists(dir);

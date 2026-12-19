@@ -1,0 +1,4 @@
+func g() -> int {
+    let x: Option<int> = None;
+    return x?;
+}

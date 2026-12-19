@@ -1,0 +1,130 @@
+// Generic functions (specialized per argument types)
+func add(a, b) { return a + b; }
+print add(1, 2);
+print add(1.5, 2.25);
+print add("yen", "!");
+
+// Sized integers
+let small: u8 = 250;
+let big: i64 = 9000000000;
+print small;
+print big * 2;
+let mask = 0xFF & 0x0F;
+print mask;
+print 7 / 2;
+print 7 % 3;
+print 2 ** 10;
+
+// Strings & interpolation
+let name = "Yen";
+let ver = 2;
+print "Hello ${name} v${ver}!";
+print name.upper() + " " + name.lower() + " " + str(name.length());
+print "a,b,c".split(",");
+print "  pad  ".trim() + "|";
+print name[0];
+print "hello world"[0:5];
+
+// Arrays
+var nums = [5, 3, 8, 1];
+nums.push(10);
+print nums;
+print len(nums);
+nums.sort();
+print nums;
+var total = 0;
+for n in nums { total += n; }
+print total;
+print 8 in nums;
+let words: [string] = [];
+words.push("x");
+words.push("y");
+print words.join("-");
+nums[0] = 42;
+print nums[0];
+
+// Loops
+for i in 0..=3 { print i * i; }
+var k = 0;
+while (k < 3) { k++; }
+print k;
+loop { k = k + 1; if (k > 5) { break; } }
+print k;
+for i in range(0, 10, 3) { print i; }
+repeat 2 as r { print "rep ${r}"; }
+
+// Match
+func grade(score) {
+    var g = "";
+    match (score) {
+        0..60 => g = "F";
+        60..80 => g = "C";
+        80..=100 => g = "A";
+        _ => g = "?";
+    }
+    return g;
+}
+print grade(55);
+print grade(85);
+match (name) {
+    "Rust" => print "rust";
+    n when n.length() == 3 => print "three letters: ${n}";
+    _ => print "other";
+}
+
+// Ternary, logic
+let x = 10;
+print x > 5 ? "big" : "small";
+print x > 5 && x < 20;
+print 1 < x < 20;
+
+// Recursion
+func fact(n: int) -> int {
+    if (n <= 1) { return 1; }
+    return n * fact(n - 1);
+}
+print fact(20);
+
+// Enum
+enum Color { Red, Green, Blue }
+let c = Color.Green;
+print c;
+print c == Color.Green;
+
+// Structs with init & static methods
+struct Counter {
+    count: int;
+    step: int;
+    func init(step: int) { this.count = 0; this.step = step; }
+    func tick() { this.count += this.step; }
+}
+let ctr = Counter(5);
+ctr.tick();
+ctr.tick();
+print ctr.count;
+
+struct Point { x: f64; y: f64; }
+impl Point {
+    func origin() -> Point { return Point(0.0, 0.0); }
+    func dist(o: Point) -> f64 { return sqrt((this.x - o.x) ** 2.0 + (this.y - o.y) ** 2.0); }
+}
+let p = Point(x: 3.0, y: 4.0);
+print p.dist(Point.origin());
+var pts: [Point] = [];
+pts.push(Point(1.0, 2.0));
+pts.push(p);
+pts[0].x = 9.5;
+print pts;
+
+// Defer
+func work() {
+    defer print "cleanup";
+    print "working";
+}
+work();
+
+// Casts
+print 3.99 as int;
+print 65 as f64;
+print ("123" as int) + 1;
+print (300 as u8);

@@ -5,40 +5,28 @@ YEN compiler (`yenc`) requires LLVM for AOT (Ahead-of-Time) compilation to nativ
 
 ## Installation
 
-### macOS (non-root user)
+`yenc` is built against **LLVM 17**. CMake looks in `/usr/local/llvm-17`,
+`/opt/homebrew/opt/llvm@17`, `/usr/local/opt/llvm@17` and `/usr/lib/llvm-17`;
+anything else is passed with `-DLLVM_DIR=<prefix>/lib/cmake/llvm`.
+
+### macOS
+
 ```bash
-brew install llvm
+brew install llvm@17 sdl2       # sdl2 only for the game examples
+cmake -S . -B build -DLLVM_DIR="$(brew --prefix llvm@17)/lib/cmake/llvm"
 ```
 
-If running as root (not recommended), you'll need to:
-1. Create a non-root user account
-2. Install Homebrew under that account
-3. Install LLVM: `brew install llvm`
+### Ubuntu / Debian
 
-Or download pre-built binaries from https://releases.llvm.org/
-
-### macOS (manual setup)
 ```bash
-# Download LLVM 17.x from https://github.com/llvm/llvm-project/releases
-# Extract and set environment variables:
-export LLVM_DIR=/path/to/llvm/lib/cmake/llvm
-export PATH=/path/to/llvm/bin:$PATH
+sudo apt-get install cmake llvm-17-dev clang-17 libcurl4-openssl-dev zlib1g-dev libzstd-dev libsdl2-dev
+cmake -S . -B build -DLLVM_DIR=/usr/lib/llvm-17/lib/cmake/llvm
 ```
 
-### Linux
-```bash
-# Ubuntu/Debian
-sudo apt-get install llvm-17 llvm-17-dev
+### Other systems
 
-# Fedora
-sudo dnf install llvm llvm-devel
-
-# Arch
-sudo pacman -S llvm
-```
-
-### Windows
-Download pre-built binaries from https://releases.llvm.org/download.html
+Download LLVM 17 from https://github.com/llvm/llvm-project/releases and
+pass its `lib/cmake/llvm` directory as `LLVM_DIR`. Windows is not supported yet.
 
 ## Verification
 ```bash
@@ -49,12 +37,12 @@ llvm-config --version
 ## Build Configuration
 Once LLVM is installed, CMake will automatically detect it and enable the compiler build.
 
-## Current Status
-- **Interpreter (`yen`)**: Works without LLVM (tree-walk interpreter)
-- **Compiler (`yenc`)**: Requires LLVM installation
-- **Type System**: Being implemented, works independently of LLVM
+## Status
+- **Interpreter (`yen`)**: works without LLVM
+- **Compiler (`yenc`)**: needs LLVM 17 at build time; the programs it produces
+  need only the C library (plus libcurl or SDL2 when they use them)
 
-## Next Steps After LLVM Installation
-1. Rebuild project: `cd build && cmake .. && make`
-2. Verify `yenc` executable is created
-3. Test compilation: `./yenc test.yen -o test`
+## After installing
+1. `cmake --build build -j`
+2. `./build/yenc tests/compiler/features.yen --run`
+3. `bash tests/run_compiler_tests.sh`

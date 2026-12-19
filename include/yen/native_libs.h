@@ -116,8 +116,24 @@ namespace OS {
     void registerFunctions(std::unordered_map<std::string, Value>& globals);
 }
 
+std::vector<std::string>& scriptArgs();  // set by the interpreter's main
+
 namespace Async {
     void registerFunctions(std::unordered_map<std::string, Value>& globals);
+    bool isChannel(int id);
+    // Blocking receive: false once the channel is closed and drained.
+    bool recvOrClosed(int id, Value& out);
+    // Channel methods (`ch.send(v)`, `ch.recv()`, ...) on a channel id.
+    Value callMethod(int id, const std::string& method, std::vector<Value>& args);
+    void goroutineStarted();
+    void goroutineFinished();
+    void waitAll();
+    // select support: non-blocking operations on a channel id.
+    bool trySend(int id, const Value& v);
+    bool tryRecv(int id, Value& out);
+    bool isDone(int id);  // closed and drained
+    bool isSyncHandle(int id);  // atomic(n) / mutex() handles
+    Value callSyncMethod(int id, const std::string& method, std::vector<Value>& args);
 }
 
 namespace DateTime {

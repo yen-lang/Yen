@@ -1,0 +1,1 @@
+panic at line 3: send on a closed channel
