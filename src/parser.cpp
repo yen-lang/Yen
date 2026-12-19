@@ -242,6 +242,18 @@ std::string Parser::parseTypeName() {
 }
 
 std::unique_ptr<Statement> Parser::statementImpl() {
+    // A named loop: `outer: for ...` (break outer; / continue outer;)
+    if (check(TokenType::Identifier) && checkNext(TokenType::Colon) && current + 2 < tokens.size()) {
+        TokenType k = tokens[current + 2].type;
+        if (k == TokenType::For || k == TokenType::While || k == TokenType::Loop || k == TokenType::Do ||
+            k == TokenType::Repeat) {
+            std::string label = advance().lexeme;
+            advance();  // ':'
+            auto loop = statementImpl();
+            if (loop) loop->label = label;
+            return loop;
+        }
+    }
     // `select { ... }` (contextual keyword: `select` stays usable as a name)
     if (check(TokenType::Identifier) && peek().lexeme == "select" && checkNext(TokenType::LBrace)) {
         advance();
@@ -271,12 +283,16 @@ std::unique_ptr<Statement> Parser::statementImpl() {
         return std::make_unique<GoStmt>(std::move(expr));
     }
     if (match(TokenType::Break)) {
+        auto st = std::make_unique<BreakStmt>();
+        if (match(TokenType::Identifier)) st->target = previous().lexeme;
         consume(TokenType::Semicolon, "Expected ';' after 'break'.");
-        return std::make_unique<BreakStmt>();
+        return st;
     }
     if (match(TokenType::Continue)) {
+        auto st = std::make_unique<ContinueStmt>();
+        if (match(TokenType::Identifier)) st->target = previous().lexeme;
         consume(TokenType::Semicolon, "Expected ';' after 'continue'.");
-        return std::make_unique<ContinueStmt>();
+        return st;
     }
     if (match(TokenType::Enum)) return enumStatement();
     if (match(TokenType::Match)) return matchStatement();
@@ -597,7 +613,25 @@ std::unique_ptr<Statement> Parser::constStatement() {
 // Control flow statements
 // ============================================================================
 
+// if let PATTERN = EXPR { ... } else { ... }
+//   is   match (EXPR) { PATTERN => { ... }  _ => { ... } }
+std::unique_ptr<Statement> Parser::ifLetStatement() {
+    auto pat = pattern();
+    consume(TokenType::Assign, "Expected '=' after the pattern in `if let`.");
+    auto value = expression();
+    consume(TokenType::LBrace, "Expected '{' after `if let PATTERN = value`.");
+    auto thenBranch = blockStatement();
+    std::unique_ptr<Statement> elseBranch;
+    if (match(TokenType::Else)) elseBranch = statement();
+    else elseBranch = std::make_unique<BlockStmt>(std::vector<std::unique_ptr<Statement>>{});
+    std::vector<MatchArm> arms;
+    arms.emplace_back(std::move(pat), std::move(thenBranch));
+    arms.emplace_back(std::make_unique<WildcardPattern>(), std::move(elseBranch));
+    return std::make_unique<MatchStmt>(std::move(value), std::move(arms));
+}
+
 std::unique_ptr<Statement> Parser::ifStatement() {
+    if (match(TokenType::Let)) return ifLetStatement();
     consume(TokenType::LParen, "Expected '(' after 'if'.");
     auto condition = expression();
     consume(TokenType::RParen, "Expected ')' after if condition.");
@@ -652,6 +686,20 @@ std::unique_ptr<Statement> Parser::forDestructureStatement() {
 }
 
 std::unique_ptr<Statement> Parser::whileStatement() {
+    // while let PATTERN = EXPR { ... }  is  loop { match (EXPR) { PATTERN => { ... }  _ => break; } }
+    if (match(TokenType::Let)) {
+        auto pat = pattern();
+        consume(TokenType::Assign, "Expected '=' after the pattern in `while let`.");
+        auto value = expression();
+        consume(TokenType::LBrace, "Expected '{' after `while let PATTERN = value`.");
+        auto body = blockStatement();
+        std::vector<MatchArm> arms;
+        arms.emplace_back(std::move(pat), std::move(body));
+        arms.emplace_back(std::make_unique<WildcardPattern>(), std::make_unique<BreakStmt>());
+        std::vector<std::unique_ptr<Statement>> loopBody;
+        loopBody.push_back(std::make_unique<MatchStmt>(std::move(value), std::move(arms)));
+        return std::make_unique<LoopStmt>(std::make_unique<BlockStmt>(std::move(loopBody)));
+    }
     consume(TokenType::LParen, "Expected '(' after 'while'.");
     auto condition = expression();
     consume(TokenType::RParen, "Expected ')' after while condition.");

@@ -85,6 +85,7 @@ private:
     std::unique_ptr<Statement> deferStatement();
     std::unique_ptr<Statement> assertStatement();
     std::unique_ptr<Statement> ifStatement();
+    std::unique_ptr<Statement> ifLetStatement();
     std::unique_ptr<Statement> blockStatement();
     std::unique_ptr<Statement> functionStatement();
     std::unique_ptr<Statement> externBlock();

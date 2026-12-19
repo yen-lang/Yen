@@ -50,7 +50,16 @@ void Interpreter::executeFunctionBody(const Statement* body) {
             }
         }
     } pop{*this};
-    execute(body);
+    // break/continue never cross a function boundary
+    try {
+        execute(body);
+    } catch (const BreakSignal& s) {
+        throw std::runtime_error(s.label.empty() ? "`break` outside of a loop"
+                                                 : "no enclosing loop is named `" + s.label + "`");
+    } catch (const ContinueSignal& s) {
+        throw std::runtime_error(s.label.empty() ? "`continue` outside of a loop"
+                                                 : "no enclosing loop is named `" + s.label + "`");
+    }
 }
 
 Value Interpreter::makeVariant(const std::string& tag, const Value& payload) {
@@ -1264,6 +1273,13 @@ Value Interpreter::evalExpr(const Expression* expr) {
                     for (auto& a : primArgs) list.push_back(a);
                     writeBack();
                     return Value(list);
+                }
+                if (method == "try_pop") {  // Some(last) / None, never fails
+                    if (list.empty()) return Value();
+                    Value last = list.back();
+                    list.pop_back();
+                    writeBack();
+                    return makeVariant("Some", last);
                 }
                 if (method == "pop") {
                     if (list.empty()) throw std::runtime_error("pop() on empty list.");
@@ -3186,9 +3202,11 @@ void Interpreter::execute(const Statement* stmt) {
 
             try {
                 execute(whileStmt->body.get());
-            } catch (const BreakSignal&) {
+            } catch (const BreakSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 break;
-            } catch (const ContinueSignal&) {
+            } catch (const ContinueSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 continue;
             }
         }
@@ -3198,9 +3216,11 @@ void Interpreter::execute(const Statement* stmt) {
         while (true) {
             try {
                 execute(loopStmt->body.get());
-            } catch (const BreakSignal&) {
+            } catch (const BreakSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 break;
-            } catch (const ContinueSignal&) {
+            } catch (const ContinueSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 continue;
             }
         }
@@ -3217,9 +3237,11 @@ void Interpreter::execute(const Statement* stmt) {
                 declareLocal(forStmt->var) = item;
                 try {
                     execute(forStmt->body.get());
-                } catch (const BreakSignal&) {
+                } catch (const BreakSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                     break;
-                } catch (const ContinueSignal&) {
+                } catch (const ContinueSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                     continue;
                 }
             }
@@ -3241,9 +3263,11 @@ void Interpreter::execute(const Statement* stmt) {
                     declareLocal(forStmt->var) = std::string(1, str[i]);
                     try {
                         execute(forStmt->body.get());
-                    } catch (const BreakSignal&) {
+                    } catch (const BreakSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                         break;
-                    } catch (const ContinueSignal&) {
+                    } catch (const ContinueSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                         continue;
                     }
                 }
@@ -3283,9 +3307,11 @@ void Interpreter::execute(const Statement* stmt) {
                         declareLocal(forStmt->var) = nextVal;
                         try {
                             execute(forStmt->body.get());
-                        } catch (const BreakSignal&) {
+                        } catch (const BreakSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                             break;
-                        } catch (const ContinueSignal&) {
+                        } catch (const ContinueSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                             continue;
                         }
                     }
@@ -3303,20 +3329,22 @@ void Interpreter::execute(const Statement* stmt) {
 
             try {
                 execute(forStmt->body.get());
-            } catch (const BreakSignal&) {
+            } catch (const BreakSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 break;
-            } catch (const ContinueSignal&) {
+            } catch (const ContinueSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 continue;
             }
         }
     }
     // ---- BreakStmt: throw dedicated signal type ----
-    else if (dynamic_cast<const BreakStmt*>(stmt)) {
-        throw BreakSignal{};
+    else if (auto* br = dynamic_cast<const BreakStmt*>(stmt)) {
+        throw BreakSignal{br->target};
     }
     // ---- ContinueStmt: throw dedicated signal type ----
-    else if (dynamic_cast<const ContinueStmt*>(stmt)) {
-        throw ContinueSignal{};
+    else if (auto* co = dynamic_cast<const ContinueStmt*>(stmt)) {
+        throw ContinueSignal{co->target};
     }
     // ---- EnumStmt ----
     else if (auto en = dynamic_cast<const EnumStmt*>(stmt)) {
@@ -3578,9 +3606,11 @@ void Interpreter::execute(const Statement* stmt) {
         do {
             try {
                 execute(doWhile->body.get());
-            } catch (const BreakSignal&) {
+            } catch (const BreakSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 return;
-            } catch (const ContinueSignal&) {
+            } catch (const ContinueSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 // Continue to condition check
             }
         } while (isTruthy(evalExpr(doWhile->condition.get())));
@@ -3764,9 +3794,11 @@ void Interpreter::execute(const Statement* stmt) {
 
             try {
                 execute(forDestructure->body.get());
-            } catch (const BreakSignal&) {
+            } catch (const BreakSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 break;
-            } catch (const ContinueSignal&) {
+            } catch (const ContinueSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 continue;
             }
         }
@@ -3785,9 +3817,11 @@ void Interpreter::execute(const Statement* stmt) {
             }
             try {
                 execute(repeatStmt->body.get());
-            } catch (const BreakSignal&) {
+            } catch (const BreakSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 break;
-            } catch (const ContinueSignal&) {
+            } catch (const ContinueSignal& sig_) {
+                if (!sig_.label.empty() && sig_.label != stmt->label) throw;
                 continue;
             }
         }

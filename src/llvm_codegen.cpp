@@ -376,7 +376,16 @@ public:
         std::vector<const Statement*> defers;
         std::vector<std::pair<llvm::Value*, Ty>> owned;  // allocas to release at scope exit
     };
-    struct LoopCtx { llvm::BasicBlock* brk; llvm::BasicBlock* cont; size_t depth; size_t tempMark; };
+    struct LoopCtx {
+        llvm::BasicBlock* brk; llvm::BasicBlock* cont; size_t depth; size_t tempMark;
+        std::string label = "";  // `outer: for ...`
+    };
+    std::string pendingLoopLabel;  // set by a labeled loop statement, taken when its loop starts
+    void pushLoop(LoopCtx lc) {
+        lc.label = pendingLoopLabel;
+        pendingLoopLabel.clear();
+        cur->loops.push_back(lc);
+    }
     // A pending release: a value, or (slot) the current content of an alloca.
     struct Temp { TV v; llvm::Value* slot = nullptr; };
     struct FnCtx {
@@ -1524,7 +1533,7 @@ public:
         TV item = own(TV(b->CreateLoad(llType(et), slot), et));
         defineLocal(" chan.item", item, false);
         bind(TV(item.v, et));
-        cur->loops.push_back({endBB, condBB, cur->scopes.size() - 1, cur->temps.size()});
+        pushLoop({endBB, condBB, cur->scopes.size() - 1, cur->temps.size()});
         emitStmt(body);
         cur->loops.pop_back();
         popScope();
@@ -4618,6 +4627,7 @@ public:
             if (m == "len" || m == "length") return Ty::intT();
             if (m == "push" || m == "reverse" || m == "sort") return o;
             if (m == "pop" || m == "first" || m == "last") return *o.elem;
+            if (m == "try_pop") return Ty::optionT(*o.elem);
             if (m == "contains" || m == "is_empty") return Ty::boolT();
             if (m == "join") return Ty::strT();
             if (m == "slice" || m == "copy") return o;
@@ -7920,6 +7930,25 @@ public:
                                          {o.v, ci64(sizeOf(et)), lineConst()});
                 return own(TV(b->CreateLoad(llType(et), slot), et));  // moved out of the array
             }
+            if (m == "try_pop") {  // Some(last) or None on an empty array
+                need(0);
+                Ty ot = Ty::optionT(et);
+                llvm::Value* res = entryAlloca(llType(ot), "try_pop");
+                b->CreateStore(llvm::Constant::getNullValue(llType(ot)), res);
+                auto* hasBB = newBB("try_pop.some");
+                auto* endBB = newBB("try_pop.end");
+                b->CreateCondBr(b->CreateICmpSGT(arrLen(o.v), ci64(0)), hasBB, endBB);
+                b->SetInsertPoint(hasBB);
+                llvm::Value* slot = call("yen_array_pop_slot", ptrTy(), {ptrTy(), i64(), i64()},
+                                         {o.v, ci64(sizeOf(et)), lineConst()});
+                llvm::Value* agg = llvm::Constant::getNullValue(llType(ot));
+                agg = b->CreateInsertValue(agg, b->getTrue(), {0});
+                agg = b->CreateInsertValue(agg, b->CreateLoad(llType(et), slot), {1});  // moved out
+                b->CreateStore(agg, res);
+                b->CreateBr(endBB);
+                b->SetInsertPoint(endBB);
+                return own(TV(b->CreateLoad(llType(ot), res), ot));
+            }
             if (m == "first" || m == "last") {
                 need(0);
                 llvm::Value* idx = m == "first" ? (llvm::Value*)ci64(0) : b->CreateSub(arrLen(o.v), ci64(1));
@@ -8062,6 +8091,7 @@ public:
         if (!s) return;
         if (s->location.line) curLine = s->location.line;
         if (terminated()) startDeadBlock();
+        if (!s->label.empty()) pendingLoopLabel = s->label;
         setDebugLine(s->location.line);
         size_t mark = cur->temps.size();
         emitStmtInner(s);
@@ -8223,9 +8253,16 @@ public:
         }
         if (auto* rp = dynamic_cast<const RepeatStmt*>(s)) return emitRepeat(rp);
         if (dynamic_cast<const BreakStmt*>(s) || dynamic_cast<const ContinueStmt*>(s)) {
-            bool isBreak = dynamic_cast<const BreakStmt*>(s) != nullptr;
+            auto* bs = dynamic_cast<const BreakStmt*>(s);
+            bool isBreak = bs != nullptr;
+            const std::string& target = bs ? bs->target : dynamic_cast<const ContinueStmt*>(s)->target;
             if (cur->loops.empty()) fail(std::string("`") + (isBreak ? "break" : "continue") + "` outside of a loop");
-            LoopCtx& lc = cur->loops.back();
+            size_t li = cur->loops.size() - 1;
+            if (!target.empty()) {
+                while (li > 0 && cur->loops[li].label != target) --li;
+                if (cur->loops[li].label != target) fail("no enclosing loop is named `" + target + "`");
+            }
+            LoopCtx& lc = cur->loops[li];
             emitReleaseTempsAbove(lc.tempMark);
             unwindTo(lc.depth);
             if (!terminated()) b->CreateBr(isBreak ? lc.brk : lc.cont);
@@ -8351,7 +8388,7 @@ public:
         if (cond) b->CreateCondBr(emitCondition(cond, "loop condition"), bodyBB, endBB);
         else b->CreateBr(bodyBB);
         b->SetInsertPoint(bodyBB);
-        cur->loops.push_back({endBB, condBB, cur->scopes.size(), cur->temps.size()});
+        pushLoop({endBB, condBB, cur->scopes.size(), cur->temps.size()});
         emitScoped(body);
         cur->loops.pop_back();
         if (!terminated()) b->CreateBr(condBB);
@@ -8379,7 +8416,7 @@ public:
         b->SetInsertPoint(bodyBB);
         pushScope();
         if (!var.empty()) cur->scopes.back().vars[var] = Var{idxA, t, false};
-        cur->loops.push_back({endBB, stepBB, cur->scopes.size() - 1, cur->temps.size()});
+        pushLoop({endBB, stepBB, cur->scopes.size() - 1, cur->temps.size()});
         emitStmt(body);
         cur->loops.pop_back();
         popScope();
@@ -8482,7 +8519,7 @@ public:
         } else {
             bind(TV(el, et));  // retained for the iteration
         }
-        cur->loops.push_back({endBB, stepBB, cur->scopes.size() - 1, cur->temps.size()});
+        pushLoop({endBB, stepBB, cur->scopes.size() - 1, cur->temps.size()});
         emitStmt(body);
         cur->loops.pop_back();
         popScope();

@@ -12,8 +12,8 @@
 #include <functional>
 
 // Signal types for loop control flow (not string-based)
-struct BreakSignal {};
-struct ContinueSignal {};
+struct BreakSignal { std::string label; };     // empty: the innermost loop
+struct ContinueSignal { std::string label; };
 
 class Environment {
 public:

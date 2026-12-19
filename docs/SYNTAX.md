@@ -371,6 +371,38 @@ let mixed = [Circle(2.0), Square(3.0)];   // inferred as [dyn Shape]
 With `yenc`, a trait object is a reference-counted box and method calls
 dispatch through a switch over the implementing structs (closed world).
 
+## if let, while let and Labeled Loops
+
+`if let` runs a block when a value matches a pattern, and `while let` loops
+while it does (like Rust and Swift):
+
+```yen
+if let Some(port) = config.get("port") {
+    print "port " + str(port);
+} else {
+    print "no port";
+}
+
+var stack = [1, 2, 3];
+while let Some(top) = stack.try_pop() {   // try_pop: Some(last) or None
+    print top;
+}
+
+if let Shape.Circle(r) = shape { print r; }
+```
+
+Loops can be named, and `break`/`continue` can target an outer loop (like Go
+and Rust):
+
+```yen
+outer: for row in grid {
+    for cell in row {
+        if (cell < 0) { continue outer; }
+        if (cell == 99) { break outer; }
+    }
+}
+```
+
 ## Variadic Functions
 
 The last parameter can collect any number of arguments into an array, and

@@ -1,0 +1,58 @@
+let m: {string: int} = {"a": 1, "b": 2};
+if let Some(v) = m.get("a") { print v; } else { print "none"; }
+if let Some(v) = m.get("zz") { print v; } else { print "none"; }
+var stack = [1, 2, 3];
+var popped: [int] = [];
+while let Some(x) = stack.try_pop() { popped.push(x * 10); }
+print popped;
+func parse(s: string) -> Result<int, string> {
+    if (s == "") { return Err("empty"); }
+    return Ok(len(s));
+}
+if let Ok(n) = parse("hello") { print "len " + str(n); }
+if let Err(e) = parse("") { print "error: " + e; } else if let Ok(n) = parse("x") { print n; }
+enum Shape { Circle(r: float), Square(s: float) }
+let shapes = [Shape.Circle(1.0), Shape.Square(2.0)];
+for sh in shapes {
+    if let Shape.Square(side) = sh { print "square " + str(side); }
+}
+
+var found = "";
+outer: for i in 0..5 {
+    for j in 0..5 {
+        if (j > i) { continue outer; }
+        if (i * j == 6) { found = str(i) + "x" + str(j); break outer; }
+    }
+}
+print found;
+var n = 0;
+scan: while (n < 100) {
+    n += 1;
+    var k = 0;
+    loop {
+        k += 1;
+        if (k == 3) { continue scan; }
+        if (n == 4) { break scan; }
+    }
+}
+print n;
+var hits = 0;
+rows: for r in [[1, 2], [3, -1], [5, 6]] {
+    for v in r {
+        if (v < 0) { continue rows; }
+        hits += v;
+    }
+}
+print hits;
+for a in 0..2 { for b in 0..3 { if (b == 1) { break; } print str(a) + str(b); } }
+
+let groups = [["ana", "bo"], ["cy", "STOP", "di"], ["ed"]];
+var seen: [string] = [];
+all: for g in groups {
+    for name in g {
+        let tag = name + "!";
+        if (name == "STOP") { break all; }
+        seen.push(tag);
+    }
+}
+print seen;

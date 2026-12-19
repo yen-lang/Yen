@@ -400,6 +400,7 @@ struct TryExpr : Expression {
 // ---------------- Statements ----------------
 struct Statement {
     SourceLocation location;
+    std::string label;  // `outer: for ...`: loops can be named for break/continue
 
     virtual ~Statement() = default;
     virtual void accept(StatementVisitor&) const = 0;
@@ -557,10 +558,12 @@ struct LoopStmt : Statement {
 };
 
 struct BreakStmt : Statement {
+    std::string target;  // break outer;  (empty: the innermost loop)
     DEFINE_ACCEPT();
 };
 
 struct ContinueStmt : Statement {
+    std::string target;
     DEFINE_ACCEPT();
 };
 

@@ -60,7 +60,15 @@ static int run(const std::string& source) {
     if (parser.hadError()) return 65;
 
     try {
-        interpreter.execute(statements);
+        try {
+            interpreter.execute(statements);
+        } catch (const BreakSignal& s) {
+            throw std::runtime_error(s.label.empty() ? "`break` outside of a loop"
+                                                     : "no enclosing loop is named `" + s.label + "`");
+        } catch (const ContinueSignal& s) {
+            throw std::runtime_error(s.label.empty() ? "`continue` outside of a loop"
+                                                     : "no enclosing loop is named `" + s.label + "`");
+        }
     } catch (const std::runtime_error& e) {
         std::cout.flush();
         std::cerr << "Runtime Error: " << e.what() << std::endl;
