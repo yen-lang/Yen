@@ -90,9 +90,9 @@ ThreadSanitizer builds (`YENC_SANITIZE=thread`).
 - Language server: workspace-wide rename for files that are not open; done:
   `yenc lsp` with diagnostics, completion, hover with inferred types,
   go-to-definition, and scope-aware references and rename
-- Port the rest of the interpreter stdlib to the native runtime (HTTP client
-  and server, `datetime`, UDP); done: `json` (typed), `fs`, `os`, `path`,
-  strings, time, `regex`, TCP sockets
+- Port the rest of the interpreter stdlib to the native runtime (`datetime`,
+  UDP, CSV); done: `json` (typed), `fs`, `os`, `path`, strings, time,
+  `regex`, TCP sockets, HTTP server and client
 
 ## Phase 5: one language, one semantics
 

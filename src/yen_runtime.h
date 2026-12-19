@@ -1463,6 +1463,197 @@ char* yen_socket_recv(int64_t fd, int64_t maxlen) {
 }
 
 int8_t yen_socket_close(int64_t fd) { return close((int)fd) == 0; }
+
+/* ---- HTTP server (plain HTTP/1.1 over the sockets above) ---- */
+static void yen_map_set_str(YenMap* m, const char* k, const char* v) {
+    char** old = (char**)yen_map_get(m, k);
+    char* nv = yen_str_from_c(v);
+    if (old) { yen_release_str(*old); *old = nv; }
+    else *(char**)yen_map_put_slot(m, k) = nv;
+}
+
+typedef struct { int64_t client; char* method; char* path; YenMap* headers; char* body; } YenHttpRequest;
+typedef struct { int64_t status; char* body; YenMap* headers; } YenHttpResponse;
+
+int64_t yen_http_server(int64_t port) {
+    int64_t fd = yen_socket_tcp();
+    if (fd < 0) return -1;
+    if (!yen_socket_bind(fd, "0.0.0.0", port) || !yen_socket_listen(fd, 64)) { close((int)fd); return -1; }
+    return fd;
+}
+
+/* Waits for the next request; header names are lowercase. */
+void yen_http_next(int64_t srv, YenHttpRequest* out) {
+    out->client = -1;
+    out->headers = yen_map_new(sizeof(char*));
+    int c = accept((int)srv, NULL, NULL);
+    if (c < 0) {
+        out->method = yen_str_from_c(""); out->path = yen_str_from_c(""); out->body = yen_str_from_c("");
+        yen_sock_fail("http_server_next");
+        return;
+    }
+    out->client = c;
+    size_t cap = 8192, len = 0;
+    char* buf = (char*)yen_xmalloc(cap + 1);
+    char* end = NULL;
+    while (!end && len < (1u << 20)) {
+        if (len == cap) { cap *= 2; buf = (char*)realloc(buf, cap + 1); }
+        ssize_t n = recv(c, buf + len, cap - len, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+        buf[len] = 0;
+        end = strstr(buf, "\r\n\r\n");
+    }
+    buf[len] = 0;
+    char method[16] = "", path[4096] = "";
+    sscanf(buf, "%15s %4095s", method, path);
+    out->method = yen_str_from_c(method);
+    out->path = yen_str_from_c(path);
+    long contentLength = 0;
+    char* line = strstr(buf, "\r\n");
+    while (line && end && line < end) {
+        line += 2;
+        char* eol = strstr(line, "\r\n");
+        if (!eol || line == eol) break;
+        char* colon = memchr(line, ':', (size_t)(eol - line));
+        if (colon) {
+            char key[256], val[4096];
+            size_t kl = (size_t)(colon - line) < sizeof key - 1 ? (size_t)(colon - line) : sizeof key - 1;
+            for (size_t i = 0; i < kl; ++i) key[i] = (char)tolower((unsigned char)line[i]);
+            key[kl] = 0;
+            char* v = colon + 1;
+            while (v < eol && *v == ' ') v++;
+            size_t vl = (size_t)(eol - v) < sizeof val - 1 ? (size_t)(eol - v) : sizeof val - 1;
+            memcpy(val, v, vl);
+            val[vl] = 0;
+            yen_map_set_str(out->headers, key, val);
+            if (!strcmp(key, "content-length")) contentLength = atol(val);
+        }
+        line = eol;
+    }
+    size_t bodyStart = end ? (size_t)(end - buf) + 4 : len;
+    size_t have = len - bodyStart;
+    while ((long)have < contentLength) {
+        if (bodyStart + (size_t)contentLength > cap) { cap = bodyStart + (size_t)contentLength; buf = (char*)realloc(buf, cap + 1); }
+        ssize_t n = recv(c, buf + len, cap - len, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+        have = len - bodyStart;
+    }
+    out->body = yen_strndup(buf + bodyStart, have);
+    free(buf);
+}
+
+static const char* yen_status_text(int64_t s) {
+    switch (s) {
+        case 200: return "OK"; case 201: return "Created"; case 204: return "No Content";
+        case 301: return "Moved Permanently"; case 302: return "Found"; case 304: return "Not Modified";
+        case 400: return "Bad Request"; case 401: return "Unauthorized"; case 403: return "Forbidden";
+        case 404: return "Not Found"; case 405: return "Method Not Allowed"; case 409: return "Conflict";
+        case 500: return "Internal Server Error"; default: return "OK";
+    }
+}
+
+/* Sends the response and closes the connection. */
+void yen_http_respond(int64_t client, int64_t status, YenMap* headers, const char* body) {
+    size_t bl = strlen(body);
+    size_t cap = 512 + bl;
+    for (int64_t i = 0; headers && i < headers->count; ++i)
+        if (headers->live[i]) cap += strlen(headers->keys[i]) + strlen(*(char**)(headers->vals + i * headers->vsize)) + 4;
+    char* r = (char*)yen_xmalloc(cap);
+    int n = snprintf(r, cap, "HTTP/1.1 %lld %s\r\n", (long long)status, yen_status_text(status));
+    int hasType = 0;
+    for (int64_t i = 0; headers && i < headers->count; ++i) {
+        if (!headers->live[i]) continue;
+        const char* k = headers->keys[i];
+        if (!strcasecmp(k, "content-type")) hasType = 1;
+        n += snprintf(r + n, cap - (size_t)n, "%s: %s\r\n", k, *(char**)(headers->vals + i * headers->vsize));
+    }
+    if (!hasType) n += snprintf(r + n, cap - (size_t)n, "Content-Type: text/plain; charset=utf-8\r\n");
+    n += snprintf(r + n, cap - (size_t)n, "Content-Length: %zu\r\nConnection: close\r\n\r\n", bl);
+    send((int)client, r, (size_t)n, 0);
+    size_t sent = 0;
+    while (sent < bl) {
+        ssize_t k = send((int)client, body + sent, bl - sent, 0);
+        if (k <= 0) break;
+        sent += (size_t)k;
+    }
+    free(r);
+    close((int)client);
+}
+
+#ifdef YEN_WITH_CURL
+/* ---- HTTP client (libcurl, linked only when used) ---- */
+#include <curl/curl.h>
+typedef struct { char* data; size_t len, cap; } YenBuf;
+static size_t yen_curl_write(char* p, size_t sz, size_t n, void* ud) {
+    YenBuf* b = (YenBuf*)ud;
+    size_t add = sz * n;
+    if (b->len + add + 1 > b->cap) { b->cap = (b->len + add + 1) * 2; b->data = (char*)realloc(b->data, b->cap); }
+    memcpy(b->data + b->len, p, add);
+    b->len += add;
+    b->data[b->len] = 0;
+    return add;
+}
+static size_t yen_curl_header(char* p, size_t sz, size_t n, void* ud) {
+    size_t total = sz * n;
+    char* colon = memchr(p, ':', total);
+    if (colon) {
+        char key[256], val[4096];
+        size_t kl = (size_t)(colon - p) < sizeof key - 1 ? (size_t)(colon - p) : sizeof key - 1;
+        for (size_t i = 0; i < kl; ++i) key[i] = (char)tolower((unsigned char)p[i]);
+        key[kl] = 0;
+        char* v = colon + 1;
+        char* e = p + total;
+        while (v < e && *v == ' ') v++;
+        while (e > v && (e[-1] == '\r' || e[-1] == '\n')) e--;
+        size_t vl = (size_t)(e - v) < sizeof val - 1 ? (size_t)(e - v) : sizeof val - 1;
+        memcpy(val, v, vl);
+        val[vl] = 0;
+        yen_map_set_str((YenMap*)ud, key, val);
+    }
+    return total;
+}
+void yen_http_request(const char* method, const char* url, YenMap* reqHeaders, const char* body, YenHttpResponse* out) {
+    out->status = 0;
+    out->headers = yen_map_new(sizeof(char*));
+    YenBuf buf = {(char*)yen_xmalloc(1), 0, 1};
+    buf.data[0] = 0;
+    CURL* c = curl_easy_init();
+    struct curl_slist* hl = NULL;
+    if (!c) { out->body = yen_str_from_c(""); yen_raise_c("http: cannot initialize libcurl"); free(buf.data); return; }
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, method);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, yen_curl_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &buf);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, yen_curl_header);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, out->headers);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
+    if (body && *body) curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+    for (int64_t i = 0; reqHeaders && i < reqHeaders->count; ++i) {
+        if (!reqHeaders->live[i]) continue;
+        char line[4352];
+        snprintf(line, sizeof line, "%s: %s", reqHeaders->keys[i], *(char**)(reqHeaders->vals + i * reqHeaders->vsize));
+        hl = curl_slist_append(hl, line);
+    }
+    if (hl) curl_easy_setopt(c, CURLOPT_HTTPHEADER, hl);
+    CURLcode rc = curl_easy_perform(c);
+    if (rc != CURLE_OK) {
+        char msg[300];
+        snprintf(msg, sizeof msg, "http: %s (%s)", curl_easy_strerror(rc), url);
+        yen_raise_c(msg);
+    } else {
+        long code = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+        out->status = code;
+    }
+    out->body = yen_strndup(buf.data, buf.len);
+    free(buf.data);
+    if (hl) curl_slist_free_all(hl);
+    curl_easy_cleanup(c);
+}
+#endif
 )YENRT";
 
 /* Regular expressions use std::regex (ECMAScript syntax, as in the

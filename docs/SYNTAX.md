@@ -503,6 +503,17 @@ socket_send(client, "hello\n");
 socket_close(client);
 ```
 
+HTTP server and client (`import 'net.http';`):
+
+```yen
+let srv = http_server(8080);
+let req = http_server_next(srv);           // req.method, req.path, req.headers, req.body, req.client
+http_server_respond(req.client, 200, {"Content-Type": "text/plain"}, "hi " + req.path);
+
+let r = http_get("https://example.com/");   // r.status, r.body, r.headers (lowercase names)
+let p = http_post(url, "{\"a\": 1}", "application/json");
+```
+
 Patterns use ECMAScript syntax in both modes. With `yenc`, `regex_search`
 returns an `Option<string>` (the interpreter returns the text or null),
 `socket_accept` returns the tuple `(int, string)`, and socket failures are

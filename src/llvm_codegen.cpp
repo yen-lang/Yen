@@ -223,6 +223,7 @@ public:
     bool nativeCPU = false;
     bool overflowChecks = false;  // Rust-style: panic on integer overflow (debug builds)
     bool usesRegex = false;       // link the C++ regex runtime
+    bool usesCurl = false;        // link libcurl (HTTP client)
     std::vector<std::string> linkFlags;
     int curLine = 0;
 
@@ -2396,7 +2397,7 @@ public:
 
     void collectImport(const std::string& path, const std::string& alias = "") {
         // Interpreter modules whose functions are built into yenc.
-        static const std::set<std::string> builtinModules = {"async", "regex", "net.socket", "os", "path", "math"};
+        static const std::set<std::string> builtinModules = {"async", "regex", "net.socket", "net.http", "net", "os", "path", "math"};
         if (builtinModules.count(path)) return;
         std::string here = importDirs.empty() ? sourceDir : importDirs.back();
         std::vector<std::string> candidates;
@@ -3271,6 +3272,7 @@ public:
             if (local.isCallable()) return callResultType(local, args);
             if (local.k == Ty::Unknown && !functions.count(v->name)) {
                 if (v->name == "chan") return chanCtorType(c, nullptr);
+                if (isHttpFn(v->name)) return httpType(v->name);
                 if (v->name == "json_parse" || v->name == "json_from_string") {
                     Ty t = jsonParseTarget(c, nullptr);
                     return t.known() ? Ty::resultT(t, Ty::strT()) : Ty::unknown();
@@ -4082,6 +4084,100 @@ public:
         phi->addIncoming(okv, okBB);
         phi->addIncoming(errv, errBB);
         return own(TV(phi, rt));
+    }
+
+    // ---- HTTP: server (plain sockets) and client (libcurl)
+    static bool isHttpFn(const std::string& n) {
+        static const std::set<std::string> fns = {"http_server", "http_server_next", "http_server_respond",
+            "http_server_close", "http_get", "http_post", "http_put", "http_patch", "http_delete", "http_request"};
+        return fns.count(n) > 0;
+    }
+
+    Ty httpType(const std::string& n) {
+        if (n == "http_server") return Ty::intT();
+        if (n == "http_server_next") return Ty::structT("HttpRequest");
+        if (n == "http_server_respond" || n == "http_server_close") return Ty::voidT();
+        return Ty::structT("HttpResponse");
+    }
+
+    TV emitHttp(const std::string& n, const CallExpr* c) {
+        auto argc = c->arguments.size();
+        auto arg = [&](size_t i, const Ty& t, const std::string& what) {
+            return emitAs(c->arguments[i].get(), t, "argument `" + what + "` of `" + n + "`");
+        };
+        auto need = [&](size_t lo, size_t hi) {
+            if (argc < lo || argc > hi) fail("`" + n + "` takes " + std::to_string(lo) + (lo == hi ? "" : " to " + std::to_string(hi)) + " argument(s)");
+        };
+        Ty strMap = Ty::mapT(Ty::strT());
+        auto* nullp = llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx));
+        if (n == "http_server") {
+            need(1, 1);
+            TV port = arg(0, Ty::intT(), "port");
+            markErrorLine();
+            llvm::Value* fd = call("yen_http_server", i64(), {i64()}, {port.v});
+            checkError();
+            return {fd, Ty::intT()};
+        }
+        if (n == "http_server_close") {
+            need(1, 1);
+            call("yen_socket_close", i8(), {i64()}, {arg(0, Ty::intT(), "server").v});
+            return {nullptr, Ty::voidT()};
+        }
+        if (n == "http_server_next") {
+            need(1, 1);
+            Ty rt = Ty::structT("HttpRequest");
+            auto* slot = entryAlloca(llType(rt), "http.req");
+            TV srv = arg(0, Ty::intT(), "server");
+            markErrorLine();
+            call("yen_http_next", llvm::Type::getVoidTy(*ctx), {i64(), ptrTy()}, {srv.v, slot});
+            TV req = own(TV(b->CreateLoad(llType(rt), slot), rt));
+            checkError();
+            return req;
+        }
+        if (n == "http_server_respond") {
+            need(4, 4);
+            TV client = arg(0, Ty::intT(), "client");
+            TV status = arg(1, Ty::intT(), "status");
+            TV headers = arg(2, strMap, "headers");
+            TV body = arg(3, Ty::strT(), "body");
+            call("yen_http_respond", llvm::Type::getVoidTy(*ctx), {i64(), i64(), ptrTy(), ptrTy()},
+                 {client.v, status.v, headers.v, body.v});
+            return {nullptr, Ty::voidT()};
+        }
+        // Client: http_get(url), http_delete(url), http_post/put/patch(url, body[, content_type]),
+        // http_request(method, url, headers, body).
+        usesCurl = true;
+        llvm::Value *method, *url, *headers = nullp, *body = nullp;
+        if (n == "http_request") {
+            need(4, 4);
+            method = arg(0, Ty::strT(), "method").v;
+            url = arg(1, Ty::strT(), "url").v;
+            headers = arg(2, strMap, "headers").v;
+            body = arg(3, Ty::strT(), "body").v;
+        } else if (n == "http_get" || n == "http_delete") {
+            need(1, 1);
+            method = strConst(n == "http_get" ? "GET" : "DELETE");
+            url = arg(0, Ty::strT(), "url").v;
+        } else {
+            need(2, 3);
+            std::string m = n.substr(5);
+            for (auto& ch : m) ch = (char)std::toupper((unsigned char)ch);
+            method = strConst(m);
+            url = arg(0, Ty::strT(), "url").v;
+            body = arg(1, Ty::strT(), "body").v;
+            TV hm = own(TV(call("yen_map_new", ptrTy(), {i64()}, {ci64(8)}), strMap));
+            TV ctype = argc == 3 ? arg(2, Ty::strT(), "content_type") : lit("application/x-www-form-urlencoded");
+            storeReplacing(mapPutSlot(hm, strConst("Content-Type")), ctype);
+            headers = hm.v;
+        }
+        Ty rt = Ty::structT("HttpResponse");
+        auto* slot = entryAlloca(llType(rt), "http.resp");
+        markErrorLine();
+        call("yen_http_request", llvm::Type::getVoidTy(*ctx), {ptrTy(), ptrTy(), ptrTy(), ptrTy(), ptrTy()},
+             {method, url, headers, body, slot});
+        TV resp = own(TV(b->CreateLoad(llType(rt), slot), rt));
+        checkError();
+        return resp;
     }
 
     // ---- native standard library: simple runtime calls
@@ -6197,6 +6293,7 @@ public:
                 (v->name == "Some" || v->name == "Ok" || v->name == "Err"))
                 return emitWrapCtor(v->name, c, hint);
             if (!shadowed && !functions.count(v->name) && v->name == "chan") return emitChanNew(c, hint);
+            if (!shadowed && !functions.count(v->name) && isHttpFn(v->name)) return emitHttp(v->name, c);
             if (!shadowed && !functions.count(v->name) && (v->name == "json_parse" || v->name == "json_from_string"))
                 return emitJsonParse(c, hint);
             if (!shadowed && structs.count(v->name)) {
@@ -7987,6 +8084,17 @@ public:
         try {
             initDebugInfo();
             collect(program, true);
+            // Built-in types of the standard library (unless the program declares them).
+            if (!structs.count("HttpRequest") && !structs.count("HttpResponse") && !classes.count("HttpRequest")) {
+                static const char* prelude =
+                    "struct HttpRequest { client: int; method: string; path: string; headers: {string: string}; body: string; }\n"
+                    "struct HttpResponse { status: int; body: string; headers: {string: string}; }\n";
+                Lexer lx(prelude);
+                auto toks = lx.tokenize();
+                Parser pp(toks);
+                importedAsts.push_back(pp.parse());
+                collect(importedAsts.back(), false);
+            }
             resolveDeclarations();
             computeThrows();
 
@@ -8235,8 +8343,9 @@ public:
             rxPart = " -x c++ " + shellQuote(rxSrc) + " -x none -lstdc++";
 #endif
         }
-        std::string cmd = compiler + " -O2 -w" + sanFlags + " -o " + shellQuote(path) + " " + shellQuote(obj) +
-                          " -x c " + shellQuote(rtSrc) + rxPart + " -x none -lm -lpthread";
+        std::string curlFlags = usesCurl ? " -DYEN_WITH_CURL" : "";
+        std::string cmd = compiler + " -O2 -w" + sanFlags + curlFlags + " -o " + shellQuote(path) + " " + shellQuote(obj) +
+                          " -x c " + shellQuote(rtSrc) + rxPart + " -x none -lm -lpthread" + (usesCurl ? " -lcurl" : "");
         for (auto& f : linkFlags) cmd += " " + f;
         int rc = std::system(cmd.c_str());
 #ifdef __APPLE__

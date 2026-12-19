@@ -50,8 +50,10 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
   `io_read_lines`, `fs_*`), OS (`os_exec`, `os_cwd`, `env_get`, ...), paths
   (`path_*`), extra strings (`str_pad_left`, `str_count`, ...), time,
   regular expressions (`regex_match/search/find_all/replace/split/captures`,
-  ECMAScript syntax) and TCP sockets (`socket_tcp/bind/listen/accept/connect/
-  send/recv/close`)
+  ECMAScript syntax), TCP sockets (`socket_tcp/bind/listen/accept/connect/
+  send/recv/close`) and HTTP (`http_server/_next/_respond/_close` with the
+  built-in `HttpRequest` struct; `http_get/post/put/patch/delete/request`
+  returning `HttpResponse`, through libcurl, linked only when used)
 - Goroutines and typed channels: `go f(args)`, `go closure(args)`,
   `atomic(n)` (`Atomic`: get/set/add/sub/inc/dec/cas) and `mutex()` (`Mutex`:
   lock/unlock/try_lock),
