@@ -187,7 +187,11 @@ std::vector<Decl> declarations(const std::string& text, const std::string& uri) 
 
 // Runs the parser and the compiler front end on `text`; collects errors.
 struct Diag { int line; std::string msg; };
-std::vector<Diag> check(const std::string& path, const std::string& text) {
+// Inferred types from the last successful check, per document.
+std::map<std::string, std::vector<yen::LLVMCodeGen::TypeNote>> typeNotesByUri;
+
+std::vector<Diag> check(const std::string& path, const std::string& text,
+                        std::vector<yen::LLVMCodeGen::TypeNote>* notes = nullptr) {
     std::vector<Diag> out;
     std::stringstream captured;
     auto* old = std::cerr.rdbuf(captured.rdbuf());
@@ -201,6 +205,7 @@ std::vector<Diag> check(const std::string& path, const std::string& text) {
             yen::LLVMCodeGen cg(path, &tc);
             cg.setSourceFile(path);
             cg.generate(ast);
+            if (notes) *notes = cg.typeNotes();
         }
     } catch (const std::exception& e) {
         captured << "[line 1] Error: " << e.what() << "\n";
@@ -226,7 +231,9 @@ std::vector<Diag> check(const std::string& path, const std::string& text) {
 }
 
 void publishDiagnostics(const std::string& uri) {
-    auto diags = check(uriToPath(uri), docs[uri]);
+    std::vector<yen::LLVMCodeGen::TypeNote> notes;
+    auto diags = check(uriToPath(uri), docs[uri], &notes);
+    if (!notes.empty()) typeNotesByUri[uri] = notes;
     std::string items;
     for (auto& d : diags) {
         if (!items.empty()) items += ",";
@@ -322,16 +329,26 @@ int runLanguageServer() {
             respond(msg["id"], result);
         } else if (method == "textDocument/hover") {
             std::string uri = params["textDocument"]["uri"].str();
-            std::string word = wordAt(docs[uri], params["position"]["line"].num(), params["position"]["character"].num());
+            long line = params["position"]["line"].num();
+            std::string word = wordAt(docs[uri], line, params["position"]["character"].num());
             std::string result = "null";
+            // The inferred type: the nearest declaration of the name at or above the cursor.
+            std::string inferred;
+            int bestLine = -1;
+            for (auto& n : typeNotesByUri[uri]) {
+                if (n.name != word || n.line - 1 > line || n.line <= bestLine) continue;
+                bestLine = n.line;
+                inferred = n.type.rfind("func ", 0) == 0 ? n.type : word + ": " + n.type;
+            }
+            std::string sig;
             std::vector<Decl> all = declarations(docs[uri], uri);
             for (auto& [u, text] : docs)
                 if (u != uri) for (auto& d : declarations(text, u)) all.push_back(d);
-            for (auto& d : all) {
-                if (d.name != word) continue;
-                result = "{\"contents\":{\"kind\":\"markdown\",\"value\":" + quote("```yen\n" + d.text + "\n```") + "}}";
-                break;
-            }
+            for (auto& d : all)
+                if (d.name == word && d.kind != "variable") { sig = d.text; break; }
+            std::string shown = !inferred.empty() ? inferred : sig;
+            if (!shown.empty())
+                result = "{\"contents\":{\"kind\":\"markdown\",\"value\":" + quote("```yen\n" + shown + "\n```") + "}}";
             respond(msg["id"], result);
         } else if (method == "shutdown") {
             shutdown = true;

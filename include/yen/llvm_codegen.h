@@ -60,6 +60,9 @@ public:
     void addLinkFlag(const std::string& flag);
     // A package dependency: `import "name";` loads `entryFile`.
     void addPackage(const std::string& name, const std::string& entryFile);
+    // Editor support: the inferred type of each declaration (line, name, type).
+    struct TypeNote { int line; std::string name; std::string type; };
+    const std::vector<TypeNote>& typeNotes() const;
     void setNativeCPU(bool enable);
     // Panic on integer overflow and oversized shifts (default at -O0).
     void setOverflowChecks(bool enable);
@@ -91,6 +94,8 @@ public:
     void setDebugInfo(bool) {}
     void addLinkFlag(const std::string&) {}
     void addPackage(const std::string&, const std::string&) {}
+    struct TypeNote { int line; std::string name; std::string type; };
+    const std::vector<TypeNote>& typeNotes() const { static std::vector<TypeNote> none; return none; }
     void setNativeCPU(bool) {}
     void setOverflowChecks(bool) {}
 };

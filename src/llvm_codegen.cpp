@@ -2145,8 +2145,14 @@ public:
         fail("cannot assign twice to immutable variable `" + name + "` (declare it with `var`)");
     }
 
+    std::vector<LLVMCodeGen::TypeNote> typeNotes;  // for the language server
+    void noteType(const std::string& name, const Ty& t) {
+        if (typeNotes.size() < 100000) typeNotes.push_back({curLine, name, t.str()});
+    }
+
     void defineLocal(const std::string& name, TV val, bool mut, bool owning = true) {
         if (val.t.k == Ty::Void) fail("cannot bind `" + name + "` to a value of type void");
+        noteType(name, val.t);
         llvm::AllocaInst* a = entryAlloca(llType(val.t), name);
         if (owning && hasRC(val.t)) {
             val = take(val);
@@ -6395,6 +6401,18 @@ public:
         FnInstance& inst = instances[key];
         inst = FnInstance{f, params, ret, hasThis};
         inst.throws = throwingFns.count(fn) && !isExported;  // errors cannot cross the C ABI: they panic
+        {
+            std::string sig = "func " + fn->name + "(";
+            for (size_t i = 0; i < params.size(); ++i)
+                sig += (i ? ", " : "") + fn->parameters[i] + ": " + params[i].str();
+            sig += ")";
+            if (ret.k != Ty::Void) sig += " -> " + ret.str();
+            int saved = curLine;
+            curLine = fn->location.line;
+            typeNotes.push_back({curLine, fn->name, sig});
+            for (size_t i = 0; i < params.size(); ++i) typeNotes.push_back({curLine, fn->parameters[i], params[i].str()});
+            curLine = saved;
+        }
 
         // Emit the body in a fresh context.
         auto saved = saveBuilder();
@@ -7976,6 +7994,7 @@ public:
                                                     llvm::Constant::getNullValue(llType(t)), name);
                 globals[name] = GlobalVar{gv, t, mut};
                 globalTypes[name] = t;  // globals are read directly, never captured
+                noteType(name, t);
             }
 
             // main(): only when the file has executable top-level code, so a
@@ -8191,6 +8210,7 @@ void LLVMCodeGen::setSourceFile(const std::string& filename) {
 void LLVMCodeGen::setDebugInfo(bool enable) { impl->debugInfo = enable; }
 void LLVMCodeGen::addLinkFlag(const std::string& flag) { impl->linkFlags.push_back(flag); }
 void LLVMCodeGen::addPackage(const std::string& name, const std::string& entryFile) { impl->packages[name] = entryFile; }
+const std::vector<LLVMCodeGen::TypeNote>& LLVMCodeGen::typeNotes() const { return impl->typeNotes; }
 void LLVMCodeGen::setOverflowChecks(bool enable) { impl->overflowChecks = enable; }
 
 void LLVMCodeGen::setNativeCPU(bool enable) {

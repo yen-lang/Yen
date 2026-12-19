@@ -93,7 +93,9 @@ if command -v python3 >/dev/null 2>&1; then
     out=$(python3 "$DIR/lsp_client.py" "$YENC_ABS" 2>&1)
     if grep -q "mismatched types in declaration" <<< "$out" && grep -q "after fix: \[\]" <<< "$out" \
        && grep -q "completion has area/x/json_parse: True True True" <<< "$out" \
-       && grep -q "hover: .*func area(w: float, h: float) -> float" <<< "$out" && grep -q "exit code: 0" <<< "$out"; then
+       && grep -q "hover: .*func area(w: float, h: float) -> float" <<< "$out" \
+       && grep -q "hover var: .*total: float" <<< "$out" && grep -q "hover fn: .*func half(n: int) -> float" <<< "$out" \
+       && grep -q "exit code: 0" <<< "$out"; then
         report PASS "lsp/session"
     else
         report FAIL "lsp/session" "$out"

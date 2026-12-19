@@ -421,8 +421,8 @@ once into `~/.yen/packages` (or `$YEN_HOME/packages`).
 ## Editor support: `yenc lsp`
 
 `yenc lsp` is a Language Server: diagnostics from the compiler as you type,
-completion (keywords, builtins, names declared in the file), hover (the
-declaration's signature) and go to definition. Point any LSP client at it for `*.yen` files.
+completion (keywords, builtins, names declared in the file), hover (the inferred
+type of variables and the inferred signature of functions) and go to definition. Point any LSP client at it for `*.yen` files.
 
 Neovim (`init.lua`):
 
