@@ -2203,20 +2203,31 @@ std::unique_ptr<Pattern> Parser::primaryPattern() {
             bool inclusive = previous().type == TokenType::DotDotEqual;
             if (!match(TokenType::Int) && !match(TokenType::Float)) {
                 error(peek(), "Expected end value in range pattern.");
+                throw std::runtime_error("Expected numeric end value in range pattern.");
             }
-            double endValue = std::stod(previous().lexeme);
-            double startValue = std::stod(numToken.lexeme);
-            return std::make_unique<RangePattern>(
-                Value(static_cast<int>(startValue)),
-                Value(static_cast<int>(endValue)),
-                inclusive
-            );
+            try {
+                double endValue = std::stod(previous().lexeme);
+                double startValue = std::stod(numToken.lexeme);
+                return std::make_unique<RangePattern>(
+                    Value(static_cast<int>(startValue)),
+                    Value(static_cast<int>(endValue)),
+                    inclusive
+                );
+            } catch (const std::exception&) {
+                error(numToken, "Invalid numeric literal in range pattern.");
+                throw std::runtime_error("Invalid numeric literal in range pattern.");
+            }
         }
 
-        if (isInt) {
-            return std::make_unique<LiteralPattern>(Value(std::stoi(numToken.lexeme)));
+        try {
+            if (isInt) {
+                return std::make_unique<LiteralPattern>(Value(std::stoi(numToken.lexeme)));
+            }
+            return std::make_unique<LiteralPattern>(Value(std::stod(numToken.lexeme)));
+        } catch (const std::exception&) {
+            error(numToken, "Invalid numeric literal in pattern.");
+            throw std::runtime_error("Invalid numeric literal in pattern.");
         }
-        return std::make_unique<LiteralPattern>(Value(std::stod(numToken.lexeme)));
     }
 
     // String literal pattern

@@ -278,7 +278,11 @@ Value Interpreter::evalExpr(const Expression* expr) {
             } else if (val.holds_alternative<bool>()) {
                 return val.get<bool>() ? 1 : 0;
             } else if (val.holds_alternative<std::string>()) {
-                return std::stoi(val.get<std::string>());
+                try {
+                    return std::stoi(val.get<std::string>());
+                } catch (const std::exception&) {
+                    throw std::runtime_error("Cannot cast string '" + val.get<std::string>() + "' to int");
+                }
             }
         } else if (targetType == "float" || targetType == "float32" || targetType == "float64") {
             if (val.holds_alternative<int>()) {
@@ -290,7 +294,11 @@ Value Interpreter::evalExpr(const Expression* expr) {
             } else if (val.holds_alternative<bool>()) {
                 return val.get<bool>() ? 1.0 : 0.0;
             } else if (val.holds_alternative<std::string>()) {
-                return std::stod(val.get<std::string>());
+                try {
+                    return std::stod(val.get<std::string>());
+                } catch (const std::exception&) {
+                    throw std::runtime_error("Cannot cast string '" + val.get<std::string>() + "' to float");
+                }
             }
         } else if (targetType == "bool") {
             return isTruthy(val);
@@ -663,7 +671,11 @@ Value Interpreter::evalExpr(const Expression* expr) {
         std::getline(std::cin, response);
 
         if (input->type == "int") {
-            return std::stoi(response);
+            try {
+                return std::stoi(response);
+            } catch (const std::exception&) {
+                throw std::runtime_error("input<int>: could not convert '" + response + "' to an integer");
+            }
         } else if (input->type == "bool") {
             return (response == "true" || response == "1");
         } else {

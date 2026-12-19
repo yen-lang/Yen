@@ -1,0 +1,60 @@
+// tests/test_robustness.yen - Regression tests for conversion crash sites
+//
+// Each of these used to abort the whole interpreter with an uncaught C++
+// exception (std::invalid_argument / std::out_of_range from stod/stoi),
+// which Yen try/catch could NOT intercept. They must now raise a normal,
+// catchable Yen runtime error instead.
+
+print "=== Robustness: numeric conversion guards ===";
+
+// 1. int()/float() conversion builtins on non-numeric input
+try {
+    let a = int("abc");
+    print "should not reach";
+} catch (e) {
+    print "caught int()";
+}
+
+// 2. `as int` / `as float` cast on non-numeric string
+try {
+    let b = "abc" as int;
+    print "should not reach";
+} catch (e) {
+    print "caught cast int";
+}
+try {
+    let c = "xyz" as float;
+    print "should not reach";
+} catch (e) {
+    print "caught cast float";
+}
+
+// 3. json_from_string on malformed / out-of-range number literals
+try {
+    let d = json_from_string("-");
+    print "should not reach";
+} catch (e) {
+    print "caught json bad number";
+}
+try {
+    let f = json_from_string("1e999999");
+    print "should not reach";
+} catch (e) {
+    print "caught json overflow";
+}
+
+// 4. encoding_hex_decode on invalid hex
+try {
+    let g = encoding_hex_decode("zz");
+    print "should not reach";
+} catch (e) {
+    print "caught hex_decode";
+}
+
+// Valid conversions still work
+print int("2026");                 // 2026
+print float("3.14");               // 3.14
+print (123 as float);              // 123
+print encoding_hex_decode("4869"); // Hi
+
+print "=== All robustness tests complete ===";
