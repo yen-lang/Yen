@@ -966,6 +966,43 @@ Value Interpreter::evalExpr(const Expression* expr) {
         if (auto getExpr = dynamic_cast<const GetExpr*>(callExpr->callee.get())) {
             Value object = evalExpr(getExpr->object.get());
 
+            // Methods from `impl Enum { ... }`: simple variants are ints, data
+            // variants are instances named `Enum.Variant`.
+            if (!enumNames.empty()) {
+                const std::string& method = getExpr->name;
+                std::string owner;
+                if (object.holds_alternative<int>()) {
+                    for (auto& en : enumNames)
+                        if (functions.count(en + "." + method)) { owner = en; break; }
+                } else if (object.holds_alternative<std::shared_ptr<ClassInstance>>()) {
+                    const std::string& cn = object.get<std::shared_ptr<ClassInstance>>()->className;
+                    auto dot = cn.find('.');
+                    if (dot != std::string::npos && enumNames.count(cn.substr(0, dot))) owner = cn.substr(0, dot);
+                }
+                auto mf = owner.empty() ? functions.end() : functions.find(owner + "." + method);
+                if (mf != functions.end()) {
+                    const FunctionStmt* m = mf->second;
+                    std::vector<Value> margs;
+                    for (auto& a : callExpr->arguments) margs.push_back(evalExpr(a.get()));
+                    auto previousEnv = environment;
+                    environment = std::make_shared<Environment>();
+                    environment->define("this", object);
+                    for (size_t i = 0; i < m->parameters.size() && i < margs.size(); ++i)
+                        environment->define(m->parameters[i], margs[i]);
+                    Value result;
+                    try {
+                        executeFunctionBody(m->body.get());
+                    } catch (const Value& rv) {
+                        result = rv;
+                    } catch (...) {
+                        environment = previousEnv;
+                        throw;
+                    }
+                    environment = previousEnv;
+                    return result;
+                }
+            }
+
             // Option / Result methods (None is null)
             {
                 bool isNone = object.holds_alternative<std::monostate>();
@@ -3348,6 +3385,7 @@ void Interpreter::execute(const Statement* stmt) {
     }
     // ---- EnumStmt ----
     else if (auto en = dynamic_cast<const EnumStmt*>(stmt)) {
+        enumNames.insert(en->name);
         // Create a ClassInstance to represent the enum itself (for Shape.Circle access)
         auto enumObj = std::make_shared<ClassInstance>();
         enumObj->className = "__enum__";

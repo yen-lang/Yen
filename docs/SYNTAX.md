@@ -341,6 +341,23 @@ match (shape) {
 }
 ```
 
+Enums can have methods, written in an `impl` block (`this` is the value):
+
+```yen
+enum Dir { North, East, South, West }
+impl Dir {
+    func turn_right() -> Dir {
+        match (this) {
+            Dir.North => return Dir.East;
+            Dir.East => return Dir.South;
+            Dir.South => return Dir.West;
+            Dir.West => return Dir.North;
+        }
+    }
+}
+print Dir.North.turn_right() == Dir.East;   // true
+```
+
 ## Traits and Trait Objects
 
 A trait lists methods; structs implement it with `impl Trait for Type`. A

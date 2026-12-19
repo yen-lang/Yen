@@ -6,6 +6,7 @@
 #include "yen/ast.h"
 #include "yen/value.h"
 #include <unordered_map>
+#include <set>
 #include <unordered_set>
 #include <string>
 #include <memory>
@@ -49,6 +50,7 @@ public:
 private:
     std::unordered_map<std::string, Value> variables;
     std::unordered_map<std::string, const FunctionStmt*> functions;
+    std::set<std::string> enumNames;  // for methods from `impl Enum { ... }`
     std::unordered_map<std::string, StructStmt*> structs;
     std::unordered_map<std::string, ClassStmt*> classes;
     // "Enum.Variant" -> parameter names, for printing and pattern matching

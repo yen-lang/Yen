@@ -269,6 +269,7 @@ public:
         llvm::GlobalVariable* names = nullptr;  // [N x ptr] variant names for printing
         // Enums with data are tagged unions: { i64 tag, [K x i64] payload }.
         bool hasData = false;
+        std::map<std::string, const FunctionStmt*> methods;  // impl Enum { ... }
         std::vector<std::vector<std::string>> fieldNames;
         std::vector<std::vector<Ty>> fieldTypes;
         std::vector<llvm::StructType*> variantTys;
@@ -419,7 +420,9 @@ public:
     };
 
     Ty thisTypeOf(const std::string& owner) {
-        return classes.count(owner) ? Ty::classT(owner) : Ty::structT(owner);
+        if (classes.count(owner)) return Ty::classT(owner);
+        if (enums.count(owner) && !structs.count(owner)) return Ty::enumT(owner);
+        return Ty::structT(owner);
     }
 
     // ======================================================================
@@ -2748,6 +2751,17 @@ public:
                 if (!im->traitName.empty()) applyTraitToClass(ci, im->traitName);
                 continue;
             }
+            if (enums.count(im->className) && !structs.count(im->className)) {
+                auto& ei = enums[im->className];
+                if (ei.generic) fail("methods on generic enums are not supported by yenc yet");
+                if (!im->traitName.empty()) fail("traits on enums are not supported by yenc yet; use `impl " + im->className + " { ... }`");
+                for (const auto& m : im->methods) {
+                    if (ei.methods.count(m->name))
+                        fail("method `" + im->className + "." + m->name + "` is defined more than once");
+                    ei.methods[m->name] = m.get();
+                }
+                continue;
+            }
             auto it = structs.find(im->className);
             if (it == structs.end()) fail("impl for unknown type `" + im->className + "`");
             for (const auto& m : im->methods) {
@@ -3413,6 +3427,11 @@ public:
             }
             Ty o = inferExpr(g->object.get(), env);
             if (o.k == Ty::Dyn) return dynMethodType(o, g->name, args, c);
+            if (o.k == Ty::Enum && enums.count(o.name)) {
+                auto& ei = enums[o.name];
+                auto m = ei.methods.find(g->name);
+                if (m != ei.methods.end()) return inferInstanceReturn(m->second, o.name, true, args, c);
+            }
             if (o.k == Ty::Struct) {
                 auto& si = structInfo(o.name);
                 auto m = si.methods.find(g->name);
@@ -5457,7 +5476,7 @@ public:
         if (dynamic_cast<const ThisExpr*>(e)) {
             if (!cur->thisPtr) fail("`this` used outside of a method");
             if (classes.count(cur->structName)) return TV(cur->thisPtr, Ty::classT(cur->structName));
-            return loadShared(cur->thisPtr, Ty::structT(cur->structName), "this");
+            return loadShared(cur->thisPtr, thisTypeOf(cur->structName), "this");
         }
         if (auto* is = dynamic_cast<const IsExpr*>(e)) return emitIs(is);
         if (auto* bin = dynamic_cast<const BinaryExpr*>(e)) return emitBinary(bin, hint);
@@ -5975,7 +5994,7 @@ public:
                 Ty ct = Ty::classT(cur->structName);
                 return {pinToSlot(TV(cur->thisPtr, ct)), ct, true, "this"};
             }
-            return {cur->thisPtr, Ty::structT(cur->structName), true, "this"};
+            return {cur->thisPtr, thisTypeOf(cur->structName), true, "this"};
         }
         if (auto* g = dynamic_cast<const GetExpr*>(e)) {
             bool isEnum = false;
@@ -6188,7 +6207,7 @@ public:
     // ======================================================================
     TV emitLambda(const LambdaExpr* lam) {
         Ty t = closureType(lam, [&](const std::string& n) -> Ty {
-            if (n == "this") return cur && cur->thisPtr ? Ty::structT(cur->structName) : Ty::unknown();
+            if (n == "this") return cur && cur->thisPtr ? thisTypeOf(cur->structName) : Ty::unknown();
             Var* v = lookupLocal(n);
             return v ? v->t : Ty::unknown();
         });
@@ -6865,6 +6884,11 @@ public:
                 return callClassMethod(o, g->name, args);
             }
             LV obj = emitLValue(g->object.get());
+            if (obj.t.k == Ty::Enum && enums.count(obj.t.name) && enums[obj.t.name].methods.count(g->name)) {
+                const FunctionStmt* m = enums[obj.t.name].methods[g->name];
+                std::vector<TV> args = evalArgs(m, c, obj.t.name);
+                return callInstance(m, obj.t.name, obj.ptr, args);
+            }
             if (obj.t.k == Ty::Struct) {
                 auto& si = structInfo(obj.t.name);
                 auto m = si.methods.find(g->name);

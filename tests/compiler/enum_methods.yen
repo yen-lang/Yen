@@ -1,0 +1,48 @@
+enum Dir { North, East, South, West }
+impl Dir {
+    func turn_right() -> Dir {
+        match (this) {
+            Dir.North => return Dir.East;
+            Dir.East => return Dir.South;
+            Dir.South => return Dir.West;
+            Dir.West => return Dir.North;
+        }
+    }
+    func is_vertical() -> bool { return this == Dir.North || this == Dir.South; }
+}
+enum Shape { Circle(r: float), Rect(w: float, h: float) }
+impl Shape {
+    func area() -> float {
+        match (this) {
+            Shape.Circle(r) => return 3.0 * r * r;
+            Shape.Rect(w, h) => return w * h;
+        }
+    }
+    func scaled(k: float) -> Shape {
+        match (this) {
+            Shape.Circle(r) => return Shape.Circle(r * k);
+            Shape.Rect(w, h) => return Shape.Rect(w * k, h * k);
+        }
+    }
+}
+var d = Dir.North;
+for i in 0..5 { d = d.turn_right(); }
+print d == Dir.East;
+print d.is_vertical();
+print Dir.South.turn_right().is_vertical();
+let shapes = [Shape.Circle(1.0), Shape.Rect(2.0, 3.0)];
+var total = 0.0;
+for s in shapes { total += s.scaled(2.0).area(); }
+print total;
+
+enum Msg { Text(body: string), Quit }
+impl Msg {
+    func describe(prefix: string) -> string {
+        match (this) {
+            Msg.Text(b) => return prefix + "text: " + b;
+            Msg.Quit => return prefix + "quit";
+        }
+    }
+}
+let inbox = [Msg.Text("hello"), Msg.Quit, Msg.Text("bye")];
+for m in inbox { print m.describe("> "); }
