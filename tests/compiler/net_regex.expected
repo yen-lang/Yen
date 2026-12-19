@@ -1,0 +1,11 @@
+true
+false
+#123
+none
+[1, 22, 333]
+hell0 w0rld
+[a, b, c, d]
+[user=ana id=42, ana, 42]
+echo: HI THERE
+server got: hi there
+connect failed: true

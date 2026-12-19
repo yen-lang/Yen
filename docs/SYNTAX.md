@@ -482,6 +482,32 @@ print str_pad_left("7", 3, "0"), str_reverse("abc"), str_count("banana", "an");
 print time_now(), time_timestamp();
 ```
 
+## Regular expressions and sockets
+
+```yen
+import 'regex';
+import 'net.socket';
+
+print regex_match("2024-12-18", "\\d{4}-\\d{2}-\\d{2}");   // true (whole string)
+print regex_find_all("a1 b22", "\\d+");                    // [1, 22]
+print regex_replace("hello", "l+", "L");                    // heLo
+print regex_captures("id=42", "id=(\\d+)");                // [id=42, 42]
+
+let server = socket_tcp();
+socket_bind(server, "127.0.0.1", 8080);
+socket_listen(server);
+let conn = socket_accept(server);          // [client, "address:port"]
+let client = conn[0];
+print socket_recv(client);
+socket_send(client, "hello\n");
+socket_close(client);
+```
+
+Patterns use ECMAScript syntax in both modes. With `yenc`, `regex_search`
+returns an `Option<string>` (the interpreter returns the text or null),
+`socket_accept` returns the tuple `(int, string)`, and socket failures are
+errors you can `catch`.
+
 ## Concurrency: goroutines and channels
 
 ```yen

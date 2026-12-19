@@ -48,7 +48,10 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Native standard library: JSON (`json_to_string`, typed `json_parse<T>` with
   generated encoders/decoders), files (`io_read_file`, `io_write_file`,
   `io_read_lines`, `fs_*`), OS (`os_exec`, `os_cwd`, `env_get`, ...), paths
-  (`path_*`), extra strings (`str_pad_left`, `str_count`, ...), time
+  (`path_*`), extra strings (`str_pad_left`, `str_count`, ...), time,
+  regular expressions (`regex_match/search/find_all/replace/split/captures`,
+  ECMAScript syntax) and TCP sockets (`socket_tcp/bind/listen/accept/connect/
+  send/recv/close`)
 - Goroutines and typed channels: `go f(args)`, `go closure(args)`,
   `atomic(n)` (`Atomic`: get/set/add/sub/inc/dec/cas) and `mutex()` (`Mutex`:
   lock/unlock/try_lock),

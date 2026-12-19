@@ -1376,6 +1376,158 @@ char* yen_json_finish(YenJson* j) {
     free(j);
     return r;
 }
+
+/* ---- TCP sockets (errors are raised as catchable YEN errors) ---- */
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+
+static int64_t yen_sock_fail(const char* what) {
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s: %s", what, strerror(errno));
+    yen_raise_c(buf);
+    return -1;
+}
+
+int64_t yen_socket_tcp(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return yen_sock_fail("socket_tcp");
+    return fd;
+}
+
+static int yen_resolve(const char* host, int port, struct sockaddr_in* addr) {
+    memset(addr, 0, sizeof *addr);
+    addr->sin_family = AF_INET;
+    addr->sin_port = htons((uint16_t)port);
+    if (!host[0] || !strcmp(host, "0.0.0.0")) { addr->sin_addr.s_addr = INADDR_ANY; return 1; }
+    if (inet_pton(AF_INET, host, &addr->sin_addr) == 1) return 1;
+    struct hostent* he = gethostbyname(host);
+    if (!he || !he->h_addr_list[0]) return 0;
+    memcpy(&addr->sin_addr, he->h_addr_list[0], sizeof addr->sin_addr);
+    return 1;
+}
+
+int8_t yen_socket_bind(int64_t fd, const char* host, int64_t port) {
+    struct sockaddr_in addr;
+    if (!yen_resolve(host, (int)port, &addr)) { yen_raise_c("socket_bind: unknown host"); return 0; }
+    int opt = 1;
+    setsockopt((int)fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+    if (bind((int)fd, (struct sockaddr*)&addr, sizeof addr) < 0) { yen_sock_fail("socket_bind"); return 0; }
+    return 1;
+}
+
+int8_t yen_socket_listen(int64_t fd, int64_t backlog) {
+    if (listen((int)fd, backlog > 0 ? (int)backlog : 16) < 0) { yen_sock_fail("socket_listen"); return 0; }
+    return 1;
+}
+
+/* Accepts a connection; *peer receives "address:port" (+1, "" on error). */
+int64_t yen_socket_accept(int64_t fd, char** peer) {
+    struct sockaddr_in addr;
+    socklen_t len = sizeof addr;
+    int c = accept((int)fd, (struct sockaddr*)&addr, &len);
+    if (c < 0) { *peer = yen_str_from_c(""); return yen_sock_fail("socket_accept"); }
+    char buf[64];
+    snprintf(buf, sizeof buf, "%s:%d", inet_ntoa(addr.sin_addr), (int)ntohs(addr.sin_port));
+    *peer = yen_str_from_c(buf);
+    return c;
+}
+
+int8_t yen_socket_connect(int64_t fd, const char* host, int64_t port) {
+    struct sockaddr_in addr;
+    if (!yen_resolve(host, (int)port, &addr)) { yen_raise_c("socket_connect: unknown host"); return 0; }
+    if (connect((int)fd, (struct sockaddr*)&addr, sizeof addr) < 0) { yen_sock_fail("socket_connect"); return 0; }
+    return 1;
+}
+
+int64_t yen_socket_send(int64_t fd, const char* data) {
+    size_t n = strlen(data), sent = 0;
+    while (sent < n) {
+        ssize_t k = send((int)fd, data + sent, n - sent, 0);
+        if (k < 0) return yen_sock_fail("socket_send");
+        sent += (size_t)k;
+    }
+    return (int64_t)sent;
+}
+
+char* yen_socket_recv(int64_t fd, int64_t maxlen) {
+    if (maxlen <= 0) maxlen = 4096;
+    char* buf = (char*)yen_xmalloc((size_t)maxlen);
+    ssize_t k = recv((int)fd, buf, (size_t)maxlen, 0);
+    char* r;
+    if (k < 0) { free(buf); yen_sock_fail("socket_recv"); return yen_str_from_c(""); }
+    r = yen_strndup(buf, (size_t)k);
+    free(buf);
+    return r;
+}
+
+int8_t yen_socket_close(int64_t fd) { return close((int)fd) == 0; }
 )YENRT";
+
+/* Regular expressions use std::regex (ECMAScript syntax, as in the
+   interpreter); this C++ part is compiled only for programs that use them. */
+static const char* YEN_RUNTIME_REGEX_SOURCE = R"YENRX(
+#include <regex>
+#include <string>
+#include <cstring>
+#include <cstdint>
+extern "C" {
+char* yen_str_from_c(const char* s);
+void* yen_array_new(int64_t elemSize, int64_t cap);
+void* yen_array_push_slot(void* a, int64_t elemSize);
+
+static bool yen_rx(const char* pat, std::regex& re) {
+    try { re = std::regex(pat); return true; } catch (...) { return false; }
+}
+static void* yen_strings(const std::vector<std::string>& v) {
+    void* a = yen_array_new(sizeof(char*), (int64_t)v.size());
+    for (auto& s : v) *(char**)yen_array_push_slot(a, sizeof(char*)) = yen_str_from_c(s.c_str());
+    return a;
+}
+int8_t yen_regex_match(const char* s, const char* pat) {
+    std::regex re;
+    return yen_rx(pat, re) && std::regex_match(s, re);
+}
+/* first match, or NULL */
+char* yen_regex_search(const char* s, const char* pat) {
+    std::regex re;
+    std::cmatch m;
+    if (!yen_rx(pat, re) || !std::regex_search(s, m, re)) return nullptr;
+    return yen_str_from_c(m[0].str().c_str());
+}
+void* yen_regex_find_all(const char* s, const char* pat) {
+    std::regex re;
+    std::vector<std::string> out;
+    if (yen_rx(pat, re)) {
+        std::string str(s);
+        for (std::sregex_iterator it(str.begin(), str.end(), re), end; it != end; ++it) out.push_back((*it)[0].str());
+    }
+    return yen_strings(out);
+}
+char* yen_regex_replace(const char* s, const char* pat, const char* repl) {
+    std::regex re;
+    if (!yen_rx(pat, re)) return yen_str_from_c(s);
+    return yen_str_from_c(std::regex_replace(std::string(s), re, std::string(repl)).c_str());
+}
+void* yen_regex_split(const char* s, const char* pat) {
+    std::regex re;
+    std::vector<std::string> out;
+    if (yen_rx(pat, re)) {
+        std::string str(s);
+        for (std::sregex_token_iterator it(str.begin(), str.end(), re, -1), end; it != end; ++it) out.push_back(it->str());
+    }
+    return yen_strings(out);
+}
+void* yen_regex_captures(const char* s, const char* pat) {
+    std::regex re;
+    std::cmatch m;
+    std::vector<std::string> out;
+    if (yen_rx(pat, re) && std::regex_search(s, m, re))
+        for (size_t i = 0; i < m.size(); ++i) out.push_back(m[i].str());
+    return yen_strings(out);
+}
+}
+)YENRX";
 
 #endif // YEN_RUNTIME_H

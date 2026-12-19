@@ -222,6 +222,7 @@ public:
     bool debugInfo = false;
     bool nativeCPU = false;
     bool overflowChecks = false;  // Rust-style: panic on integer overflow (debug builds)
+    bool usesRegex = false;       // link the C++ regex runtime
     std::vector<std::string> linkFlags;
     int curLine = 0;
 
@@ -2394,7 +2395,9 @@ public:
     }
 
     void collectImport(const std::string& path, const std::string& alias = "") {
-        if (path == "async") return;  // goroutines and channels are built into yenc
+        // Interpreter modules whose functions are built into yenc.
+        static const std::set<std::string> builtinModules = {"async", "regex", "net.socket", "os", "path", "math"};
+        if (builtinModules.count(path)) return;
         std::string here = importDirs.empty() ? sourceDir : importDirs.back();
         std::vector<std::string> candidates;
         auto pkg = packages.find(path);
@@ -3205,6 +3208,10 @@ public:
             Ty o = inferExpr(ix->listExpr.get(), env);
             if (o.k == Ty::Array || o.k == Ty::Map) return *o.elem;
             if (o.k == Ty::Str) return Ty::strT();
+            if (o.k == Ty::Tuple && isIntLiteral(ix->indexExpr.get())) {  // t[0] on a tuple
+                int64_t i = intLiteralValue(ix->indexExpr.get());
+                return i >= 0 && i < (int64_t)o.elems.size() ? o.elems[(size_t)i] : Ty::unknown();
+            }
             return Ty::unknown();
         }
         if (auto* sl = dynamic_cast<const SliceExpr*>(e)) return inferExpr(sl->object.get(), env);
@@ -3668,6 +3675,7 @@ public:
         if (name == "atomic") return Ty::atomicT();
         if (name == "mutex") return Ty::mutexT();
         if (auto sf = stdFns().find(name); sf != stdFns().end()) return stdRetType(sf->second.ret);
+        if (name == "socket_accept") return Ty::tupleT({Ty::intT(), Ty::strT()});
         if (name == "json_to_string" || name == "json_stringify") return Ty::strT();
         if (name == "is_null") return Ty::boolT();
         if (name.rfind("mem_get_", 0) == 0) return memType(name.substr(8));
@@ -4078,7 +4086,8 @@ public:
 
     // ---- native standard library: simple runtime calls
     // Signature letters: S string, I int, F float, B bool, A [string], V void.
-    struct StdFn { const char* rt; const char* params; char ret; };
+    // Flags: 'E' raises catchable errors (checked after the call), 'R' needs the regex runtime.
+    struct StdFn { const char* rt; const char* params; char ret; const char* flags = ""; };
     static const std::map<std::string, StdFn>& stdFns() {
         static const std::map<std::string, StdFn> m = {
             {"fs_exists", {"yen_fs_exists", "S", 'B'}},        {"os_exists", {"yen_fs_exists", "S", 'B'}},
@@ -4104,6 +4113,22 @@ public:
             {"str_from_char_code", {"yen_str_from_char_code", "I", 'S'}},
             {"str_char_code", {"yen_str_char_code", "SI", 'I'}},
             {"time_now", {"yen_time_now", "", 'F'}},           {"time_timestamp", {"yen_time_timestamp", "", 'I'}},
+            // regular expressions (ECMAScript syntax): regex_x(text, pattern, ...)
+            {"regex_match", {"yen_regex_match", "SS", 'B', "R"}},
+            {"regex_search", {"yen_regex_search", "SS", 'O', "R"}},
+            {"regex_find_all", {"yen_regex_find_all", "SS", 'A', "R"}},
+            {"regex_replace", {"yen_regex_replace", "SSS", 'S', "R"}},
+            {"regex_split", {"yen_regex_split", "SS", 'A', "R"}},
+            {"regex_captures", {"yen_regex_captures", "SS", 'A', "R"}},
+            // TCP sockets
+            {"socket_tcp", {"yen_socket_tcp", "", 'I', "E"}},
+            {"socket_bind", {"yen_socket_bind", "SSI", 'B', "E"}},  // fd is an int: see emitStdFn
+            {"socket_listen", {"yen_socket_listen", "II", 'B', "E"}},
+
+            {"socket_connect", {"yen_socket_connect", "ISI", 'B', "E"}},
+            {"socket_send", {"yen_socket_send", "IS", 'I', "E"}},
+            {"socket_recv", {"yen_socket_recv", "II", 'S', "E"}},
+            {"socket_close", {"yen_socket_close", "I", 'B'}},
         };
         return m;
     }
@@ -4115,6 +4140,7 @@ public:
             case 'F': return Ty::floatT();
             case 'B': return Ty::boolT();
             case 'A': return Ty::arrayT(Ty::strT());
+            case 'O': return Ty::optionT(Ty::strT());
             default: return Ty::voidT();
         }
     }
@@ -4124,8 +4150,13 @@ public:
         if (it == stdFns().end()) return false;
         const StdFn& f = it->second;
         std::string ps = f.params;
+        if (name == "socket_bind") ps = "ISI";
+        // Optional trailing arguments: socket_listen(fd[, backlog]), socket_recv(fd[, max]).
+        if ((name == "socket_listen" || name == "socket_recv") && a.size() == 1)
+            a.push_back(TV(ci64(name == "socket_recv" ? 4096 : 16), Ty::intT()));
         if (a.size() != ps.size())
             fail("`" + name + "` takes " + std::to_string(ps.size()) + " argument(s), got " + std::to_string(a.size()));
+        if (std::string(f.flags).find('R') != std::string::npos) usesRegex = true;
         std::vector<llvm::Type*> lts;
         std::vector<llvm::Value*> vs;
         for (size_t i = 0; i < ps.size(); ++i) {
@@ -4140,9 +4171,17 @@ public:
             }
         }
         Ty rt = stdRetType(f.ret);
-        llvm::Type* lr = f.ret == 'B' ? i8() : f.ret == 'V' ? llvm::Type::getVoidTy(*ctx) : llType(rt);
+        llvm::Type* lr = f.ret == 'B' ? i8() : f.ret == 'V' ? llvm::Type::getVoidTy(*ctx) :
+                         f.ret == 'O' ? ptrTy() : llType(rt);
+        if (std::string(f.flags).find('E') != std::string::npos) markErrorLine();
         llvm::Value* r = call(f.rt, lr, lts, vs);
-        if (f.ret == 'V') out = {nullptr, rt};
+        if (std::string(f.flags).find('E') != std::string::npos) checkError();
+        if (f.ret == 'O') {  // a nullable string -> Option<string>
+            llvm::Value* agg = llvm::Constant::getNullValue(llType(rt));
+            agg = b->CreateInsertValue(agg, b->CreateIsNotNull(r), {0});
+            agg = b->CreateInsertValue(agg, r, {1});
+            out = own(TV(agg, rt));
+        } else if (f.ret == 'V') out = {nullptr, rt};
         else if (f.ret == 'B') out = {fromI8(r), rt};
         else if (f.ret == 'S' || f.ret == 'A') out = own(TV(r, rt));
         else out = {r, rt};
@@ -5009,6 +5048,13 @@ public:
         if (auto* li = dynamic_cast<const ListExpr*>(e)) return emitList(li, hint);
         if (auto* ix = dynamic_cast<const IndexExpr*>(e)) {
             TV o = emitExpr(ix->listExpr.get());
+            if (o.t.k == Ty::Tuple) {
+                if (!isIntLiteral(ix->indexExpr.get())) fail("a tuple index must be a constant, e.g. `t[0]` or `t.0`");
+                size_t i = tupleIndex(o.t, std::to_string(intLiteralValue(ix->indexExpr.get())));
+                TV el(b->CreateExtractValue(o.v, {(unsigned)i}), o.t.elems[i]);
+                retainValue(el);
+                return own(el);
+            }
             if (o.t.k == Ty::Map) {
                 return loadShared(mapSlotOrPanic(o, ix->indexExpr.get()), *o.t.elem);
             }
@@ -6498,6 +6544,18 @@ public:
     bool emitBuiltin(const std::string& rawName, std::vector<TV>& a, TV& out) {
         std::string name = rawName;
         if (emitStdFn(name, a, out)) return true;
+        if (name == "socket_accept") {  // (client fd, "address:port"), like the interpreter's [fd, addr]
+            if (a.size() != 1 || !a[0].t.isInt()) fail("`socket_accept` takes a listening socket");
+            auto* addrSlot = entryAlloca(ptrTy(), "peer");
+            markErrorLine();
+            llvm::Value* fd = call("yen_socket_accept", i64(), {i64(), ptrTy()}, {intCast(a[0].v, a[0].t, Ty::intT()), addrSlot});
+            checkError();
+            Ty tt = Ty::tupleT({Ty::intT(), Ty::strT()});
+            llvm::Value* agg = llvm::UndefValue::get(llType(tt));
+            agg = b->CreateInsertValue(b->CreateInsertValue(agg, fd, {0}), b->CreateLoad(ptrTy(), addrSlot), {1});
+            out = own(TV(agg, tt));
+            return true;
+        }
         if (name == "json_to_string" || name == "json_stringify") {
             if (a.size() != 1) fail("`" + name + "` takes one value");
             out = jsonEncode(a[0]);
@@ -8166,8 +8224,19 @@ public:
         std::string sanFlags;
         if (san && *san && *san != '0')
             sanFlags = std::string(san) == "thread" ? " -g -fsanitize=thread" : " -g -fsanitize=address";
+        std::string rxSrc = path + ".yenrx.cpp";
+        std::string rxPart;
+        if (usesRegex) {
+            std::ofstream xf(rxSrc);
+            xf << YEN_RUNTIME_REGEX_SOURCE;
+#ifdef __APPLE__
+            rxPart = " -x c++ " + shellQuote(rxSrc) + " -x none -lc++";
+#else
+            rxPart = " -x c++ " + shellQuote(rxSrc) + " -x none -lstdc++";
+#endif
+        }
         std::string cmd = compiler + " -O2 -w" + sanFlags + " -o " + shellQuote(path) + " " + shellQuote(obj) +
-                          " -x c " + shellQuote(rtSrc) + " -x none -lm -lpthread";
+                          " -x c " + shellQuote(rtSrc) + rxPart + " -x none -lm -lpthread";
         for (auto& f : linkFlags) cmd += " " + f;
         int rc = std::system(cmd.c_str());
 #ifdef __APPLE__
@@ -8177,6 +8246,7 @@ public:
 #endif
         std::remove(obj.c_str());
         std::remove(rtSrc.c_str());
+        if (usesRegex) std::remove(rxSrc.c_str());
         if (rc != 0) {
             std::cerr << "yenc: linking failed (" << cmd << ")\n";
             return false;

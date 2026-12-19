@@ -4128,6 +4128,12 @@ void registerAllLibraries(std::unordered_map<std::string, Value>& globals) {
         std::string full = std::string("math_") + n;
         if (!globals.count(n) && globals.count(full)) globals[n] = globals[full];
     }
+    // Short string names, as in yenc.
+    for (const char* n : {"upper", "lower", "replace", "starts_with", "ends_with", "char_at", "index_of",
+                          "pad_left", "pad_right", "reverse_str"}) {
+        std::string full = std::string("str_") + n;
+        if (!globals.count(n) && globals.count(full)) globals[n] = globals[full];
+    }
 }
 
 } // namespace YenNative
