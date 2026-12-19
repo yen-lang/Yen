@@ -2314,6 +2314,7 @@ public:
         CodeGenImpl& g;
         std::string alias;
         std::set<std::string> decls;
+        std::function<void(CallExpr*)> onCall = nullptr;  // optional rewrite hook
         std::string q(const std::string& n) const { return decls.count(n) ? alias + "::" + n : n; }
         void name(std::string& n) const { n = q(n); }
         void type(std::string& t) const {  // rewrite identifiers inside a type string
@@ -2350,7 +2351,12 @@ public:
             if (auto* x = dynamic_cast<VariableExpr*>(e)) { name(x->name); if (!x->typeArgs.empty()) type(x->typeArgs); return; }
             if (auto* x = dynamic_cast<BinaryExpr*>(e)) { expr(x->left.get()); expr(x->right.get()); return; }
             if (auto* x = dynamic_cast<UnaryExpr*>(e)) { expr(x->right.get()); return; }
-            if (auto* x = dynamic_cast<CallExpr*>(e)) { expr(x->callee.get()); for (auto& a : x->arguments) expr(a.get()); return; }
+            if (auto* x = dynamic_cast<CallExpr*>(e)) {
+                if (onCall) onCall(x);
+                expr(x->callee.get());
+                for (auto& a : x->arguments) expr(a.get());
+                return;
+            }
             if (auto* x = dynamic_cast<GetExpr*>(e)) { expr(x->object.get()); return; }
             if (auto* x = dynamic_cast<IndexExpr*>(e)) { expr(x->listExpr.get()); expr(x->indexExpr.get()); return; }
             if (auto* x = dynamic_cast<SliceExpr*>(e)) { expr(x->object.get()); expr(x->start.get()); expr(x->end.get()); return; }
@@ -8737,6 +8743,37 @@ public:
         b->SetInsertPoint(endBB);
     }
 
+    // Calls to a variadic function pass the extra arguments as one array:
+    // sum(1, 2, ...xs) becomes sum([1, 2, ...xs]); sum(...xs) passes xs itself.
+    void packVariadicCalls(const std::vector<std::unique_ptr<Statement>>& program) {
+        Prefixer px{*this, "", {}};
+        px.onCall = [&](CallExpr* c) {
+            auto* v = dynamic_cast<VariableExpr*>(c->callee.get());
+            if (!v) return;
+            auto it = functions.find(v->name);
+            if (it == functions.end() || !it->second->variadic) return;
+            for (auto& nm : c->argumentNames)
+                if (!nm.empty()) { curLine = c->location.line; fail("a variadic function cannot take named arguments"); }
+            size_t fixed = it->second->parameters.size() - 1;
+            if (c->arguments.size() < fixed) return;  // reported as a missing argument
+            if (c->arguments.size() == fixed + 1) {
+                if (auto* sp = dynamic_cast<SpreadExpr*>(c->arguments.back().get())) {
+                    c->arguments.back() = std::move(sp->expression);  // f(...xs): pass the array
+                    return;
+                }
+            }
+            std::vector<std::unique_ptr<Expression>> rest;
+            for (size_t i = fixed; i < c->arguments.size(); ++i) rest.push_back(std::move(c->arguments[i]));
+            c->arguments.resize(fixed);
+            auto list = std::make_unique<ListExpr>(std::move(rest));
+            list->location = c->location;
+            c->arguments.push_back(std::move(list));
+            if (c->argumentNames.size() > c->arguments.size()) c->argumentNames.resize(c->arguments.size());
+        };
+        for (auto& st : program) px.stmt(st.get());
+        for (auto& ast : importedAsts) for (auto& st : ast) px.stmt(st.get());
+    }
+
     // ======================================================================
     // PROGRAM
     // ======================================================================
@@ -8744,6 +8781,7 @@ public:
         try {
             initDebugInfo();
             collect(program, true);
+            packVariadicCalls(program);
             // Built-in types of the standard library (unless the program declares them).
             if (!structs.count("HttpRequest") && !structs.count("HttpResponse") && !classes.count("HttpRequest")) {
                 static const char* prelude =

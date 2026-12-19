@@ -2604,6 +2604,14 @@ Value Interpreter::call(const Value& callee, std::vector<Value>& args) {
     if (callee.holds_alternative<const FunctionStmt*>()) {
         const FunctionStmt* func = callee.get<const FunctionStmt*>();
 
+        // func f(a, ...rest): the arguments after the fixed ones become one list
+        if (func->variadic && !func->parameters.empty() && args.size() + 1 >= func->parameters.size()) {
+            size_t fixed = func->parameters.size() - 1;
+            std::vector<Value> rest(args.begin() + (long)fixed, args.end());
+            args.resize(fixed);
+            args.push_back(Value(rest));
+        }
+
         // Fill in defaults for missing args
         if (args.size() < func->parameters.size()) {
             for (size_t i = args.size(); i < func->parameters.size(); ++i) {

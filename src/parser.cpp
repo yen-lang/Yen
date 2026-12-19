@@ -715,18 +715,24 @@ std::unique_ptr<Statement> Parser::functionStatement() {
     std::vector<std::string> paramTypes;
     std::vector<std::unique_ptr<Expression>> paramDefaults;
     bool hadDefault = false;
+    bool variadic = false;
 
     if (!check(TokenType::RParen)) {
         do {
+            if (variadic) error(peek(), "A variadic parameter (`...name`) must be the last one.");
+            bool rest = match(TokenType::DotDotDot);
             consume(TokenType::Identifier, "Expected parameter name.");
             params.push_back(tokens[current - 1].lexeme);
 
             // Optional type annotation: func add(a: int, b: int)
+            // For `...nums: int` the parameter is an array of that type.
             if (match(TokenType::Colon)) {
-                paramTypes.push_back(parseTypeName());
+                std::string t = parseTypeName();
+                paramTypes.push_back(rest ? "[" + t + "]" : t);
             } else {
                 paramTypes.push_back("");
             }
+            if (rest) variadic = true;
 
             // Optional default value: func foo(x, y = 10)
             if (match(TokenType::Assign)) {
@@ -762,6 +768,7 @@ std::unique_ptr<Statement> Parser::functionStatement() {
     auto fn = std::make_unique<FunctionStmt>(name, std::move(params), std::move(body), std::move(paramTypes), returnType, std::move(paramDefaults));
     fn->typeParams = typeParams;
     fn->typeBounds = typeBounds;
+    fn->variadic = variadic;
     return fn;
 }
 

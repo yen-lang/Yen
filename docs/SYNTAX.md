@@ -371,6 +371,27 @@ let mixed = [Circle(2.0), Square(3.0)];   // inferred as [dyn Shape]
 With `yenc`, a trait object is a reference-counted box and method calls
 dispatch through a switch over the implementing structs (closed world).
 
+## Variadic Functions
+
+The last parameter can collect any number of arguments into an array, and
+`...xs` passes an array's elements as arguments:
+
+```yen
+func sum(...nums: int) -> int {
+    var t = 0;
+    for n in nums { t += n; }
+    return t;
+}
+func log(level: string, ...parts: string) { print "[" + level + "] " + join(parts, " "); }
+
+print sum(1, 2, 3);        // 6
+print sum();               // 0
+let xs = [10, 20, 30];
+print sum(...xs);          // 60
+print sum(1, ...xs, 4);    // 65
+log("info", "server", "started");
+```
+
 ## Function Values
 
 `fn(param types) -> return type` is the type of any function value: a lambda

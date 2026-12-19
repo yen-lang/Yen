@@ -476,6 +476,7 @@ struct FunctionStmt : Statement {
     std::unique_ptr<Statement> body;
     std::vector<std::string> typeParams;  // func first<T>(...)
     std::map<std::string, std::vector<std::string>> typeBounds;  // T: Shape + Named
+    bool variadic = false;  // func sum(...nums: int): the last parameter collects the rest as an array
 
     FunctionStmt(std::string n, std::vector<std::string> params, std::unique_ptr<Statement> b,
                  std::vector<std::string> paramTypes = {}, std::string retType = "",
