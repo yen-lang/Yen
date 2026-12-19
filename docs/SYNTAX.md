@@ -341,6 +341,36 @@ match (shape) {
 }
 ```
 
+## Traits and Trait Objects
+
+A trait lists methods; structs implement it with `impl Trait for Type`. A
+trait name used as a type (also written `dyn Trait`) holds any struct that
+implements it, so different structs can live in one array:
+
+```yen
+trait Shape {
+    func area() -> float;
+    func name() -> string;
+}
+struct Circle { r: float; }
+struct Square { side: float; }
+impl Shape for Circle {
+    func area() -> float { return 3.14159 * this.r * this.r; }
+    func name() -> string { return "circle"; }
+}
+impl Shape for Square {
+    func area() -> float { return this.side * this.side; }
+    func name() -> string { return "square"; }
+}
+
+let shapes: [Shape] = [Circle(1.0), Square(2.0)];
+for s in shapes { print s.name() + ": " + str(s.area()); }
+let mixed = [Circle(2.0), Square(3.0)];   // inferred as [dyn Shape]
+```
+
+With `yenc`, a trait object is a reference-counted box and method calls
+dispatch through a switch over the implementing structs (closed world).
+
 ## Generics
 
 Unannotated functions are already generic (specialized per call). Type

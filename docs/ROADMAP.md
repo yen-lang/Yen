@@ -37,8 +37,10 @@ Done: **explicit generics**: `func first<T>(xs: [T]) -> T`, generic structs
 `struct Pair<A, B>` with methods, inferred or explicit type arguments.
 
 - Generic classes, trait bounds (`T: Display`); done: generic enums (`enum Tree<T>`)
-- **Trait bounds and dynamic dispatch**: `impl Display` statically, `dyn Display`
-  through vtables
+Done: **trait objects** for structs (`[Shape]`, `dyn Shape`), boxed and
+dispatched over the implementing structs.
+
+- Trait bounds on generic parameters (`func show<T: Display>(x: T)`)
 
 Done: **tuples** (`(a, b)`, `t.0`, `(int, string)` types, multiple return
 values, `zip`/`enumerate`, `for (k, v) in map`) and **destructuring**;

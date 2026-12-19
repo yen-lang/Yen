@@ -186,6 +186,10 @@ std::string Parser::parseTypeName() {
     if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
         match(TokenType::Bool) || match(TokenType::Str)) {
         std::string name = tokens[current - 1].lexeme;
+        if (name == "dyn" && check(TokenType::Identifier)) {  // trait object: dyn Shape
+            advance();
+            return "dyn " + previous().lexeme;
+        }
         if (match(TokenType::Less)) {  // generic type: Pair<int, string>
             name += "<";
             do {

@@ -1,0 +1,5 @@
+trait Shape { func area() -> float; }
+struct Circle { r: float; }
+struct Rock { w: float; }
+impl Shape for Circle { func area() -> float { return this.r; } }
+let s: Shape = Rock(1.0);

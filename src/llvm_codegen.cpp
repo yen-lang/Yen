@@ -65,7 +65,7 @@ namespace yen {
 struct ClosureInfo;
 
 struct Ty {
-    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple, Chan, Ptr, Atomic, Mutex };
+    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple, Chan, Ptr, Atomic, Mutex, Dyn };
     K k = Unknown;
     int bits = 64;
     bool sign = true;
@@ -96,6 +96,7 @@ struct Ty {
     static Ty chanT(const Ty& e) { Ty t; t.k = Chan; t.elem = std::make_shared<Ty>(e); return t; }
     static Ty ptrT() { Ty t; t.k = Ptr; return t; }
     static Ty atomicT() { Ty t; t.k = Atomic; return t; }
+    static Ty dynT(const std::string& trait) { Ty t; t.k = Dyn; t.name = trait; return t; }
     static Ty mutexT() { Ty t; t.k = Mutex; return t; }
 
     bool known() const;
@@ -137,7 +138,7 @@ bool Ty::operator==(const Ty& o) const {
     switch (k) {
         case Int: return bits == o.bits && sign == o.sign;
         case Float: return bits == o.bits;
-        case Struct: case Enum: case Class: return name == o.name;
+        case Struct: case Enum: case Class: case Dyn: return name == o.name;
         case Array: case Option: case Map: case Chan: return elem && o.elem && *elem == *o.elem;
         case Result: return *elem == *o.elem && *err == *o.err;
         case Closure: return clo->lam == o.clo->lam && clo->types == o.clo->types;
@@ -166,6 +167,7 @@ std::string Ty::str() const {
         case Chan: return "Chan<" + sub(elem) + ">";
         case Ptr: return "ptr";
         case Atomic: return "Atomic";
+        case Dyn: return "dyn " + name;
         case Mutex: return "Mutex";
         case Closure: {
             std::string r = "closure#" + std::to_string(clo->id);
@@ -609,7 +611,7 @@ public:
             case Ty::Result: return llvm::StructType::get(*ctx, {i1(), llType(*t.elem), llType(*t.err)});
             case Ty::Map: return ptrTy();
             case Ty::Chan: return ptrTy();
-            case Ty::Ptr: case Ty::Atomic: case Ty::Mutex: return ptrTy();
+            case Ty::Ptr: case Ty::Atomic: case Ty::Mutex: case Ty::Dyn: return ptrTy();
             case Ty::Closure: {
                 std::vector<llvm::Type*> caps;
                 for (auto& c : t.clo->types) caps.push_back(llType(c));
@@ -769,6 +771,126 @@ public:
         inst.llty->setBody({i64(), llvm::ArrayType::get(i64(), (maxSize + 7) / 8)});
         inst.resolved = true;
         return name;
+    }
+
+    // ---- trait objects (dyn Trait): a refcounted box { rc, i64 structId, pad, struct }
+    std::map<std::string, std::vector<std::string>> traitImpls;  // trait -> implementing structs
+    std::map<std::string, int64_t> structIds;
+    int64_t structId(const std::string& sn) {
+        auto it = structIds.find(sn);
+        if (it != structIds.end()) return it->second;
+        int64_t id = (int64_t)structIds.size() + 1;
+        structIds[sn] = id;
+        return id;
+    }
+    bool implementsTrait(const std::string& sn, const std::string& trait) {
+        auto it = traitImpls.find(trait);
+        return it != traitImpls.end() && std::find(it->second.begin(), it->second.end(), sn) != it->second.end();
+    }
+    // The single trait two different structs both implement ("" if none or several).
+    std::string commonTrait(const std::string& a, const std::string& b2) {
+        std::string found;
+        for (auto& [tr, impls] : traitImpls) {
+            if (std::find(impls.begin(), impls.end(), a) != impls.end() &&
+                std::find(impls.begin(), impls.end(), b2) != impls.end()) {
+                if (!found.empty()) return "";
+                found = tr;
+            }
+        }
+        return found;
+    }
+
+    TV boxDyn(const TV& v, const Ty& to) {
+        auto& si = structInfo(v.t.name);
+        uint64_t size = 16 + mod->getDataLayout().getTypeAllocSize(si.llty);
+        llvm::Value* box = call("yen_obj_alloc", ptrTy(), {i64()}, {ci64((int64_t)size)});
+        b->CreateStore(ci64(structId(v.t.name)), box);
+        TV payload = take(v);
+        b->CreateStore(payload.v, b->CreateGEP(i8(), box, ci64(16)));
+        return own(TV(box, to));
+    }
+
+    Ty dynMethodType(const Ty& o, const std::string& m, const std::vector<Ty>& args, const CallExpr* c) {
+        Ty r = Ty::unknown();
+        bool any = false;
+        for (auto& sn : traitImpls[o.name]) {
+            auto& si = structInfo(sn);
+            auto mt = si.methods.find(m);
+            if (mt == si.methods.end()) continue;
+            Ty t = inferInstanceReturn(mt->second, sn, true, args, c);
+            if (t.k == Ty::Unknown) return Ty::unknown();
+            r = any ? merge(r, t) : t;
+            any = true;
+        }
+        return r;
+    }
+
+    // obj.method(args) on a trait object: a switch over the implementing structs.
+    std::map<std::string, FnInstance> dynDispatchers;
+    TV callDyn(const TV& o, const std::string& m, std::vector<TV> args) {
+        const auto& impls = traitImpls[o.t.name];
+        if (impls.empty()) fail("no struct implements trait `" + o.t.name + "`");
+        std::vector<Ty> argTys;
+        for (auto& a : args) argTys.push_back(a.t);
+        Ty ret = dynMethodType(o.t, m, argTys, nullptr);
+        if (ret.k == Ty::Unknown) {
+            bool found = false;
+            for (auto& sn : impls) found = found || structInfo(sn).methods.count(m);
+            if (!found) fail("trait `" + o.t.name + "` has no method `" + m + "`");
+            fail("cannot infer the return type of `" + o.t.name + "." + m + "`; annotate it in the structs");
+        }
+        std::string key = "dyn." + o.t.name + "." + m + "(";
+        for (auto& t : argTys) key += t.str() + ",";
+        key += ")";
+        auto it = dynDispatchers.find(key);
+        if (it == dynDispatchers.end()) {
+            std::vector<llvm::Type*> lps{ptrTy()};
+            for (auto& t : argTys) lps.push_back(llType(t));
+            auto* ft = llvm::FunctionType::get(llType(ret), lps, false);
+            bool throws = false;
+            for (auto& sn : impls) {
+                auto mt = structInfo(sn).methods.find(m);
+                if (mt != structInfo(sn).methods.end() && throwingFns.count(mt->second)) throws = true;
+            }
+            FnInstance inst{nullptr, argTys, ret, true};
+            inst.throws = throws;
+            inst.fn = freshFn("yen." + key, ft, [&](llvm::Function* fn) {
+                cur->ret = ret;
+                cur->throws = throws;
+                llvm::Value* self = fn->getArg(0);
+                auto* bad = newBB("dyn.missing");
+                auto* sw = b->CreateSwitch(b->CreateLoad(i64(), self), bad);
+                for (auto& sn : impls) {
+                    auto& si = structInfo(sn);
+                    auto mt = si.methods.find(m);
+                    if (mt == si.methods.end()) continue;
+                    auto* bb = newBB("dyn." + sn);
+                    sw->addCase(llvm::cast<llvm::ConstantInt>(ci64(structId(sn))), bb);
+                    b->SetInsertPoint(bb);
+                    std::vector<TV> as;
+                    for (size_t i = 0; i < argTys.size(); ++i) as.push_back(TV(fn->getArg((unsigned)i + 1), argTys[i]));
+                    TV r = callInstance(mt->second, sn, b->CreateGEP(i8(), self, ci64(16)), as);
+                    if (ret.k == Ty::Void) {
+                        flushTemps(0);
+                        b->CreateRetVoid();
+                    } else {
+                        TV rv = take(implicitConvert(r, ret, "`" + m + "` result"));
+                        flushTemps(0);
+                        b->CreateRet(rv.v);
+                    }
+                }
+                b->SetInsertPoint(bad);
+                emitPanic(strConst("trait object has no `" + m + "` method"));
+                popScope();
+            });
+            it = dynDispatchers.emplace(key, inst).first;
+        }
+        std::vector<llvm::Value*> vs{o.v};
+        for (auto& a : args) vs.push_back(a.v);
+        llvm::Value* r = b->CreateCall(it->second.fn, vs);
+        if (it->second.throws) checkError();
+        if (ret.k == Ty::Void) return {nullptr, ret};
+        return own(TV(r, ret));
     }
 
     // The printed name of an enum: the template's name for instantiations.
@@ -1026,6 +1148,12 @@ public:
         if (structs.count(s) && structs[s].generic)
             fail("generic struct `" + s + "` needs type arguments (e.g. `" + s + "<int>`)");
         if (structs.count(s)) return Ty::structT(s);
+        if (s.rfind("dyn ", 0) == 0) {
+            std::string tn = s.substr(4);
+            if (!traits.count(tn)) fail("unknown trait `" + tn + "` in `" + s + "`");
+            return Ty::dynT(tn);
+        }
+        if (traits.count(s) && !structs.count(s) && !classes.count(s)) return Ty::dynT(s);
         if (enums.count(s) && enums[s].generic)
             fail("generic enum `" + s + "` needs type arguments (e.g. `" + s + "<int>`)");
         if (enums.count(s)) return Ty::enumT(s);
@@ -1448,6 +1576,7 @@ public:
     bool hasRC(const Ty& t) {
         switch (t.k) {
             case Ty::Str: case Ty::Array: case Ty::Map: case Ty::Class: case Ty::Chan: case Ty::Atomic: case Ty::Mutex:
+            case Ty::Dyn:
                 return true;
             case Ty::Option: return hasRC(*t.elem);
             case Ty::Result: return hasRC(*t.elem) || hasRC(*t.err);
@@ -1515,6 +1644,33 @@ public:
                 break;
             case Ty::Mutex:
                 call(retain ? "yen_retain" : "yen_mutex_release", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
+                break;
+            case Ty::Dyn:
+                if (retain) {
+                    call("yen_retain", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
+                } else {
+                    // Last reference: release the boxed struct's fields, then the box.
+                    auto* freeBB = llvm::BasicBlock::Create(*ctx, "dyn.free", f);
+                    auto* doneBB = llvm::BasicBlock::Create(*ctx, "dyn.done", f);
+                    b->CreateCondBr(fromI8(call("yen_dec_ref", i8(), {ptrTy()}, {v})), freeBB, doneBB);
+                    b->SetInsertPoint(freeBB);
+                    auto* endBB = llvm::BasicBlock::Create(*ctx, "dyn.freed", f);
+                    auto* sw = b->CreateSwitch(b->CreateLoad(i64(), v), endBB);
+                    for (auto& sn : traitImpls[t.name]) {
+                        if (!hasRC(Ty::structT(sn))) continue;
+                        auto* bb = llvm::BasicBlock::Create(*ctx, "dyn." + sn, f);
+                        sw->addCase(llvm::cast<llvm::ConstantInt>(ci64(structId(sn))), bb);
+                        b->SetInsertPoint(bb);
+                        auto& si = structInfo(sn);
+                        llvm::Value* payload = b->CreateLoad(si.llty, b->CreateGEP(i8(), v, ci64(16)));
+                        b->CreateCall(glue(Ty::structT(sn), false), {payload});
+                        b->CreateBr(endBB);
+                    }
+                    b->SetInsertPoint(endBB);
+                    call("yen_free_ref", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
+                    b->CreateBr(doneBB);
+                    b->SetInsertPoint(doneBB);
+                }
                 break;
             case Ty::Struct: {
                 auto& si = structInfo(t.name);
@@ -2087,6 +2243,7 @@ public:
             if (!im->traitName.empty()) {
                 auto tr = traits.find(im->traitName);
                 if (tr == traits.end()) fail("unknown trait `" + im->traitName + "`");
+                traitImpls[im->traitName].push_back(im->className);
                 for (const auto& d : tr->second->defaultMethods)
                     if (!it->second.methods.count(d->name)) it->second.methods[d->name] = d.get();
                 for (const auto& req : tr->second->requiredMethods)
@@ -2295,6 +2452,12 @@ public:
     Ty merge(const Ty& a, const Ty& b) {
         if (a.k == Ty::Unknown) return b;
         if (b.k == Ty::Unknown) return a;
+        if (a.k == Ty::Dyn && b.k == Ty::Struct && implementsTrait(b.name, a.name)) return a;
+        if (b.k == Ty::Dyn && a.k == Ty::Struct && implementsTrait(a.name, b.name)) return b;
+        if (a.k == Ty::Struct && b.k == Ty::Struct && a.name != b.name) {
+            std::string tr = commonTrait(a.name, b.name);
+            if (!tr.empty()) return Ty::dynT(tr);
+        }
         if (a.k != b.k) {
             if (a.isNum() && b.isNum()) return unifyNumeric(a, b, false, false, false);
             return a;
@@ -2694,6 +2857,7 @@ public:
                 }
             }
             Ty o = inferExpr(g->object.get(), env);
+            if (o.k == Ty::Dyn) return dynMethodType(o, g->name, args, c);
             if (o.k == Ty::Struct) {
                 auto& si = structInfo(o.name);
                 auto m = si.methods.find(g->name);
@@ -3799,6 +3963,11 @@ public:
     // Implicit conversion: widening only (plus anything -> same type).
     TV implicitConvert(const TV& v, const Ty& to, const std::string& what) {
         if (v.t == to) return v;
+        if (to.k == Ty::Dyn && v.t.k == Ty::Struct) {
+            if (!implementsTrait(v.t.name, to.name))
+                fail("struct `" + v.t.name + "` does not implement trait `" + to.name + "` (needed for " + what + ")");
+            return boxDyn(v, to);
+        }
         if (v.t.k == Ty::Class && to.k == Ty::Class && isSubclass(v.t.name, to.name)) {
             TV up = v;  // same object, seen as its base class
             up.t = to;
@@ -3946,6 +4115,25 @@ public:
             case Ty::Atomic:
                 return toStr(TV(call("yen_atomic_get", i64(), {ptrTy()}, {v.v}), Ty::intT()));
             case Ty::Mutex: return lit("Mutex");
+            case Ty::Dyn: {
+                llvm::Value* slot = entryAlloca(ptrTy(), "dyn.str");
+                auto* endBB = newBB("dyn.str.end");
+                b->CreateStore(strConst(v.t.name), slot);
+                auto* sw = b->CreateSwitch(b->CreateLoad(i64(), v.v), endBB);
+                for (auto& sn : traitImpls[v.t.name]) {
+                    auto* bb = newBB("dyn.str." + sn);
+                    sw->addCase(llvm::cast<llvm::ConstantInt>(ci64(structId(sn))), bb);
+                    b->SetInsertPoint(bb);
+                    size_t mark = cur->temps.size();
+                    auto& si = structInfo(sn);
+                    TV inner(b->CreateLoad(si.llty, b->CreateGEP(i8(), v.v, ci64(16))), Ty::structT(sn));
+                    b->CreateStore(take(toStr(inner)).v, slot);
+                    flushTemps(mark);
+                    b->CreateBr(endBB);
+                }
+                b->SetInsertPoint(endBB);
+                return own(TV(b->CreateLoad(ptrTy(), slot), Ty::strT()));
+            }
             case Ty::Tuple: {
                 TV str = lit("(");
                 for (size_t i = 0; i < v.t.elems.size(); ++i) {
@@ -5534,6 +5722,12 @@ public:
                     std::vector<TV> args = evalArgs(m->second, c);
                     return callInstance(m->second, ov->name, nullptr, args, /*isStatic=*/true);
                 }
+            }
+            if (typeOfNow(g->object.get()).k == Ty::Dyn) {
+                TV o = emitExpr(g->object.get());
+                std::vector<TV> args;
+                for (auto& a : c->arguments) args.push_back(emitExpr(a.get()));
+                return callDyn(o, g->name, args);
             }
             if (typeOfNow(g->object.get()).k == Ty::Class) {
                 TV o = emitExpr(g->object.get());

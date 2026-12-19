@@ -118,6 +118,12 @@ void yen_release_str(char* s) {
 
 int64_t yen_live_count(void) { return yen_live_objects; }
 
+/* Generic refcounted blocks (trait objects): allocate, drop a reference,
+   free the block once the payload has been released. */
+void* yen_obj_alloc(int64_t n) { return yen_rc_alloc((size_t)n); }
+int8_t yen_dec_ref(void* p) { return (int8_t)yen_rc_dec(p); }
+void yen_free_ref(void* p) { yen_rc_free(p); }
+
 /* -------------------------------------------------------------- strings */
 
 static char* yen_str_alloc(size_t n) {  /* n chars + NUL, refcounted */

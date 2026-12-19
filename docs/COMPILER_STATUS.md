@@ -30,7 +30,8 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Generic (monomorphized) functions, default and named arguments, return
   type inference (including recursion)
 - Structs with typed fields, methods, `init`, static methods, `impl` blocks,
-  traits with required and default methods
+  traits with required and default methods, and trait objects (`[Shape]`,
+  `dyn Shape`) with dynamic dispatch over structs
 - Growable bounds-checked arrays, strings, interpolation, slicing
 - `if`/`while`/`do-while`/`loop`/`for`/`repeat`/`match`/`switch`/ternary,
   `break`/`continue`, block-scoped `defer`, `assert`

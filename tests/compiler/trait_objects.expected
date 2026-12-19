@@ -1,0 +1,8 @@
+circle: 3.0
+square: 4.0
+label 'hi': 1.0
+8.0
+biggest: square
+2
+Square(side: 3.0)
+22.0
