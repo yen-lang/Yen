@@ -72,11 +72,64 @@ static void yen_leakcheck_init(void) {
     if (lc && *lc && *lc != '0') atexit(yen_leakcheck_report);
 }
 
+/* Small-object pool: blocks of up to 256 bytes are recycled through
+   per-thread free lists (one per 16-byte size class), so short-lived strings,
+   arrays and objects skip malloc/free. The header's `pad` keeps the class
+   (0 = plain malloc). Sanitizer builds use malloc directly so they still see
+   every use-after-free. */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define YEN_NO_POOL 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define YEN_NO_POOL 1
+#endif
+#endif
+#define YEN_POOL_CLASSES 16
+#define YEN_POOL_MAX_FREE 4096
+typedef struct YenFreeBlock { struct YenFreeBlock* next; } YenFreeBlock;
+static _Thread_local YenFreeBlock* yen_pool_free[YEN_POOL_CLASSES];
+static _Thread_local int yen_pool_count[YEN_POOL_CLASSES];
+
+static YenHdr* yen_block_alloc(size_t total) {
+#ifndef YEN_NO_POOL
+    if (total <= YEN_POOL_CLASSES * 16) {
+        int c = (int)((total + 15) / 16) - 1;
+        YenFreeBlock* b = yen_pool_free[c];
+        YenHdr* h;
+        if (b) {
+            yen_pool_free[c] = b->next;
+            yen_pool_count[c]--;
+            h = (YenHdr*)b;
+        } else {
+            h = (YenHdr*)yen_xmalloc((size_t)(c + 1) * 16);
+        }
+        h->pad = c + 1;
+        return h;
+    }
+#endif
+    YenHdr* h = (YenHdr*)yen_xmalloc(total);
+    h->pad = 0;
+    return h;
+}
+
+static void yen_block_free(YenHdr* h) {
+#ifndef YEN_NO_POOL
+    int64_t c = h->pad - 1;
+    if (c >= 0 && c < YEN_POOL_CLASSES && yen_pool_count[c] < YEN_POOL_MAX_FREE) {
+        YenFreeBlock* b = (YenFreeBlock*)h;
+        b->next = yen_pool_free[c];
+        yen_pool_free[c] = b;
+        yen_pool_count[c]++;
+        return;
+    }
+#endif
+    free(h);
+}
+
 static void* yen_rc_alloc(size_t n) {
     yen_leakcheck_init();
-    YenHdr* h = (YenHdr*)yen_xmalloc(sizeof(YenHdr) + n);
+    YenHdr* h = yen_block_alloc(sizeof(YenHdr) + n);
     h->rc = 1;
-    h->pad = 0;
     if (yen_mt()) __atomic_fetch_add(&yen_live_objects, 1, __ATOMIC_RELAXED);
     else yen_live_objects++;
     return h + 1;
@@ -109,7 +162,7 @@ static int yen_rc_dec(void* p) {
 static void yen_rc_free(void* p) {
     if (yen_mt()) __atomic_fetch_sub(&yen_live_objects, 1, __ATOMIC_RELAXED);
     else yen_live_objects--;
-    free(yen_hdr(p));
+    yen_block_free(yen_hdr(p));
 }
 
 void yen_release_str(char* s) {

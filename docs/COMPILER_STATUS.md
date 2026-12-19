@@ -25,7 +25,11 @@ String building: a chain of `+` on strings, and every `${...}` interpolation,
 is joined with a single allocation, and integers are formatted without
 printf. Building 3M strings like `"id-" + str(i) + "/" + str(i % 7) + "!"`
 plus an interpolation takes 0.44 s (1.33 s before). Small arrays (up to
-128 bytes of elements) live in the same allocation as their header. In allocation-heavy code
+128 bytes of elements) live in the same allocation as their header, and
+blocks of up to 256 bytes are recycled through per-thread free lists instead
+of going back to malloc (disabled in sanitizer builds, so ASan/TSan still see
+every use-after-free). With the pool, the string-building loop above takes
+0.35 s. In allocation-heavy code
 most of the remaining time is `malloc`/`free` itself; reference counting is
 under a tenth of it.
 
