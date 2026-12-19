@@ -160,7 +160,7 @@ std::string uriToPath(const std::string& uri) {
     return out;
 }
 
-struct Decl { std::string name, kind, uri; int line; };
+struct Decl { std::string name, kind, uri; int line; std::string text; };
 std::map<std::string, std::string> docs;  // uri -> text
 
 // Top-level declarations of a text, with their (1-based) lines.
@@ -173,9 +173,14 @@ std::vector<Decl> declarations(const std::string& text, const std::string& uri) 
     while (std::getline(in, line)) {
         ++n;
         std::smatch m;
-        if (std::regex_search(line, m, re)) out.push_back({m[3], m[2], uri, n});
+        std::string sig = line;
+        size_t brace = sig.find('{');
+        if (brace != std::string::npos) sig = sig.substr(0, brace);
+        while (!sig.empty() && isspace((unsigned char)sig.back())) sig.pop_back();
+        while (!sig.empty() && isspace((unsigned char)sig.front())) sig.erase(0, 1);
+        if (std::regex_search(line, m, re)) out.push_back({m[3], m[2], uri, n, sig});
         static const std::regex var(R"(^(let|var|const)\s+([A-Za-z_][A-Za-z0-9_]*))");
-        if (std::regex_search(line, m, var)) out.push_back({m[2], "variable", uri, n});
+        if (std::regex_search(line, m, var)) out.push_back({m[2], "variable", uri, n, sig});
     }
     return out;
 }
@@ -272,7 +277,7 @@ int runLanguageServer() {
         if (method == "initialize") {
             respond(msg["id"],
                     "{\"capabilities\":{\"textDocumentSync\":1,\"completionProvider\":{\"triggerCharacters\":[\".\"]},"
-                    "\"definitionProvider\":true},\"serverInfo\":{\"name\":\"yenc\",\"version\":\"0.1.0\"}}");
+                    "\"definitionProvider\":true,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"yenc\",\"version\":\"0.1.0\"}}");
         } else if (method == "textDocument/didOpen") {
             std::string uri = params["textDocument"]["uri"].str();
             docs[uri] = params["textDocument"]["text"].str();
@@ -312,6 +317,19 @@ int runLanguageServer() {
                 if (d.name != word || d.kind == "variable") continue;
                 result = "{\"uri\":" + quote(d.uri) + ",\"range\":{\"start\":{\"line\":" + std::to_string(d.line - 1) +
                          ",\"character\":0},\"end\":{\"line\":" + std::to_string(d.line - 1) + ",\"character\":0}}}";
+                break;
+            }
+            respond(msg["id"], result);
+        } else if (method == "textDocument/hover") {
+            std::string uri = params["textDocument"]["uri"].str();
+            std::string word = wordAt(docs[uri], params["position"]["line"].num(), params["position"]["character"].num());
+            std::string result = "null";
+            std::vector<Decl> all = declarations(docs[uri], uri);
+            for (auto& [u, text] : docs)
+                if (u != uri) for (auto& d : declarations(text, u)) all.push_back(d);
+            for (auto& d : all) {
+                if (d.name != word) continue;
+                result = "{\"contents\":{\"kind\":\"markdown\",\"value\":" + quote("```yen\n" + d.text + "\n```") + "}}";
                 break;
             }
             respond(msg["id"], result);

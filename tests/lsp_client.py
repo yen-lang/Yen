@@ -25,5 +25,7 @@ send({"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textD
 items = [i["label"] for i in read()["result"]["items"]]; print("completion has area/x/json_parse:", "area" in items, "x" in items, "json_parse" in items)
 send({"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":uri},"position":{"line":4,"character":8}}})
 print("definition:", read()["result"]["range"]["start"])
+send({"jsonrpc":"2.0","id":5,"method":"textDocument/hover","params":{"textDocument":{"uri":uri},"position":{"line":4,"character":8}}})
+print("hover:", read()["result"]["contents"]["value"].replace("\n", " | "))
 send({"jsonrpc":"2.0","id":4,"method":"shutdown"}); read()
 send({"jsonrpc":"2.0","method":"exit"}); print("exit code:", p.wait())
