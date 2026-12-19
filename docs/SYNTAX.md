@@ -410,7 +410,8 @@ func describe<T: Shape + Named>(x: T) -> string {
 struct Holder<T: Shape> { item: T; }
 ```
 
-Classes can be generic too (generic classes do not use inheritance yet):
+Classes can be generic too, and take part in inheritance
+(`class Scores extends Collection<int>`, `class Named<T> extends Collection<T>`):
 
 ```yen
 class Repository<T: Identified> {

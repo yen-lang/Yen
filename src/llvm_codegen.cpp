@@ -985,6 +985,7 @@ public:
         ci.setters = g.setters;
         ci.statics = g.statics;
         ci.base = baseName;
+        ci.parent = g.parent;  // resolved (with the type arguments) by prepareClass
         for (size_t i = 0; i < args.size(); ++i) ci.typeArgs[g.typeParams[i]] = args[i];
         ci.id = (int)classOrder.size();
         classes[name] = ci;
@@ -2218,8 +2219,6 @@ public:
             ci.parent = cl->parentName;
             ci.typeParams = cl->typeParams;
             ci.generic = !cl->typeParams.empty();
-            if (ci.generic && !cl->parentName.empty())
-                fail("generic class `" + cl->name + "` cannot extend another class yet");
             ci.id = ci.generic ? -1 : (int)classOrder.size();
             for (size_t i = 0; i < cl->methods.size(); ++i) {
                 ci.methods[cl->methods[i]->name] = cl->methods[i].get();
@@ -2737,7 +2736,8 @@ public:
                 fail("class `" + ci.name + "` does not implement `" + req + "` required by trait `" + traitName + "`");
     }
 
-    void prepareClass(const std::string& name, std::set<std::string>& visiting) {
+    // `name` by value: preparing may instantiate generic classes, which grows classOrder.
+    void prepareClass(std::string name, std::set<std::string>& visiting) {
         auto& ci = classes[name];
         if (ci.prepared) return;
         curLine = ci.decl->location.line;
@@ -2745,7 +2745,14 @@ public:
         visiting.insert(name);
         if (!ci.parent.empty()) {
             if (!classes.count(ci.parent)) fail("class `" + name + "` extends unknown class `" + ci.parent + "`");
-            if (classes[ci.parent].generic) fail("class `" + name + "` cannot extend generic class `" + ci.parent + "` yet");
+            if (classes[ci.parent].generic) {
+                // extends Stack<int> / extends Base<T>: the parent is an instantiation.
+                if (ci.decl->parentTypeArgs.empty())
+                    fail("class `" + name + "` extends generic class `" + ci.parent + "`; give its type arguments (e.g. `" +
+                         ci.parent + "<int>`)");
+                TypeParamScope sc(typeParamStack, ci.typeArgs);
+                ci.parent = parseType(ci.parent + ci.decl->parentTypeArgs).name;
+            }
             prepareClass(ci.parent, visiting);
             auto& pi = classes[ci.parent];
             ci.fields = pi.fields;
@@ -2773,7 +2780,8 @@ public:
 
     void prepareClasses() {
         std::set<std::string> visiting;
-        for (auto& n : classOrder) prepareClass(n, visiting);
+        std::vector<std::string> order = classOrder;  // instantiations append to classOrder
+        for (auto& n : order) prepareClass(n, visiting);
     }
 
     // Finds `method` on `cls` or its ancestors: {defining class, function}.
@@ -2803,8 +2811,13 @@ public:
     // `cls` and every class below it.
     std::vector<std::string> classFamily(const std::string& cls) {
         std::vector<std::string> out{cls};
-        for (size_t i = 0; i < out.size(); ++i)
-            for (auto& ch : classes[out[i]].children) out.push_back(ch);
+        std::set<std::string> seen{cls};
+
+        for (size_t i = 0; i < out.size(); ++i) {
+            std::vector<std::string> kids = classes[out[i]].children;  // copy: classes may change
+            for (auto& ch : kids)
+                if (seen.insert(ch).second) out.push_back(ch);
+        }
         return out;
     }
 
@@ -6209,7 +6222,8 @@ public:
                 if (!anyImpl) fail("class `" + o.t.name + "` has no method `" + g->name + "`");
                 const FunctionStmt* sig = m.second;
                 if (!sig) for (auto& sub : classFamily(o.t.name)) if (!sig) sig = findMethod(sub, g->name).second;
-                std::vector<TV> args = evalArgs(sig, c, o.t.name);
+                // Annotations are read in the defining class (it has the type arguments).
+                std::vector<TV> args = evalArgs(sig, c, m.second ? m.first : o.t.name);
                 return callClassMethod(o, g->name, args);
             }
             LV obj = emitLValue(g->object.get());
@@ -7922,7 +7936,8 @@ public:
             Env genv;
             genv.scopes.emplace_back();
             // Static class fields are globals named `Class.field`.
-            for (auto& cname : classOrder) {
+            std::vector<std::string> classList = classOrder;  // typing statics may instantiate classes
+            for (auto& cname : classList) {
                 for (auto& [fname, init] : classes[cname].decl->staticFields) {
                     curLine = classes[cname].decl->location.line;
                     Ty t = inferExpr(init.get(), genv);

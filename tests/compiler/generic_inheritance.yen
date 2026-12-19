@@ -1,0 +1,41 @@
+class Collection<T> {
+    let items: [T];
+    func add(x: T) { this.items.push(x); }
+    func size() -> int { return len(this.items); }
+    func describe() -> string { return "collection of " + str(this.size()); }
+}
+
+// A non-generic class built on an instantiation
+class Scores extends Collection<int> {
+    func total() -> int {
+        var t = 0;
+        for x in this.items { t += x; }
+        return t;
+    }
+    func describe() -> string { return "scores totaling " + str(this.total()); }
+}
+
+// A generic class extending a generic class
+class Named<T> extends Collection<T> {
+    let label: string;
+    func init(label: string) { this.label = label; }
+    func describe() -> string { return this.label + " (" + str(this.size()) + " items)"; }
+}
+
+let s = Scores();
+s.add(10);
+s.add(32);
+print s.total();
+print s.describe();
+
+let n: Named<string> = Named("fruits");
+n.add("apple");
+n.add("pear");
+print n.describe();
+print n.items;
+
+func show(c: Collection<int>) -> string { return c.describe(); }
+print show(s);
+let plain = Collection<int>();
+plain.add(1);
+print show(plain);

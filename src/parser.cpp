@@ -1091,10 +1091,19 @@ std::unique_ptr<Statement> Parser::classStatement() {
     auto classTypeBounds = lastTypeBounds;
 
     // Optional inheritance: class Dog extends Animal
-    std::string parentName;
+    std::string parentName, parentTypeArgs;
     if (match(TokenType::Extends)) {
         consume(TokenType::Identifier, "Expected parent class name after 'extends'.");
         parentName = tokens[current - 1].lexeme;
+        if (match(TokenType::Less)) {  // extends Stack<int> / extends Base<T>
+            parentTypeArgs = "<";
+            do {
+                if (parentTypeArgs.size() > 1) parentTypeArgs += ", ";
+                parentTypeArgs += parseTypeName();
+            } while (match(TokenType::Comma));
+            consumeTypeClose();
+            parentTypeArgs += ">";
+        }
     }
 
     // Optional trait implementation: class User impl Serializable, Loggable
@@ -1207,6 +1216,7 @@ std::unique_ptr<Statement> Parser::classStatement() {
     consume(TokenType::RBrace, "Expected '}' to close class.");
     auto classStmt = std::make_unique<ClassStmt>(className, std::move(fields), std::move(methods), parentName);
     classStmt->typeParams = classTypeParams;
+    classStmt->parentTypeArgs = parentTypeArgs;
     classStmt->typeBounds = classTypeBounds;
     classStmt->fieldAccess = std::move(fieldAccess);
     classStmt->fieldTypes = std::move(fieldTypes);

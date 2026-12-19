@@ -36,8 +36,8 @@ dispatch that works with generic methods, `super`, statics, properties,
 Done: **explicit generics**: `func first<T>(xs: [T]) -> T`, generic structs
 `struct Pair<A, B>` with methods, inferred or explicit type arguments.
 
-- Generic classes in inheritance hierarchies; done: generic enums (`enum Tree<T>`)
-  and generic classes (`class Box<T>`)
+Done: generic enums (`enum Tree<T>`) and generic classes (`class Box<T>`),
+including inheritance (`class Scores extends Collection<int>`).
 Done: **trait objects** for structs (`[Shape]`, `dyn Shape`), boxed and
 dispatched over the implementing structs.
 

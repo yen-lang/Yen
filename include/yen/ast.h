@@ -631,6 +631,7 @@ struct ClassStmt : Statement {
     std::vector<std::string> typeParams;  // class Box<T> { ... }
     std::map<std::string, std::vector<std::string>> typeBounds;
     std::string parentName;  // inheritance: class Dog extends Animal
+    std::string parentTypeArgs;  // class IntStack extends Stack<int> -> "<int>"
     std::vector<std::string> fields;
     std::vector<std::string> fieldTypes;      // `let x: int;` ("" = untyped)
     std::vector<std::shared_ptr<Expression>> fieldDefaults;  // `let x = 0;` (null = none)
