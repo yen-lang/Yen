@@ -428,8 +428,9 @@ once into `~/.yen/packages` (or `$YEN_HOME/packages`).
 `yenc lsp` is a Language Server: diagnostics from the compiler as you type,
 completion (keywords, builtins, names declared in the file), hover (the inferred
 type of variables and the inferred signature of functions), go to definition,
-find references and rename (identifiers, including uses inside `${...}`, across
-open files). Point any LSP client at it for `*.yen` files.
+find references and rename (scope-aware: a local changes only inside its
+function, a global everywhere except where a local shadows it; uses inside
+`${...}` included; across open files). Point any LSP client at it for `*.yen` files.
 
 Neovim (`init.lua`):
 

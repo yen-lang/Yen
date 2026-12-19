@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
 #include <memory>
 #include <regex>
 #include <cctype>
@@ -293,9 +294,109 @@ std::vector<std::pair<int, int>> occurrences(const std::string& text, const std:
     return out;
 }
 
+// ---- scopes for rename/references
+// A function's extent in the source (0-based positions, inclusive) and the
+// names it declares locally (parameters, let/var/const, for and destructuring
+// variables, catch/as bindings, lambda parameters).
+struct FnScope { std::pair<int, int> from, to; std::set<std::string> locals; };
+
+std::vector<FnScope> functionScopes(const std::string& text) {
+    std::stringstream quiet;
+    auto* old = std::cerr.rdbuf(quiet.rdbuf());
+    std::vector<Token> t;
+    try { Lexer lexer(text); t = lexer.tokenize(); } catch (...) {}
+    std::cerr.rdbuf(old);
+    std::vector<FnScope> out;
+    auto pos = [&](size_t i) { return std::make_pair(t[i].line - 1, t[i].column - 1); };
+    for (size_t i = 0; i + 1 < t.size(); ++i) {
+        if (t[i].type != TokenType::Func || t[i + 1].type != TokenType::Identifier) continue;
+        FnScope f;
+        f.from = pos(i);
+        size_t j = i + 2;
+        // parameters: identifiers directly after '(' or ',' at depth 1
+        if (j < t.size() && t[j].type == TokenType::Less)  // type parameters
+            while (j < t.size() && t[j].type != TokenType::LParen) j++;
+        int depth = 0;
+        for (; j < t.size(); ++j) {
+            if (t[j].type == TokenType::LParen) depth++;
+            else if (t[j].type == TokenType::RParen) { if (--depth == 0) break; }
+            else if (depth == 1 && t[j].type == TokenType::Identifier &&
+                     (t[j - 1].type == TokenType::LParen || t[j - 1].type == TokenType::Comma))
+                f.locals.insert(t[j].lexeme);
+        }
+        // body: from the first '{' to its matching '}'
+        while (j < t.size() && t[j].type != TokenType::LBrace) j++;
+        int braces = 0;
+        size_t k = j;
+        for (; k < t.size(); ++k) {
+            if (t[k].type == TokenType::LBrace) braces++;
+            else if (t[k].type == TokenType::RBrace && --braces == 0) break;
+            TokenType ty = t[k].type;
+            bool decl = ty == TokenType::Let || ty == TokenType::Var || ty == TokenType::Const ||
+                        ty == TokenType::For || ty == TokenType::Catch || ty == TokenType::As;
+            if (decl) {  // the following identifiers (also inside ( ... ) / [ ... ])
+                size_t m = k + 1;
+                if (m < t.size() && (t[m].type == TokenType::LParen || t[m].type == TokenType::LBracket)) {
+                    for (++m; m < t.size() && t[m].type != TokenType::RParen && t[m].type != TokenType::RBracket &&
+                              t[m].type != TokenType::In; ++m)
+                        if (t[m].type == TokenType::Identifier) f.locals.insert(t[m].lexeme);
+                } else if (m < t.size() && t[m].type == TokenType::Identifier) {
+                    f.locals.insert(t[m].lexeme);
+                }
+            }
+            if (ty == TokenType::Pipe && k + 1 < t.size() && t[k + 1].type == TokenType::Identifier) {
+                // lambda parameters |a, b|
+                for (size_t m = k + 1; m < t.size() && t[m].type != TokenType::Pipe; ++m)
+                    if (t[m].type == TokenType::Identifier) f.locals.insert(t[m].lexeme);
+            }
+        }
+        f.to = k < t.size() ? pos(k) : std::make_pair(1 << 30, 0);
+        out.push_back(f);
+        i = j;  // nested functions (methods) are found when the outer loop continues inside
+    }
+    return out;
+}
+
+// The innermost function containing a position, or null.
+const FnScope* scopeAt(const std::vector<FnScope>& scopes, std::pair<int, int> p) {
+    const FnScope* best = nullptr;
+    for (auto& f : scopes)
+        if (f.from <= p && p <= f.to && (!best || best->from < f.from)) best = &f;
+    return best;
+}
+
+// Occurrences of the symbol under the cursor, respecting local scopes:
+// a local is used only inside its function; a global everywhere except in
+// functions that declare a local of the same name.
+std::map<std::string, std::vector<std::pair<int, int>>> symbolOccurrences(const std::string& uri, long line, long ch,
+                                                                           std::string& word);
+
 std::string rangeJson(int line, int col, size_t len) {
     return "{\"start\":{\"line\":" + std::to_string(line) + ",\"character\":" + std::to_string(col) +
            "},\"end\":{\"line\":" + std::to_string(line) + ",\"character\":" + std::to_string(col + (int)len) + "}}";
+}
+
+std::map<std::string, std::vector<std::pair<int, int>>> symbolOccurrences(const std::string& uri, long line, long ch,
+                                                                           std::string& word) {
+    std::map<std::string, std::vector<std::pair<int, int>>> out;
+    word = wordAt(docs[uri], line, ch);
+    if (word.empty()) return out;
+    auto scopes = functionScopes(docs[uri]);
+    const FnScope* here = scopeAt(scopes, {(int)line, (int)ch});
+    if (here && here->locals.count(word)) {  // a local: only inside its function
+        for (auto& o : occurrences(docs[uri], word))
+            if (here->from <= o && o <= here->to) out[uri].push_back(o);
+        return out;
+    }
+    for (auto& [u, text] : docs) {
+        auto fs = functionScopes(text);
+        for (auto& o : occurrences(text, word)) {
+            const FnScope* f = scopeAt(fs, o);
+            if (f && f->locals.count(word)) continue;  // shadowed by a local there
+            out[u].push_back(o);
+        }
+    }
+    return out;
 }
 
 const std::vector<std::string>& keywords() {
@@ -393,12 +494,13 @@ int runLanguageServer() {
             respond(msg["id"], result);
         } else if (method == "textDocument/references" || method == "textDocument/rename") {
             std::string uri = params["textDocument"]["uri"].str();
-            std::string word = wordAt(docs[uri], params["position"]["line"].num(), params["position"]["character"].num());
+            std::string word;
+            auto occ = symbolOccurrences(uri, params["position"]["line"].num(), params["position"]["character"].num(), word);
             if (word.empty()) { respond(msg["id"], "null"); continue; }
             if (method == "textDocument/references") {
                 std::string locs;
-                for (auto& [u, text] : docs)
-                    for (auto& [l, c] : occurrences(text, word)) {
+                for (auto& [u, list] : occ)
+                    for (auto& [l, c] : list) {
                         if (!locs.empty()) locs += ",";
                         locs += "{\"uri\":" + quote(u) + ",\"range\":" + rangeJson(l, c, word.size()) + "}";
                     }
@@ -406,9 +508,9 @@ int runLanguageServer() {
             } else {
                 std::string newName = params["newName"].str();
                 std::string changes;
-                for (auto& [u, text] : docs) {
+                for (auto& [u, list] : occ) {
                     std::string edits;
-                    for (auto& [l, c] : occurrences(text, word)) {
+                    for (auto& [l, c] : list) {
                         if (!edits.empty()) edits += ",";
                         edits += "{\"range\":" + rangeJson(l, c, word.size()) + ",\"newText\":" + quote(newName) + "}";
                     }

@@ -109,6 +109,7 @@ if command -v python3 >/dev/null 2>&1; then
        && grep -q "hover: .*func area(w: float, h: float) -> float" <<< "$out" \
        && grep -q "hover var: .*total: float" <<< "$out" && grep -q "hover fn: .*func half(n: int) -> float" <<< "$out" \
        && grep -q "references: \[(0, 4), (1, 6), (2, 11)\]" <<< "$out" && grep -q "rename edits: 3 True" <<< "$out" \
+       && grep -q "scoped local: \[(1, 8), (2, 11)\]" <<< "$out" && grep -q "scoped global: \[(8, 4), (10, 6)\]" <<< "$out" \
        && grep -q "exit code: 0" <<< "$out"; then
         report PASS "lsp/session"
     else

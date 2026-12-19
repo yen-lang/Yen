@@ -38,5 +38,11 @@ print("references:", sorted((r["range"]["start"]["line"], r["range"]["start"]["c
 send({"jsonrpc":"2.0","id":9,"method":"textDocument/rename","params":{"textDocument":{"uri":uri},"position":{"line":1,"character":7},"newName":"total"}})
 edits = read()["result"]["changes"][uri]
 print("rename edits:", len(edits), all(e["newText"] == "total" for e in edits))
+scoped = 'func a(x) {\n    let n = x + 1;\n    return n;\n}\nfunc b() {\n    let n = 5;\n    return n * 2;\n}\nlet total = 3;\nfunc c(total) { return total; }\nprint total + a(1) + b() + c(2);\n'
+send({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":7},"contentChanges":[{"text":scoped}]}}); read()
+send({"jsonrpc":"2.0","id":10,"method":"textDocument/rename","params":{"textDocument":{"uri":uri},"position":{"line":2,"character":12},"newName":"m"}})
+print("scoped local:", sorted((e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in read()["result"]["changes"][uri]))
+send({"jsonrpc":"2.0","id":11,"method":"textDocument/references","params":{"textDocument":{"uri":uri},"position":{"line":10,"character":7},"context":{"includeDeclaration":True}}})
+print("scoped global:", sorted((r["range"]["start"]["line"], r["range"]["start"]["character"]) for r in read()["result"]))
 send({"jsonrpc":"2.0","id":4,"method":"shutdown"}); read()
 send({"jsonrpc":"2.0","method":"exit"}); print("exit code:", p.wait())
