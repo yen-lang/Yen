@@ -628,6 +628,8 @@ enum class AccessModifier { Public, Private };
 
 struct ClassStmt : Statement {
     std::string name;
+    std::vector<std::string> typeParams;  // class Box<T> { ... }
+    std::map<std::string, std::vector<std::string>> typeBounds;
     std::string parentName;  // inheritance: class Dog extends Animal
     std::vector<std::string> fields;
     std::vector<std::string> fieldTypes;      // `let x: int;` ("" = untyped)

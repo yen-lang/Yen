@@ -410,6 +410,21 @@ func describe<T: Shape + Named>(x: T) -> string {
 struct Holder<T: Shape> { item: T; }
 ```
 
+Classes can be generic too (generic classes do not use inheritance yet):
+
+```yen
+class Repository<T: Identified> {
+    let items: [T];
+    func add(item: T) { this.items.push(item); }
+    func find(id: int) -> Option<T> {
+        for it in this.items { if (it.id() == id) { return Some(it); } }
+        return None;
+    }
+}
+let users: Repository<User> = Repository();
+let b = Box(41);              // Box<int>, from init's parameter
+```
+
 Enums can be generic too:
 
 ```yen

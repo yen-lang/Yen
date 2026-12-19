@@ -1000,19 +1000,21 @@ Value Interpreter::evalExpr(const Expression* expr) {
                     }
 
                     Value result;
+                    bool returned = false;
                     try {
                         execute(method->body.get());
                         result = Value();
                     } catch (const Value& returnValue) {
                         result = returnValue;
+                        returned = true;
                     }
 
                     currentClassName = savedClassName;
                     environment = previousEnv;
 
-                    // Method chaining: if method returns null (no explicit return) and
-                    // method is not init/toString, return 'this' for chaining
-                    if (result.holds_alternative<std::monostate>() &&
+                    // Method chaining: a method that ends without `return` gives
+                    // back `this` (an explicit `return None;` stays None).
+                    if (!returned && result.holds_alternative<std::monostate>() &&
                         getExpr->name != "init" && getExpr->name != "toString") {
                         return Value(instance);
                     }

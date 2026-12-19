@@ -292,6 +292,11 @@ public:
         llvm::StructType* llty = nullptr;
         llvm::Function* dropFn = nullptr;
         bool fixed = false, fixing = false, prepared = false;
+        // Generics: `class Box<T>` is a template, `Box<int>` an instantiation.
+        std::vector<std::string> typeParams;
+        bool generic = false;
+        std::string base;
+        std::map<std::string, Ty> typeArgs;
         int fieldIndex(const std::string& f) const {
             for (size_t i = 0; i < fields.size(); ++i) if (fields[i] == f) return (int)i;
             return -1;
@@ -299,7 +304,32 @@ public:
     };
     std::map<std::string, ClassInfo> classes;
     std::vector<std::string> classOrder;  // declaration order (class ids)
-    llvm::GlobalVariable* classNames = nullptr;
+    llvm::GlobalVariable* classNames = nullptr;  // placeholder until finishClassNames()
+
+    llvm::GlobalVariable* classNamesTable() {
+        if (!classNames)
+            classNames = new llvm::GlobalVariable(*mod, ptrTy(), true, llvm::GlobalValue::PrivateLinkage,
+                                                  llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx)),
+                                                  "yen.classnames.pending");
+        return classNames;
+    }
+
+    // Class names for printing, indexed by class id (instantiations print the template name).
+    void finishClassNames() {
+        if (!classNames) return;
+        std::vector<llvm::Constant*> names;
+        for (auto& n : classOrder) {
+            auto& ci = classes[n];
+            names.push_back(strConst(unqualified(ci.base.empty() ? n : ci.base)));
+        }
+        if (names.empty()) names.push_back(strConst(""));
+        auto* at = llvm::ArrayType::get(ptrTy(), names.size());
+        auto* table = new llvm::GlobalVariable(*mod, at, true, llvm::GlobalValue::PrivateLinkage,
+                                               llvm::ConstantArray::get(at, names), "yen.classnames");
+        classNames->replaceAllUsesWith(table);
+        classNames->eraseFromParent();
+        classNames = table;
+    }
     std::map<std::string, EnumInfo> enums;
     std::map<std::string, const TraitStmt*> traits;
     std::map<std::string, ExternFn> externs;
@@ -376,6 +406,7 @@ public:
         ci.fixing = true;
         int savedLine = curLine;
         curLine = ci.decl->location.line;
+        TypeParamScope tpScope(typeParamStack, ci.typeArgs);
         auto ownInit = ci.methods.find("init");
         bool hasOwnInit = ownInit != ci.methods.end() && ownInit->second->body;
         // No init anywhere: constructor arguments fill the fields in order.
@@ -927,6 +958,82 @@ public:
         return own(TV(r, ret));
     }
 
+    // `Box` + [int] -> "Box<int>": a class of its own (id, layout, methods).
+    std::string instantiateClass(const std::string& baseName, const std::vector<Ty>& args) {
+        auto& g = classes[baseName];
+        if (args.size() != g.typeParams.size())
+            fail("`" + baseName + "` takes " + std::to_string(g.typeParams.size()) + " type argument(s), got " +
+                 std::to_string(args.size()));
+        std::string name = baseName + "<";
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (!args[i].known()) fail("cannot instantiate `" + baseName + "` with an unknown type");
+            name += (i ? ", " : "") + args[i].str();
+        }
+        name += ">";
+        if (classes.count(name)) return name;
+        if (!g.decl->typeBounds.empty()) {
+            std::map<std::string, Ty> m;
+            for (size_t i = 0; i < args.size(); ++i) m[g.typeParams[i]] = args[i];
+            checkBounds(g.decl->typeBounds, m, "`" + baseName + "`");
+        }
+        ClassInfo ci;
+        ci.decl = g.decl;
+        ci.name = name;
+        ci.methods = g.methods;
+        ci.privateMethods = g.privateMethods;
+        ci.getters = g.getters;
+        ci.setters = g.setters;
+        ci.statics = g.statics;
+        ci.base = baseName;
+        for (size_t i = 0; i < args.size(); ++i) ci.typeArgs[g.typeParams[i]] = args[i];
+        ci.id = (int)classOrder.size();
+        classes[name] = ci;
+        classOrder.push_back(name);
+        for (auto& tr : classTraits[baseName]) classTraits[name].insert(tr);
+        std::set<std::string> visiting;
+        prepareClass(name, visiting);
+        return name;
+    }
+
+    // Which instantiation `Name(args)` of a generic class builds.
+    std::string classCtorName(const std::string& name, const CallExpr* c, const std::vector<Ty>& args, const Ty* hint,
+                              bool forEmit) {
+        auto& g = classes[name];
+        if (!g.generic) return name;
+        auto* v = dynamic_cast<const VariableExpr*>(c->callee.get());
+        if (v && !v->typeArgs.empty()) return parseType(name + v->typeArgs).name;
+        if (hint && hint->k == Ty::Class && classes.count(hint->name) && classes[hint->name].base == name) return hint->name;
+        std::map<std::string, Ty> bound;
+        auto init = g.methods.find("init");
+        for (size_t i = 0; i < args.size(); ++i) {
+            std::string nm = i < c->argumentNames.size() ? c->argumentNames[i] : "";
+            std::string ann;
+            if (init != g.methods.end()) {
+                const FunctionStmt* f = init->second;
+                size_t k = i;
+                if (!nm.empty()) {
+                    auto pit = std::find(f->parameters.begin(), f->parameters.end(), nm);
+                    k = pit == f->parameters.end() ? f->parameters.size() : (size_t)(pit - f->parameters.begin());
+                }
+                if (k < f->parameterTypes.size()) ann = f->parameterTypes[k];
+            } else if (i < g.decl->fieldTypes.size()) {
+                ann = g.decl->fieldTypes[i];
+            }
+            unifyAnn(ann, args[i], g.typeParams, bound);
+        }
+        std::vector<Ty> targs;
+        for (auto& tp : g.typeParams) {
+            auto b2 = bound.find(tp);
+            if (b2 == bound.end()) {
+                if (!forEmit) return "";
+                fail("cannot infer the type parameter `" + tp + "` of class `" + name + "`; write `" + name +
+                     "<...>(...)` or annotate the variable");
+            }
+            targs.push_back(b2->second);
+        }
+        return instantiateClass(name, targs);
+    }
+
     // The printed name of an enum: the template's name for instantiations.
     std::string enumDisplay(const std::string& name) {
         auto it = enums.find(name);
@@ -1044,6 +1151,8 @@ public:
         if (!structName.empty()) {
             auto it = structs.find(structName);
             if (it != structs.end()) m = it->second.typeArgs;
+            auto ct = classes.find(structName);
+            if (ct != classes.end()) m = ct->second.typeArgs;
         }
         if (fn && !fn->typeParams.empty()) {
             std::map<std::string, Ty> bound;
@@ -1174,7 +1283,8 @@ public:
             auto ge = enums.find(baseName);
             bool isStruct = g != structs.end() && g->second.generic;
             bool isEnum = ge != enums.end() && ge->second.generic;
-            if (!isStruct && !isEnum) fail("`" + baseName + "` is not a generic type");
+            bool isClass = classes.count(baseName) && classes[baseName].generic;
+            if (!isStruct && !isEnum && !isClass) fail("`" + baseName + "` is not a generic type");
             std::vector<Ty> args;
             std::string rest = s.substr(lt + 1, s.size() - lt - 2);
             while (!rest.empty()) {
@@ -1183,6 +1293,7 @@ public:
                 rest = r;
             }
             if (isEnum) return Ty::enumT(instantiateEnum(baseName, args));
+            if (isClass) return Ty::classT(instantiateClass(baseName, args));
             return Ty::structT(instantiateStruct(baseName, args));
         }
         if (structs.count(s) && structs[s].generic)
@@ -1197,6 +1308,8 @@ public:
         if (enums.count(s) && enums[s].generic)
             fail("generic enum `" + s + "` needs type arguments (e.g. `" + s + "<int>`)");
         if (enums.count(s)) return Ty::enumT(s);
+        if (classes.count(s) && classes[s].generic)
+            fail("generic class `" + s + "` needs type arguments (e.g. `" + s + "<int>`)");
         if (classes.count(s)) return Ty::classT(s);
         fail("unknown type `" + s + "`");
     }
@@ -2097,7 +2210,11 @@ public:
             ci.decl = cl;
             ci.name = cl->name;
             ci.parent = cl->parentName;
-            ci.id = (int)classOrder.size();
+            ci.typeParams = cl->typeParams;
+            ci.generic = !cl->typeParams.empty();
+            if (ci.generic && !cl->parentName.empty())
+                fail("generic class `" + cl->name + "` cannot extend another class yet");
+            ci.id = ci.generic ? -1 : (int)classOrder.size();
             for (size_t i = 0; i < cl->methods.size(); ++i) {
                 ci.methods[cl->methods[i]->name] = cl->methods[i].get();
                 if (i < cl->methodAccess.size() && cl->methodAccess[i] == AccessModifier::Private)
@@ -2107,7 +2224,7 @@ public:
             for (auto& st : cl->setters) ci.setters[st->name] = st.get();
             for (auto& sm : cl->staticMethods) ci.statics[sm->name] = sm.get();
             classes[cl->name] = ci;
-            classOrder.push_back(cl->name);
+            if (!ci.generic) classOrder.push_back(cl->name);
         } else {
             if (topFile) mainStmts.push_back(s);
         }
@@ -2564,14 +2681,7 @@ public:
             }
         }
 
-        // Class name table (dynamic class names for printing).
-        if (!classOrder.empty()) {
-            std::vector<llvm::Constant*> names;
-            for (auto& n : classOrder) names.push_back(strConst(unqualified(n)));
-            auto* at = llvm::ArrayType::get(ptrTy(), names.size());
-            classNames = new llvm::GlobalVariable(*mod, at, true, llvm::GlobalValue::PrivateLinkage,
-                                                  llvm::ConstantArray::get(at, names), "yen.classnames");
-        }
+        // The class name table is built at the end (generic instantiations add classes).
 
         // Enum name tables for printing.
         for (auto& [name, ei] : enums) {
@@ -2629,6 +2739,7 @@ public:
         visiting.insert(name);
         if (!ci.parent.empty()) {
             if (!classes.count(ci.parent)) fail("class `" + name + "` extends unknown class `" + ci.parent + "`");
+            if (classes[ci.parent].generic) fail("class `" + name + "` cannot extend generic class `" + ci.parent + "` yet");
             prepareClass(ci.parent, visiting);
             auto& pi = classes[ci.parent];
             ci.fields = pi.fields;
@@ -2639,6 +2750,7 @@ public:
         }
         ci.ownStart = ci.fields.size();
         const ClassStmt* cl = ci.decl;
+        TypeParamScope tpScope(typeParamStack, ci.typeArgs);
         for (size_t i = 0; i < cl->fields.size(); ++i) {
             if (ci.fieldIndex(cl->fields[i]) >= 0) continue;  // redeclared inherited field
             ci.fields.push_back(cl->fields[i]);
@@ -3144,8 +3256,14 @@ public:
                 if (classes.count(v->name)) {
                     bool allKnown = true;
                     for (auto& a : args) allKnown = allKnown && a.known();
-                    if (allKnown) fixClass(v->name, &args);
-                    return Ty::classT(v->name);
+                    std::string cn = v->name;
+                    if (classes[cn].generic) {
+                        if (!allKnown) return Ty::unknown();
+                        cn = classCtorName(cn, c, args, nullptr, false);
+                        if (cn.empty()) return Ty::unknown();
+                    }
+                    if (allKnown) fixClass(cn, &args);
+                    return Ty::classT(cn);
                 }
                 Ty a0 = args.empty() ? Ty::unknown() : args[0];
                 if (v->name == "Some") return Ty::optionT(a0);
@@ -5722,7 +5840,7 @@ public:
         auto [initOwner, initFn] = findMethod(name, "init");
         std::vector<TV> args;
         if (initFn) {
-            args = evalArgs(initFn, c);
+            args = evalArgs(initFn, c, name);
         } else {
             for (auto& a : c->arguments) args.push_back(emitExpr(a.get()));
         }
@@ -5867,7 +5985,7 @@ public:
         }
         auto& ci = fixedClass(v.t.name);
         if (ci.decl->isDataClass) {
-            TV str = lit(v.t.name + "(");
+            TV str = lit(unqualified(ci.base.empty() ? v.t.name : ci.base) + "(");
             for (size_t i = 0; i < ci.fields.size(); ++i) {
                 str = cat(str, lit((i ? ", " : "") + ci.fields[i] + ": "));
                 Ty ft;
@@ -5877,7 +5995,7 @@ public:
             return cat(str, lit(")"));
         }
         llvm::Value* id = b->CreateLoad(i64(), v.v);
-        llvm::Value* nm = b->CreateLoad(ptrTy(), b->CreateGEP(classNames->getValueType(), classNames, {ci64(0), id}));
+        llvm::Value* nm = b->CreateLoad(ptrTy(), b->CreateGEP(ptrTy(), classNamesTable(), id));
         return cat(cat(lit("{instance of "), TV(nm, Ty::strT())), lit("}"));
     }
 
@@ -5985,9 +6103,11 @@ public:
                 Ty pt;
                 {
                     auto it = owner.empty() ? structs.end() : structs.find(owner);
+                    auto ct = owner.empty() ? classes.end() : classes.find(owner);
                     TypeParamScope sc(typeParamStack, it != structs.end() ? it->second.typeArgs
-                                                                          : (typeParamStack.empty() ? std::map<std::string, Ty>{}
-                                                                                                    : typeParamStack.back()));
+                                                      : ct != classes.end() ? ct->second.typeArgs
+                                                      : (typeParamStack.empty() ? std::map<std::string, Ty>{}
+                                                                                : typeParamStack.back()));
                     pt = parseType(ann);
                 }
                 out.push_back(emitAs(ex, pt, "argument `" + fn->parameters[i] + "`"));
@@ -6024,7 +6144,16 @@ public:
                 }
                 return emitConstructor(sn, c);
             }
-            if (!shadowed && classes.count(v->name)) return emitNew(v->name, c);
+            if (!shadowed && classes.count(v->name)) {
+                std::string cn = v->name;
+                if (classes[cn].generic) {
+                    std::vector<Ty> argTys;
+                    Env env = envFromCurrent();
+                    for (auto& a : c->arguments) argTys.push_back(inferExpr(a.get(), env));
+                    cn = classCtorName(cn, c, argTys, hint, true);
+                }
+                return emitNew(cn, c);
+            }
             if (!shadowed && functions.count(v->name)) {
                 const FunctionStmt* fn = functions[v->name];
                 std::vector<TV> args = evalArgs(fn, c);
@@ -6074,7 +6203,7 @@ public:
                 if (!anyImpl) fail("class `" + o.t.name + "` has no method `" + g->name + "`");
                 const FunctionStmt* sig = m.second;
                 if (!sig) for (auto& sub : classFamily(o.t.name)) if (!sig) sig = findMethod(sub, g->name).second;
-                std::vector<TV> args = evalArgs(sig, c);
+                std::vector<TV> args = evalArgs(sig, c, o.t.name);
                 return callClassMethod(o, g->name, args);
             }
             LV obj = emitLValue(g->object.get());
@@ -7904,6 +8033,7 @@ public:
             return false;
         }
 
+        finishClassNames();
         if (dib) dib->finalize();
         std::string err;
         llvm::raw_string_ostream os(err);

@@ -41,7 +41,7 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Enums with data (tagged unions), nested patterns, guards, struct patterns,
   and exhaustiveness checking for enums, `Option`, `Result` and `bool`
 - String-keyed maps `{string: V}` (insertion ordered)
-- Generics: `struct Stack<T>`, `struct Pair<A, B>`, `enum Tree<T>`, `func first<T>(xs: [T])`,
+- Generics: `struct Stack<T>`, `struct Pair<A, B>`, `enum Tree<T>`, `class Box<T>`, `func first<T>(xs: [T])`,
   trait bounds (`<T: Shape + Named>`) checked at each instantiation,
   type arguments inferred from constructor arguments or annotations, or
   explicit (`Stack<int>(...)`); each instantiation is monomorphized

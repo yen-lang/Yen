@@ -1087,6 +1087,8 @@ std::unique_ptr<Statement> Parser::structStatement() {
 std::unique_ptr<Statement> Parser::classStatement() {
     consume(TokenType::Identifier, "Expected class name.");
     std::string className = tokens[current - 1].lexeme;
+    std::vector<std::string> classTypeParams = parseTypeParams();
+    auto classTypeBounds = lastTypeBounds;
 
     // Optional inheritance: class Dog extends Animal
     std::string parentName;
@@ -1204,6 +1206,8 @@ std::unique_ptr<Statement> Parser::classStatement() {
 
     consume(TokenType::RBrace, "Expected '}' to close class.");
     auto classStmt = std::make_unique<ClassStmt>(className, std::move(fields), std::move(methods), parentName);
+    classStmt->typeParams = classTypeParams;
+    classStmt->typeBounds = classTypeBounds;
     classStmt->fieldAccess = std::move(fieldAccess);
     classStmt->fieldTypes = std::move(fieldTypes);
     classStmt->fieldDefaults = std::move(fieldDefaults);

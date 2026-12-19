@@ -1,0 +1,51 @@
+trait Identified { func id() -> int; }
+
+class Repository<T: Identified> {
+    let items: [T];
+    let name: string;
+
+    func init(name: string) {
+        this.name = name;
+    }
+
+    func add(item: T) { this.items.push(item); }
+
+    func find(id: int) -> Option<T> {
+        for it in this.items {
+            if (it.id() == id) { return Some(it); }
+        }
+        return None;
+    }
+
+    func count() -> int { return len(this.items); }
+}
+
+class Box<T> {
+    let value: T;
+    func init(v: T) { this.value = v; }
+    func get() -> T { return this.value; }
+    func set(v: T) { this.value = v; }
+    func describe() -> string { return "Box(" + str(this.value) + ")"; }
+}
+
+struct User { uid: int; name: string; }
+impl Identified for User { func id() -> int { return this.uid; } }
+
+let users: Repository<User> = Repository("users");
+users.add(User(1, "ana"));
+users.add(User(2, "bia"));
+print users.count();
+match (users.find(2)) {
+    Some(u) => { print "found " + u.name; }
+    None => { print "missing"; }
+}
+print users.find(9);
+
+let b = Box(41);
+b.set(b.get() + 1);
+print b.describe();
+let s = Box("text");
+print s.get();
+let explicit = Box<float>(1.5);
+print explicit.get() * 2.0;
+print b;
