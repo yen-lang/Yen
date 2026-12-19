@@ -479,6 +479,17 @@ go (|x| { print x; })(42);  // closures can be started too
 wait_all();                 // wait for every goroutine
 ```
 
+`select` waits on several channels at once and runs the first arm that is
+ready (arms are tried in order):
+
+```yen
+select {
+    recv(jobs) as job => { handle(job); }
+    send(results, last) => { print "delivered"; }
+    timeout(100) => { print "nothing for 100 ms"; }   // or: default => { ... }
+}
+```
+
 Shared state between goroutines uses an atomic counter or a mutex:
 
 ```yen

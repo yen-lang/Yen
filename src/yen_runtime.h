@@ -781,10 +781,47 @@ void yen_wait_all(void) {
 
 void yen_sleep_ms(int64_t ms) { if (ms > 0) usleep((useconds_t)(ms * 1000)); }
 
+/* select: every channel operation bumps a global epoch and wakes waiters,
+   so a select can sleep until something may have become ready. */
+static pthread_mutex_t yen_sel_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t yen_sel_cv = PTHREAD_COND_INITIALIZER;
+static uint64_t yen_sel_epoch = 0;
+static void yen_sel_notify(void) {
+    pthread_mutex_lock(&yen_sel_mtx);
+    yen_sel_epoch++;
+    pthread_cond_broadcast(&yen_sel_cv);
+    pthread_mutex_unlock(&yen_sel_mtx);
+}
+uint64_t yen_select_epoch(void) {
+    pthread_mutex_lock(&yen_sel_mtx);
+    uint64_t e = yen_sel_epoch;
+    pthread_mutex_unlock(&yen_sel_mtx);
+    return e;
+}
+/* Waits until the epoch moves past `seen` (1) or the deadline in ms since
+   the epoch of yen_time_now passes (0). deadline < 0: no deadline. */
+int8_t yen_select_wait(uint64_t seen, double deadline_ms) {
+    pthread_mutex_lock(&yen_sel_mtx);
+    int8_t woke = 1;
+    while (yen_sel_epoch == seen) {
+        if (deadline_ms < 0) { pthread_cond_wait(&yen_sel_cv, &yen_sel_mtx); continue; }
+        struct timespec ts;
+        ts.tv_sec = (time_t)(deadline_ms / 1000.0);
+        ts.tv_nsec = (long)((deadline_ms - (double)ts.tv_sec * 1000.0) * 1e6);
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        if (pthread_cond_timedwait(&yen_sel_cv, &yen_sel_mtx, &ts) != 0) {
+            woke = yen_sel_epoch != seen;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&yen_sel_mtx);
+    return woke;
+}
+
 typedef struct {
     pthread_mutex_t mtx;
     pthread_cond_t not_empty, not_full, taken;
-    int64_t cap, esz, head, count, closed;
+    int64_t cap, esz, head, count, closed, waiting;
     uint64_t sent, received;
     void (*drop)(void*);
     char* buf;
@@ -799,7 +836,7 @@ YenChan* yen_chan_new(int64_t cap, int64_t esz, void (*drop)(void*)) {
     pthread_cond_init(&c->taken, NULL);
     c->cap = cap;
     c->esz = esz;
-    c->head = c->count = c->closed = 0;
+    c->head = c->count = c->closed = c->waiting = 0;
     c->sent = c->received = 0;
     c->drop = drop;
     c->buf = (char*)yen_xmalloc((size_t)((cap ? cap : 1) * esz));
@@ -817,16 +854,49 @@ int8_t yen_chan_send(YenChan* c, const void* val) {
     c->count++;
     uint64_t ticket = ++c->sent;
     pthread_cond_signal(&c->not_empty);
+    yen_sel_notify();
     if (c->cap == 0)  /* rendezvous: wait for a receiver */
         while (c->received < ticket && !c->closed) pthread_cond_wait(&c->taken, &c->mtx);
     pthread_mutex_unlock(&c->mtx);
     return 1;
 }
 
+/* Non-blocking send: moves *val in only if there is room now (for an
+   unbuffered channel: a receiver is already waiting). */
+int8_t yen_chan_try_send(YenChan* c, const void* val) {
+    int64_t slots = c->cap ? c->cap : 1;
+    pthread_mutex_lock(&c->mtx);
+    int ok = !c->closed && c->count < slots && (c->cap > 0 || c->waiting > c->count);
+    if (ok) {
+        memcpy(c->buf + ((c->head + c->count) % slots) * c->esz, val, (size_t)c->esz);
+        c->count++;
+        c->sent++;
+        pthread_cond_signal(&c->not_empty);
+    }
+    pthread_mutex_unlock(&c->mtx);
+    if (ok) yen_sel_notify();
+    return (int8_t)ok;
+}
+
+/* Closed and drained: a receive can never succeed again. */
+int8_t yen_chan_done(YenChan* c) {
+    pthread_mutex_lock(&c->mtx);
+    int8_t d = c->closed && c->count == 0;
+    pthread_mutex_unlock(&c->mtx);
+    return d;
+}
+
 static int8_t yen_chan_take(YenChan* c, void* out, int block) {
     int64_t slots = c->cap ? c->cap : 1;
     pthread_mutex_lock(&c->mtx);
-    while (block && c->count == 0 && !c->closed) pthread_cond_wait(&c->not_empty, &c->mtx);
+    if (block && c->count == 0 && !c->closed) {
+        c->waiting++;
+        pthread_mutex_unlock(&c->mtx);
+        yen_sel_notify();  /* a select may now be able to send to us */
+        pthread_mutex_lock(&c->mtx);
+        while (c->count == 0 && !c->closed) pthread_cond_wait(&c->not_empty, &c->mtx);
+        c->waiting--;
+    }
     if (c->count == 0) { pthread_mutex_unlock(&c->mtx); return 0; }
     memcpy(out, c->buf + c->head * c->esz, (size_t)c->esz);
     c->head = (c->head + 1) % slots;
@@ -835,6 +905,7 @@ static int8_t yen_chan_take(YenChan* c, void* out, int block) {
     pthread_cond_signal(&c->not_full);
     pthread_cond_broadcast(&c->taken);
     pthread_mutex_unlock(&c->mtx);
+    yen_sel_notify();
     return 1;
 }
 
@@ -850,6 +921,7 @@ void yen_chan_close(YenChan* c) {
     pthread_cond_broadcast(&c->not_full);
     pthread_cond_broadcast(&c->taken);
     pthread_mutex_unlock(&c->mtx);
+    yen_sel_notify();
 }
 
 int64_t yen_chan_len(YenChan* c) {

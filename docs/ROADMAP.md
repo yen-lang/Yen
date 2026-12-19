@@ -77,7 +77,7 @@ Done: **goroutines and typed channels** in `yenc` (`go`, `chan<T>`,
 `for v in ch`, `wait_all`), atomic reference counts once threads start,
 ThreadSanitizer builds (`YENC_SANITIZE=thread`).
 
-- `Send`/`Sync`-style checks (today a value shared between goroutines and mutated by both is a data race, as in Go), `select`; done: atomics and mutexes
+- `Send`/`Sync`-style checks (today a value shared between goroutines and mutated by both is a data race, as in Go), done: atomics, mutexes and `select`
 - Debug info for structs, arrays and maps (today: numbers, bools, strings)
 - Debug info for generic instantiations; done: exact integer literals up to u64 max
 - A package registry and version resolution (semver); done: the project tool

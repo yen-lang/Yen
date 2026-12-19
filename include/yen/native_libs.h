@@ -126,6 +126,10 @@ namespace Async {
     void goroutineStarted();
     void goroutineFinished();
     void waitAll();
+    // select support: non-blocking operations on a channel id.
+    bool trySend(int id, const Value& v);
+    bool tryRecv(int id, Value& out);
+    bool isDone(int id);  // closed and drained
     bool isSyncHandle(int id);  // atomic(n) / mutex() handles
     Value callSyncMethod(int id, const std::string& method, std::vector<Value>& args);
 }

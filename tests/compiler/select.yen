@@ -1,0 +1,64 @@
+import 'async';
+
+func ticker(out: Chan<int>, n: int) {
+    for i in 0..n {
+        out.send(i);
+        sleep(2);
+    }
+    out.close();
+}
+
+func announcer(out: Chan<string>, msgs: [string]) {
+    for m in msgs {
+        out.send(m);
+        sleep(3);
+    }
+    out.close();
+}
+
+let nums = chan<int>(0);
+let words = chan<string>(0);
+go ticker(nums, 5);
+go announcer(words, ["a", "b", "c"]);
+
+var gotNums = 0;
+var gotWords: [string] = [];
+var open = 2;
+while (open > 0) {
+    select {
+        recv(nums) as n => { gotNums += n; }
+        recv(words) as w => { gotWords.push(w); }
+        timeout(50) => { open = 0; }
+    }
+    if (gotNums == 10 && len(gotWords) == 3) { open = 0; }
+}
+print gotNums;
+print len(gotWords);
+
+// default: nothing ready
+let empty = chan<int>(1);
+select {
+    recv(empty) as v => { print "got ${v}"; }
+    default => { print "nothing ready"; }
+}
+
+// send arm into a buffered channel
+let out = chan<string>(1);
+select {
+    send(out, "hello") => { print "sent"; }
+    default => { print "full"; }
+}
+select {
+    send(out, "again") => { print "sent again"; }
+    default => { print "full"; }
+}
+print out.recv();
+
+// timeout
+let silent = chan<int>(0);
+let t0 = time_now();
+select {
+    recv(silent) as v => { print v; }
+    timeout(30) => { print "timed out"; }
+}
+print time_now() - t0 >= 29.0;

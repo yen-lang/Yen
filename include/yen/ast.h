@@ -860,6 +860,19 @@ struct ExtendStmt : Statement {
     DEFINE_ACCEPT();
 };
 
+// select { recv(ch) as v => {...}  send(ch, x) => {...}  timeout(ms) => {...}  default => {...} }
+struct SelectArm {
+    enum Kind { Recv, Send, Timeout, Default } kind = Default;
+    std::unique_ptr<Expression> channel;  // recv/send
+    std::unique_ptr<Expression> value;    // send value, or timeout milliseconds
+    std::string binding;                  // recv ... as name ("" = discard)
+    std::unique_ptr<Statement> body;
+};
+struct SelectStmt : Statement {
+    std::vector<SelectArm> arms;
+    void accept(StatementVisitor&) const override {}
+};
+
 // let {name, age} = person;
 struct ObjectDestructureLetStmt : Statement {
     std::vector<std::string> fieldNames;

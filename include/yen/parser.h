@@ -43,6 +43,7 @@ private:
     // Parses a type name: int, i32, u8, f64, string, Point, [int], [[f64]]
     bool isTypeStart();
     std::string parseTypeName();
+    std::unique_ptr<Statement> selectStatement();
     std::vector<std::string> parseTypeParams();  // <T, U> after a declaration name
     bool genericCallAhead();                     // `Name<...>(` at the current `<`
     void consumeTypeClose();

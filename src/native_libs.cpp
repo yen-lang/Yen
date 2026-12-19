@@ -3003,6 +3003,35 @@ namespace Async {
         return true;
     }
 
+    static std::shared_ptr<Channel> findChannel(int id) {
+        std::lock_guard<std::mutex> lock(registryMutex);
+        auto it = channels.find(id);
+        if (it == channels.end()) throw std::runtime_error("select: not a channel.");
+        return it->second;
+    }
+    bool trySend(int id, const Value& v) {
+        auto ch = findChannel(id);
+        std::lock_guard<std::mutex> lock(ch->mtx);
+        if (ch->closed || (ch->capacity > 0 && ch->buffer.size() >= ch->capacity)) return false;
+        ch->buffer.push(v);
+        ch->cv_recv.notify_one();
+        return true;
+    }
+    bool tryRecv(int id, Value& out) {
+        auto ch = findChannel(id);
+        std::lock_guard<std::mutex> lock(ch->mtx);
+        if (ch->buffer.empty()) return false;
+        out = ch->buffer.front();
+        ch->buffer.pop();
+        ch->cv_send.notify_one();
+        return true;
+    }
+    bool isDone(int id) {
+        auto ch = findChannel(id);
+        std::lock_guard<std::mutex> lock(ch->mtx);
+        return ch->closed && ch->buffer.empty();
+    }
+
     Value callMethod(int id, const std::string& method, std::vector<Value>& args) {
         std::vector<Value> full{Value(id)};
         full.insert(full.end(), args.begin(), args.end());

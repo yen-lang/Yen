@@ -1326,6 +1326,101 @@ public:
         b->SetInsertPoint(endBB);
     }
 
+    // select { recv(ch) as v => ...  send(ch, x) => ...  timeout(ms) => ...  default => ... }
+    // Tries the arms in order; with nothing ready, runs `default` or sleeps
+    // until any channel changes (or the timeout passes) and tries again.
+    void emitSelect(const SelectStmt* sel) {
+        struct ArmState { TV ch; llvm::Value* slot = nullptr; Ty et; };
+        std::vector<ArmState> st(sel->arms.size());
+        const SelectArm* def = nullptr;
+        const SelectArm* tmo = nullptr;
+        llvm::Value* deadline = nullptr;
+        // Evaluate channels and values once, up front.
+        for (size_t i = 0; i < sel->arms.size(); ++i) {
+            const SelectArm& a = sel->arms[i];
+            if (a.kind == SelectArm::Default) { if (def) fail("`select` has two `default` arms"); def = &a; continue; }
+            if (a.kind == SelectArm::Timeout) {
+                if (tmo) fail("`select` has two `timeout` arms");
+                tmo = &a;
+                TV ms = emitExpr(a.value.get());
+                if (!ms.t.isNum()) fail("`timeout` needs milliseconds");
+                deadline = b->CreateFAdd(call("yen_time_now", f64(), {}, {}), numCast(ms, Ty::floatT()).v);
+                continue;
+            }
+            TV ch = emitExpr(a.channel.get());
+            if (ch.t.k != Ty::Chan) fail("`" + std::string(a.kind == SelectArm::Recv ? "recv" : "send") +
+                                         "` in select needs a channel, found `" + ch.t.str() + "`");
+            if (hasRC(ch.t)) ch = own(take(ch));
+            st[i].ch = ch;
+            st[i].et = *ch.t.elem;
+            st[i].slot = entryAlloca(llType(st[i].et), a.kind == SelectArm::Recv ? "sel.recv" : "sel.send");
+            if (a.kind == SelectArm::Send) {
+                TV v = take(implicitConvert(emitExpr(a.value.get(), &st[i].et), st[i].et, "channel value"));
+                b->CreateStore(v.v, st[i].slot);
+            }
+        }
+        if (def && tmo) fail("`select` cannot have both `default` and `timeout`");
+        auto releaseUnsent = [&](size_t except) {
+            for (size_t j = 0; j < sel->arms.size(); ++j)
+                if (j != except && sel->arms[j].kind == SelectArm::Send && hasRC(st[j].et))
+                    releaseValue(TV(b->CreateLoad(llType(st[j].et), st[j].slot), st[j].et));
+        };
+        auto* loopBB = newBB("select.try");
+        auto* endBB = newBB("select.end");
+        std::vector<llvm::BasicBlock*> armBBs(sel->arms.size(), nullptr);
+        for (size_t i = 0; i < sel->arms.size(); ++i) armBBs[i] = newBB("select.arm");
+        auto* aliveSlot = entryAlloca(i64(), "select.alive");
+        b->CreateBr(loopBB);
+        b->SetInsertPoint(loopBB);
+        llvm::Value* epoch = call("yen_select_epoch", i64(), {}, {});
+        b->CreateStore(ci64(0), aliveSlot);
+        for (size_t i = 0; i < sel->arms.size(); ++i) {
+            const SelectArm& a = sel->arms[i];
+            if (a.kind != SelectArm::Recv && a.kind != SelectArm::Send) continue;
+            llvm::Value* ok = fromI8(call(a.kind == SelectArm::Recv ? "yen_chan_try_recv" : "yen_chan_try_send", i8(),
+                                          {ptrTy(), ptrTy()}, {st[i].ch.v, st[i].slot}));
+            auto* nextBB = newBB("select.next");
+            b->CreateCondBr(ok, armBBs[i], nextBB);
+            b->SetInsertPoint(nextBB);
+            llvm::Value* done = fromI8(call("yen_chan_done", i8(), {ptrTy()}, {st[i].ch.v}));
+            b->CreateStore(b->CreateAdd(b->CreateLoad(i64(), aliveSlot), b->CreateZExt(b->CreateNot(done), i64())),
+                           aliveSlot);
+        }
+        llvm::BasicBlock* defBB = def ? newBB("select.default") : nullptr;
+        llvm::BasicBlock* tmoBB = tmo ? newBB("select.timeout") : nullptr;
+        if (def) {
+            b->CreateBr(defBB);
+        } else {
+            if (!tmo) panicIf(b->CreateICmpEQ(b->CreateLoad(i64(), aliveSlot), ci64(0)),
+                              "select: every channel is closed and no default or timeout arm can run");
+            llvm::Value* woke = fromI8(call("yen_select_wait", i8(), {i64(), f64()},
+                                            {epoch, deadline ? deadline : llvm::ConstantFP::get(f64(), -1.0)}));
+            if (tmo) b->CreateCondBr(woke, loopBB, tmoBB);
+            else b->CreateBr(loopBB);
+        }
+        // Arm bodies.
+        auto emitBody = [&](const SelectArm& a, size_t idx, bool isChanArm) {
+            pushScope();
+            releaseUnsent(isChanArm ? idx : (size_t)-1);
+            if (a.kind == SelectArm::Recv) {
+                TV v = own(TV(b->CreateLoad(llType(st[idx].et), st[idx].slot), st[idx].et));
+                if (!a.binding.empty()) defineLocal(a.binding, v, false);
+            }
+            emitStmt(a.body.get());
+            popScope();
+            if (!terminated()) b->CreateBr(endBB);
+        };
+        for (size_t i = 0; i < sel->arms.size(); ++i) {
+            const SelectArm& a = sel->arms[i];
+            if (a.kind != SelectArm::Recv && a.kind != SelectArm::Send) { armBBs[i]->eraseFromParent(); continue; }
+            b->SetInsertPoint(armBBs[i]);
+            emitBody(a, i, true);
+        }
+        if (def) { b->SetInsertPoint(defBB); emitBody(*def, (size_t)-1, false); }
+        if (tmo) { b->SetInsertPoint(tmoBB); emitBody(*tmo, (size_t)-1, false); }
+        b->SetInsertPoint(endBB);
+    }
+
     TV chanSend(const TV& ch, TV v) {
         v = take(implicitConvert(v, *ch.t.elem, "channel value"));
         auto* slot = entryAlloca(llType(*ch.t.elem), "send");
@@ -2141,6 +2236,11 @@ public:
         }
         if (auto* x = dynamic_cast<const DeferStmt*>(s)) return stmtThrows(x->statement.get());
         if (auto* x = dynamic_cast<const AssertStmt*>(s)) return exprThrows(x->condition.get());
+        if (auto* x = dynamic_cast<const SelectStmt*>(s)) {
+            for (auto& a : x->arms)
+                if (exprThrows(a.channel.get()) || exprThrows(a.value.get()) || stmtThrows(a.body.get())) return true;
+            return false;
+        }
         return false;
     }
 
@@ -2602,6 +2702,14 @@ public:
         if (auto* x = dynamic_cast<const DeferStmt*>(s)) { namesInStmt(x->statement.get(), out); return; }
         if (auto* x = dynamic_cast<const AssertStmt*>(s)) { namesIn(x->condition.get(), out); return; }
         if (auto* x = dynamic_cast<const ThrowStmt*>(s)) { namesIn(x->expression.get(), out); return; }
+        if (auto* x = dynamic_cast<const SelectStmt*>(s)) {
+            for (auto& a : x->arms) {
+                namesIn(a.channel.get(), out);
+                namesIn(a.value.get(), out);
+                namesInStmt(a.body.get(), out);
+            }
+            return;
+        }
     }
 
     // Closure type for `lam` given a lookup of local variable types.
@@ -3071,6 +3179,16 @@ public:
         } else if (auto* sw = dynamic_cast<const SwitchStmt*>(s)) {
             for (auto& cs : sw->cases) inferStmt(cs.second.get(), env);
             inferStmt(sw->defaultCase.get(), env);
+        } else if (auto* sel = dynamic_cast<const SelectStmt*>(s)) {
+            for (auto& a : sel->arms) {
+                env.scopes.emplace_back();
+                if (a.kind == SelectArm::Recv && !a.binding.empty()) {
+                    Ty ct = inferExpr(a.channel.get(), env);
+                    if (ct.k == Ty::Chan) env.scopes.back()[a.binding] = *ct.elem;
+                }
+                inferStmt(a.body.get(), env);
+                env.scopes.pop_back();
+            }
         }
     }
 
@@ -5247,6 +5365,10 @@ public:
 
     static bool mutatesVar(const Statement* s, const std::string& name) {
         if (!s) return false;
+        if (auto* x = dynamic_cast<const SelectStmt*>(s)) {
+            for (auto& a : x->arms) if (mutatesVar(a.body.get(), name)) return true;
+            return false;
+        }
         if (auto* x = dynamic_cast<const AssignStmt*>(s)) return x->name == name;
         if (auto* x = dynamic_cast<const CompoundAssignStmt*>(s)) return x->name == name;
         if (auto* x = dynamic_cast<const IncrementStmt*>(s)) return x->name == name;
@@ -6965,6 +7087,7 @@ public:
         }
         if (auto* tc = dynamic_cast<const TryCatchStmt*>(s)) return emitTryCatch(tc);
         if (auto* gs = dynamic_cast<const GoStmt*>(s)) return emitGo(gs);
+        if (auto* sel = dynamic_cast<const SelectStmt*>(s)) return emitSelect(sel);
         if (dynamic_cast<const StructStmt*>(s) || dynamic_cast<const EnumStmt*>(s) ||
             dynamic_cast<const ImplStmt*>(s) || dynamic_cast<const TraitStmt*>(s))
             fail("type declarations must be at the top level");

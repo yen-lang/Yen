@@ -206,6 +206,12 @@ std::string Parser::parseTypeName() {
 }
 
 std::unique_ptr<Statement> Parser::statementImpl() {
+    // `select { ... }` (contextual keyword: `select` stays usable as a name)
+    if (check(TokenType::Identifier) && peek().lexeme == "select" && checkNext(TokenType::LBrace)) {
+        advance();
+        advance();
+        return selectStatement();
+    }
     if (match(TokenType::Struct)) return structStatement();
     if (match(TokenType::Extern)) return externBlock();
     if (match(TokenType::Print)) return printStatement();
@@ -933,6 +939,46 @@ std::unique_ptr<Statement> Parser::switchStatement() {
 // ============================================================================
 // Struct and class
 // ============================================================================
+
+std::unique_ptr<Statement> Parser::selectStatement() {
+    auto sel = std::make_unique<SelectStmt>();
+    while (!check(TokenType::RBrace) && !isAtEnd()) {
+        SelectArm arm;
+        if (match(TokenType::Default)) {
+            arm.kind = SelectArm::Default;
+        } else {
+            consume(TokenType::Identifier, "Expected recv(...), send(...), timeout(...) or default in select.");
+            std::string kw = previous().lexeme;
+            consume(TokenType::LParen, "Expected '(' in select arm.");
+            if (kw == "recv") {
+                arm.kind = SelectArm::Recv;
+                arm.channel = expression();
+            } else if (kw == "send") {
+                arm.kind = SelectArm::Send;
+                arm.channel = expression();
+                consume(TokenType::Comma, "Expected ',' in send(channel, value).");
+                arm.value = expression();
+            } else if (kw == "timeout") {
+                arm.kind = SelectArm::Timeout;
+                arm.value = expression();
+            } else {
+                error(previous(), "Select arms are recv(ch), send(ch, value), timeout(ms) or default.");
+            }
+            consume(TokenType::RParen, "Expected ')' in select arm.");
+            if (arm.kind == SelectArm::Recv && match(TokenType::As)) {
+                consume(TokenType::Identifier, "Expected a name after 'as'.");
+                arm.binding = previous().lexeme;
+            }
+        }
+        consume(TokenType::Arrow, "Expected '=>' after select arm.");
+        consume(TokenType::LBrace, "Expected '{' to start the select arm body.");
+        arm.body = blockStatement();
+        match(TokenType::Comma);
+        sel->arms.push_back(std::move(arm));
+    }
+    consume(TokenType::RBrace, "Expected '}' after select arms.");
+    return sel;
+}
 
 std::vector<std::string> Parser::parseTypeParams() {
     std::vector<std::string> tps;

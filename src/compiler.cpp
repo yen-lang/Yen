@@ -3590,6 +3590,51 @@ void Interpreter::execute(const Statement* stmt) {
             throw std::runtime_error("Increment/decrement requires a numeric variable.");
         }
     }
+    // ---- SelectStmt: wait on several channels ----
+    else if (auto sel = dynamic_cast<const SelectStmt*>(stmt)) {
+        std::vector<int> chans(sel->arms.size(), 0);
+        std::vector<Value> values(sel->arms.size());
+        const SelectArm* def = nullptr;
+        const SelectArm* tmo = nullptr;
+        auto deadline = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < sel->arms.size(); ++i) {
+            const SelectArm& a = sel->arms[i];
+            if (a.kind == SelectArm::Default) { def = &a; continue; }
+            if (a.kind == SelectArm::Timeout) {
+                tmo = &a;
+                Value ms = evalExpr(a.value.get());
+                double d = ms.holds_alternative<int>() ? ms.get<int>() : ms.holds_alternative<double>() ? ms.get<double>() : 0;
+                deadline += std::chrono::microseconds(static_cast<long long>(d * 1000));
+                continue;
+            }
+            Value ch = evalExpr(a.channel.get());
+            if (!ch.holds_alternative<int>()) throw std::runtime_error("select: recv/send need a channel.");
+            chans[i] = ch.get<int>();
+            if (a.kind == SelectArm::Send) values[i] = evalExpr(a.value.get());
+        }
+        auto runArm = [&](const SelectArm& a, const Value* received) {
+            if (received && !a.binding.empty()) variables[a.binding] = *received;
+            execute(a.body.get());
+        };
+        while (true) {
+            bool anyAlive = false;
+            for (size_t i = 0; i < sel->arms.size(); ++i) {
+                const SelectArm& a = sel->arms[i];
+                if (a.kind == SelectArm::Recv) {
+                    Value got;
+                    if (YenNative::Async::tryRecv(chans[i], got)) { runArm(a, &got); return; }
+                    anyAlive = anyAlive || !YenNative::Async::isDone(chans[i]);
+                } else if (a.kind == SelectArm::Send) {
+                    if (YenNative::Async::trySend(chans[i], values[i])) { runArm(a, nullptr); return; }
+                    anyAlive = true;
+                }
+            }
+            if (def) { runArm(*def, nullptr); return; }
+            if (tmo && std::chrono::steady_clock::now() >= deadline) { runArm(*tmo, nullptr); return; }
+            if (!anyAlive && !tmo) throw std::runtime_error("select: every channel is closed and no default or timeout arm can run");
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
     // ---- ForDestructureStmt: for [a, b] in list { ... } ----
     else if (auto forDestructure = dynamic_cast<const ForDestructureStmt*>(stmt)) {
         Value listVal = evalExpr(forDestructure->iterable.get());

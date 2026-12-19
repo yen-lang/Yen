@@ -52,7 +52,7 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
   `atomic(n)` (`Atomic`: get/set/add/sub/inc/dec/cas) and `mutex()` (`Mutex`:
   lock/unlock/try_lock),
   `chan<T>(cap)` / `Chan<T>`, `send`/`recv`/`try_recv`/`close_chan` (also as
-  methods), `for v in ch`, `wait_all()`, `sleep(ms)`; native threads with
+  methods), `for v in ch`, `select` (recv/send/timeout/default), `wait_all()`, `sleep(ms)`; native threads with
   atomic reference counts once threads exist
 - Tuples `(a, b)` with `t.0` access, tuple types `(int, string)`, multiple
   return values, `let (a, b) = ...`, `let [a, b] = array`, `for (i, x) in
