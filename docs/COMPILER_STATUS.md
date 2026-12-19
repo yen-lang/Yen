@@ -71,7 +71,8 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - `extern "C"` calls with C strings, opaque `ptr` values and structs passed by
   address; raw memory (`mem_alloc`, `mem_get_T`, `mem_set_T`); `os_args()`;
   `export` functions, library objects (`-c`), LLVM IR output
-- `import` of other `.yen` files
+- `import` of other `.yen` files, and namespaced modules (`import "x.yen" as m;`
+  then `m.f()`, `m.Type`) that keep each module's names apart
 - Panics with source lines (exit code 101)
 
 ## Errors

@@ -4,6 +4,7 @@
 #include "yen/value.h"
 #include "yen/ast.h"
 #include <vector>
+#include <set>
 #include <memory>
 #include "yen/token.h"
 #include <iostream>
@@ -44,6 +45,12 @@ private:
     bool isTypeStart();
     std::string parseTypeName();
     std::unique_ptr<Statement> selectStatement();
+    std::set<std::string> moduleAliases;  // from `import "x" as m;`
+public:
+    // `m.name` for a module alias m: `m::name` (yenc keeps modules apart) or
+    // plain `name` (the interpreter loads modules into one namespace).
+    static inline bool qualifyModuleNames = true;
+private:
     std::vector<std::string> parseTypeParams();  // <T, U> after a declaration name
     std::map<std::string, std::vector<std::string>> lastTypeBounds;  // bounds read by parseTypeParams
     bool genericCallAhead();                     // `Name<...>(` at the current `<`

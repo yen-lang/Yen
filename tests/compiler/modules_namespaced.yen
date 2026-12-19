@@ -1,0 +1,14 @@
+import "lib/ns_vec.yen" as geo;
+import "lib/ns_physics.yen" as phys;
+
+let a = geo.Vec2(3.0, 4.0);
+print geo.length(a);
+print geo.describe(geo.scale(a, 2.0));
+print geo.pick(a, geo.Axis.Y);
+let b: phys.Vec2 = phys.Vec2(1, 2);
+print phys.length(b);
+print a;
+let vs: [geo.Vec2] = [a, geo.Vec2(0.0, 1.0)];
+print len(vs);
+func length(s: string) -> int { return len(s); }   // no clash with the modules
+print length("four");

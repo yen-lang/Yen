@@ -186,6 +186,11 @@ std::string Parser::parseTypeName() {
     if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
         match(TokenType::Bool) || match(TokenType::Str)) {
         std::string name = tokens[current - 1].lexeme;
+        if (moduleAliases.count(name) && check(TokenType::Dot) && checkNext(TokenType::Identifier)) {
+            advance();
+            std::string member = advance().lexeme;
+            name = qualifyModuleNames ? name + "::" + member : member;  // m.Vec2 -> m::Vec2
+        }
         if (name == "dyn" && check(TokenType::Identifier)) {  // trait object: dyn Shape
             advance();
             return "dyn " + previous().lexeme;
@@ -1311,8 +1316,16 @@ std::unique_ptr<Statement> Parser::implStatement() {
 std::unique_ptr<Statement> Parser::importStatement() {
     consume(TokenType::String, "Expected module path as string after 'import'.");
     std::string path = tokens[current - 1].lexeme;
+    std::string alias;
+    if (match(TokenType::As)) {  // import "mathx" as m;
+        consume(TokenType::Identifier, "Expected a module name after 'as'.");
+        alias = previous().lexeme;
+        moduleAliases.insert(alias);
+    }
     consume(TokenType::Semicolon, "Expected ';' after import path.");
-    return std::make_unique<ImportStmt>(path);
+    auto imp = std::make_unique<ImportStmt>(path);
+    imp->alias = alias;
+    return imp;
 }
 
 std::unique_ptr<Statement> Parser::exportStatement() {
@@ -1847,6 +1860,12 @@ std::unique_ptr<Expression> Parser::primary() {
     if (match(TokenType::Identifier) || match(TokenType::Int) || match(TokenType::Float) ||
         match(TokenType::Bool) || match(TokenType::Str)) {
         std::string name = tokens[current - 1].lexeme;
+        // m.name where m is a module alias: the qualified name m::name
+        if (moduleAliases.count(name) && check(TokenType::Dot) && checkNext(TokenType::Identifier)) {
+            advance();
+            std::string member = advance().lexeme;
+            name = qualifyModuleNames ? name + "::" + member : member;
+        }
         auto var = std::make_unique<VariableExpr>(name);
         if (genericCallAhead()) {  // Stack<int>(), first<int>(xs)
             advance();  // '<'

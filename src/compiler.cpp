@@ -2878,6 +2878,9 @@ void Interpreter::execute(const Statement* stmt) {
     // ---- FunctionStmt ----
     else if (auto func = dynamic_cast<const FunctionStmt*>(stmt)) {
         functions[func->name] = func;
+        // A user function replaces a builtin of the same name (e.g. `sqrt`).
+        auto builtin = variables.find(func->name);
+        if (builtin != variables.end() && builtin->second.holds_alternative<NativeFunction>()) variables.erase(builtin);
     }
     // ---- StructStmt ----
     else if (auto structStmt = dynamic_cast<const StructStmt*>(stmt)) {
@@ -3470,8 +3473,11 @@ void Interpreter::execute(const Statement* stmt) {
             throw std::runtime_error("Parse error in imported file: " + canonicalPath);
         }
 
-        // Execute the imported file's statements
-        for (const auto& s : stmts) {
+        // Execute the imported file's statements. Declarations keep pointers
+        // into the module's AST (functions, classes): it must outlive the import.
+        auto keep = std::make_shared<std::vector<std::unique_ptr<Statement>>>(std::move(stmts));
+        importedAsts.push_back(keep);
+        for (const auto& s : *keep) {
             execute(s.get());
         }
 

@@ -747,7 +747,7 @@ public:
         inst = std::move(ei);
         {
             std::vector<llvm::Constant*> names;
-            for (auto& v : inst.variants) names.push_back(strConst(baseName + "." + v));
+            for (auto& v : inst.variants) names.push_back(strConst(unqualified(baseName) + "." + v));
             auto* at = llvm::ArrayType::get(ptrTy(), names.size());
             inst.names = new llvm::GlobalVariable(*mod, at, true, llvm::GlobalValue::PrivateLinkage,
                                                   llvm::ConstantArray::get(at, names), "enum." + name);
@@ -930,7 +930,13 @@ public:
     // The printed name of an enum: the template's name for instantiations.
     std::string enumDisplay(const std::string& name) {
         auto it = enums.find(name);
-        return it != enums.end() && !it->second.base.empty() ? it->second.base : name;
+        return unqualified(it != enums.end() && !it->second.base.empty() ? it->second.base : name);
+    }
+
+    // "m::Vec2" -> "Vec2" (module prefixes are not part of printed names)
+    static std::string unqualified(const std::string& n) {
+        size_t p = n.rfind("::");
+        return p == std::string::npos ? n : n.substr(p + 2);
     }
 
     // Which instantiation `Enum.Variant(args)` builds ("" if unknown and !forEmit).
@@ -2083,7 +2089,7 @@ public:
         } else if (auto* ex = dynamic_cast<const ExternBlock*>(s)) {
             pendingExterns.push_back(ex);
         } else if (auto* imp = dynamic_cast<const ImportStmt*>(s)) {
-            collectImport(imp->path);
+            collectImport(imp->path, imp->alias);
         } else if (auto* cl = dynamic_cast<const ClassStmt*>(s)) {
             if (classes.count(cl->name) || structs.count(cl->name) || enums.count(cl->name))
                 fail("type `" + cl->name + "` is defined more than once");
@@ -2115,7 +2121,157 @@ public:
     // Directory of the file whose imports are being resolved (innermost last).
     std::vector<std::string> importDirs;
 
-    void collectImport(const std::string& path) {
+    // ---- namespaced modules: import "x" as m;
+    // Every top-level declaration of the module is renamed m::name, and so are
+    // the module's own references to them (calls, constructors, types,
+    // patterns, impls), so its names never collide with anyone else's.
+    struct Prefixer {
+        CodeGenImpl& g;
+        std::string alias;
+        std::set<std::string> decls;
+        std::string q(const std::string& n) const { return decls.count(n) ? alias + "::" + n : n; }
+        void name(std::string& n) const { n = q(n); }
+        void type(std::string& t) const {  // rewrite identifiers inside a type string
+            std::string out, word;
+            for (size_t i = 0; i <= t.size(); ++i) {
+                char c = i < t.size() ? t[i] : ' ';
+                if (std::isalnum((unsigned char)c) || c == '_') { word += c; continue; }
+                if (!word.empty()) {
+                    bool qualified = out.size() >= 2 && out.compare(out.size() - 2, 2, "::") == 0;
+                    out += qualified ? word : q(word);
+                    word.clear();
+                }
+                if (i < t.size()) out += c;
+            }
+            t = out;
+        }
+        void fn(FunctionStmt* f) {
+            if (!f) return;
+            for (auto& pt : f->parameterTypes) type(pt);
+            type(f->returnType);
+            for (auto& d : f->parameterDefaults) expr(d.get());
+            stmt(f->body.get());
+        }
+        void pat(Pattern* p) {
+            if (!p) return;
+            if (auto* x = dynamic_cast<VariantPattern*>(p)) { name(x->enumName); for (auto& a : x->args) pat(a.get()); }
+            else if (auto* x = dynamic_cast<StructPattern*>(p)) { name(x->structName); for (auto& f : x->fields) pat(f.second.get()); }
+            else if (auto* x = dynamic_cast<GuardedPattern*>(p)) { pat(x->pattern.get()); expr(x->guard.get()); }
+            else if (auto* x = dynamic_cast<OrPattern*>(p)) { for (auto& a : x->patterns) pat(a.get()); }
+            else if (auto* x = dynamic_cast<TuplePattern*>(p)) { for (auto& a : x->patterns) pat(a.get()); }
+        }
+        void expr(Expression* e) {
+            if (!e) return;
+            if (auto* x = dynamic_cast<VariableExpr*>(e)) { name(x->name); if (!x->typeArgs.empty()) type(x->typeArgs); return; }
+            if (auto* x = dynamic_cast<BinaryExpr*>(e)) { expr(x->left.get()); expr(x->right.get()); return; }
+            if (auto* x = dynamic_cast<UnaryExpr*>(e)) { expr(x->right.get()); return; }
+            if (auto* x = dynamic_cast<CallExpr*>(e)) { expr(x->callee.get()); for (auto& a : x->arguments) expr(a.get()); return; }
+            if (auto* x = dynamic_cast<GetExpr*>(e)) { expr(x->object.get()); return; }
+            if (auto* x = dynamic_cast<IndexExpr*>(e)) { expr(x->listExpr.get()); expr(x->indexExpr.get()); return; }
+            if (auto* x = dynamic_cast<SliceExpr*>(e)) { expr(x->object.get()); expr(x->start.get()); expr(x->end.get()); return; }
+            if (auto* x = dynamic_cast<ListExpr*>(e)) { for (auto& a : x->elements) expr(a.get()); return; }
+            if (auto* x = dynamic_cast<TupleExpr*>(e)) { for (auto& a : x->elements) expr(a.get()); return; }
+            if (auto* x = dynamic_cast<MapExpr*>(e)) { for (auto& [k, v] : x->pairs) { expr(k.get()); expr(v.get()); } return; }
+            if (auto* x = dynamic_cast<TernaryExpr*>(e)) { expr(x->condition.get()); expr(x->thenExpr.get()); expr(x->elseExpr.get()); return; }
+            if (auto* x = dynamic_cast<CastExpr*>(e)) { expr(x->expression.get()); type(x->targetType); return; }
+            if (auto* x = dynamic_cast<IsExpr*>(e)) { expr(x->object.get()); name(x->typeName); return; }
+            if (auto* x = dynamic_cast<InterpolatedStringExpr*>(e)) { for (auto& part : g.interpParts(x)) expr(part.second.get()); return; }
+            if (auto* x = dynamic_cast<LambdaExpr*>(e)) { expr(x->body.get()); stmt(x->blockBody.get()); return; }
+            if (auto* x = dynamic_cast<PipeExpr*>(e)) { expr(x->value.get()); expr(x->function.get()); return; }
+            if (auto* x = dynamic_cast<NullCoalesceExpr*>(e)) { expr(x->left.get()); expr(x->right.get()); return; }
+            if (auto* x = dynamic_cast<TryExpr*>(e)) { expr(x->expression.get()); return; }
+            if (auto* x = dynamic_cast<ChainedComparisonExpr*>(e)) { for (auto& o : x->operands) expr(o.get()); return; }
+            if (auto* x = dynamic_cast<RangeExpr*>(e)) { expr(x->start.get()); expr(x->end.get()); return; }
+            if (auto* x = dynamic_cast<SpreadExpr*>(e)) { expr(x->expression.get()); return; }
+        }
+        void stmt(Statement* s) {
+            if (!s) return;
+            if (auto* x = dynamic_cast<BlockStmt*>(s)) { for (auto& st : x->statements) stmt(st.get()); return; }
+            if (auto* x = dynamic_cast<PrintStmt*>(s)) { expr(x->expression.get()); return; }
+            if (auto* x = dynamic_cast<LetStmt*>(s)) { expr(x->expression.get()); if (x->typeAnnotation) type(*x->typeAnnotation); return; }
+            if (auto* x = dynamic_cast<ConstStmt*>(s)) { expr(x->expression.get()); type(x->typeAnnotation); return; }
+            if (auto* x = dynamic_cast<AssignStmt*>(s)) { expr(x->expression.get()); return; }
+            if (auto* x = dynamic_cast<CompoundAssignStmt*>(s)) { expr(x->expression.get()); return; }
+            if (auto* x = dynamic_cast<SetStmt*>(s)) { expr(x->object.get()); expr(x->index.get()); expr(x->value.get()); return; }
+            if (auto* x = dynamic_cast<IndexAssignStmt*>(s)) { expr(x->listExpr.get()); expr(x->indexExpr.get()); expr(x->valueExpr.get()); return; }
+            if (auto* x = dynamic_cast<IfStmt*>(s)) { expr(x->condition.get()); stmt(x->thenBranch.get()); stmt(x->elseBranch.get()); return; }
+            if (auto* x = dynamic_cast<WhileStmt*>(s)) { expr(x->condition.get()); stmt(x->body.get()); return; }
+            if (auto* x = dynamic_cast<DoWhileStmt*>(s)) { expr(x->condition.get()); stmt(x->body.get()); return; }
+            if (auto* x = dynamic_cast<LoopStmt*>(s)) { stmt(x->body.get()); return; }
+            if (auto* x = dynamic_cast<ForStmt*>(s)) { expr(x->iterable.get()); stmt(x->body.get()); return; }
+            if (auto* x = dynamic_cast<ForDestructureStmt*>(s)) { expr(x->iterable.get()); stmt(x->body.get()); return; }
+            if (auto* x = dynamic_cast<DestructureLetStmt*>(s)) { expr(x->expression.get()); return; }
+            if (auto* x = dynamic_cast<RepeatStmt*>(s)) { expr(x->count.get()); stmt(x->body.get()); return; }
+            if (auto* x = dynamic_cast<ReturnStmt*>(s)) { expr(x->value.get()); return; }
+            if (auto* x = dynamic_cast<ExpressionStmt*>(s)) { expr(x->expression.get()); return; }
+            if (auto* x = dynamic_cast<MatchStmt*>(s)) {
+                expr(x->expr.get());
+                for (auto& arm : x->arms) { pat(arm.pattern.get()); stmt(arm.body.get()); }
+                return;
+            }
+            if (auto* x = dynamic_cast<SwitchStmt*>(s)) {
+                expr(x->expr.get());
+                for (auto& [v, b] : x->cases) { expr(v.get()); stmt(b.get()); }
+                stmt(x->defaultCase.get());
+                return;
+            }
+            if (auto* x = dynamic_cast<DeferStmt*>(s)) { stmt(x->statement.get()); return; }
+            if (auto* x = dynamic_cast<AssertStmt*>(s)) { expr(x->condition.get()); return; }
+            if (auto* x = dynamic_cast<ThrowStmt*>(s)) { expr(x->expression.get()); return; }
+            if (auto* x = dynamic_cast<TryCatchStmt*>(s)) { stmt(x->tryBlock.get()); stmt(x->catchBlock.get()); stmt(x->finallyBlock.get()); return; }
+            if (auto* x = dynamic_cast<GoStmt*>(s)) { expr(x->expression.get()); return; }
+            if (auto* x = dynamic_cast<SelectStmt*>(s)) {
+                for (auto& a : x->arms) { expr(a.channel.get()); expr(a.value.get()); stmt(a.body.get()); }
+                return;
+            }
+            if (auto* x = dynamic_cast<ExportStmt*>(s)) { stmt(x->statement.get()); return; }
+            // declarations
+            if (auto* x = dynamic_cast<FunctionStmt*>(s)) { name(x->name); fn(x); return; }
+            if (auto* x = dynamic_cast<StructStmt*>(s)) {
+                name(x->name);
+                for (auto& ft : x->fieldTypes) type(ft);
+                for (auto* m : x->methods) fn(m);
+                return;
+            }
+            if (auto* x = dynamic_cast<EnumStmt*>(s)) {
+                name(x->name);
+                for (auto& vt : x->variantParamTypes) for (auto& t : vt) type(t);
+                return;
+            }
+            if (auto* x = dynamic_cast<ClassStmt*>(s)) {
+                name(x->name);
+                name(x->parentName);
+                for (auto& ft : x->fieldTypes) type(ft);
+                for (auto& m : x->methods) fn(m.get());
+                for (auto& m : x->staticMethods) fn(m.get());
+                for (auto& sf : x->staticFields) expr(sf.second.get());
+                return;
+            }
+            if (auto* x = dynamic_cast<TraitStmt*>(s)) { name(x->name); for (auto& m : x->defaultMethods) fn(m.get()); return; }
+            if (auto* x = dynamic_cast<ImplStmt*>(s)) {
+                name(x->className);
+                name(x->traitName);
+                for (auto& m : x->methods) fn(m.get());
+                return;
+            }
+        }
+    };
+
+    void prefixModule(std::vector<std::unique_ptr<Statement>>& ast, const std::string& alias) {
+        Prefixer px{*this, alias, {}};
+        for (auto& st : ast) {
+            Statement* s = st.get();
+            if (auto* e = dynamic_cast<ExportStmt*>(s)) s = e->statement.get();
+            if (auto* x = dynamic_cast<FunctionStmt*>(s)) px.decls.insert(x->name);
+            else if (auto* x = dynamic_cast<StructStmt*>(s)) px.decls.insert(x->name);
+            else if (auto* x = dynamic_cast<EnumStmt*>(s)) px.decls.insert(x->name);
+            else if (auto* x = dynamic_cast<ClassStmt*>(s)) px.decls.insert(x->name);
+            else if (auto* x = dynamic_cast<TraitStmt*>(s)) px.decls.insert(x->name);
+        }
+        for (auto& st : ast) px.stmt(st.get());
+    }
+
+    void collectImport(const std::string& path, const std::string& alias = "") {
         if (path == "async") return;  // goroutines and channels are built into yenc
         std::string here = importDirs.empty() ? sourceDir : importDirs.back();
         std::vector<std::string> candidates;
@@ -2135,8 +2291,9 @@ public:
             if (!in) continue;
             char real[4096];
             std::string key = realpath(c.c_str(), real) ? std::string(real) : c;  // one load per file
-            if (importedFiles.count(key)) return;
-            importedFiles.insert(key);
+            std::string loadKey = alias.empty() ? key : key + "#" + alias;
+            if (importedFiles.count(loadKey)) return;
+            importedFiles.insert(loadKey);
             std::stringstream ss;
             ss << in.rdbuf();
             Lexer lx(ss.str());
@@ -2144,6 +2301,7 @@ public:
             Parser p(toks);
             auto ast = p.parse();
             if (p.hadError()) fail("failed to parse imported module `" + path + "`");
+            if (!alias.empty()) prefixModule(ast, alias);
             importedAsts.push_back(std::move(ast));
             int saved = curLine;
             // Imported modules contribute declarations only; their own imports
@@ -2409,7 +2567,7 @@ public:
         // Class name table (dynamic class names for printing).
         if (!classOrder.empty()) {
             std::vector<llvm::Constant*> names;
-            for (auto& n : classOrder) names.push_back(strConst(n));
+            for (auto& n : classOrder) names.push_back(strConst(unqualified(n)));
             auto* at = llvm::ArrayType::get(ptrTy(), names.size());
             classNames = new llvm::GlobalVariable(*mod, at, true, llvm::GlobalValue::PrivateLinkage,
                                                   llvm::ConstantArray::get(at, names), "yen.classnames");
@@ -2420,7 +2578,7 @@ public:
             if (ei.generic) continue;
             std::vector<llvm::Constant*> names;
             for (auto& v : ei.variants) {
-                names.push_back(strConst(name + "." + v));  // immortal YEN strings
+                names.push_back(strConst(unqualified(name) + "." + v));  // immortal YEN strings
             }
             auto* at = llvm::ArrayType::get(ptrTy(), names.size());
             ei.names = new llvm::GlobalVariable(*mod, at, true, llvm::GlobalValue::PrivateLinkage,
@@ -4320,7 +4478,7 @@ public:
                 if (structInfo(v.t.name).methods.count("toString"))
                     return toStr(callInstance(structInfo(v.t.name).methods["toString"], v.t.name, pinToSlot(v), {}));
                 auto& si = structInfo(v.t.name);
-                TV str = lit((si.base.empty() ? v.t.name : si.base) + "(");
+                TV str = lit(unqualified(si.base.empty() ? v.t.name : si.base) + "(");
                 for (size_t i = 0; i < si.fields.size(); ++i) {
                     str = cat(str, lit((i ? ", " : "") + si.fields[i] + ": "));
                     TV fv(b->CreateExtractValue(v.v, {(unsigned)i}), si.types[i]);

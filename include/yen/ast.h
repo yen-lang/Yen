@@ -697,6 +697,7 @@ struct ThisExpr : Expression {
 
 struct ImportStmt : Statement {
     std::string path;
+    std::string alias;  // import "x" as m;  -> the module's names are m::name
     ImportStmt(const std::string& path) : path(path) {}
     DEFINE_ACCEPT();
 };

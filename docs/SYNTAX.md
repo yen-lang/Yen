@@ -637,6 +637,24 @@ match (point) {
 
 ## Modules and Imports
 
+`import "geo/vec.yen" as geo;` keeps a module's names in their own namespace:
+
+```yen
+import "geo/vec.yen" as geo;
+import "physics.yen" as phys;      // may also define Vec2 and length
+
+let a = geo.Vec2(3.0, 4.0);
+print geo.length(a);
+let b: phys.Vec2 = phys.Vec2(1, 2);
+print geo.Axis.Y;
+```
+
+With `yenc` each aliased module's functions, structs, enums, classes and
+traits are separate, so two modules (or your program) can use the same names.
+The interpreter loads every module into one namespace, so there the alias is
+only a prefix and same-named declarations from different modules collide.
+A plain `import "file.yen";` brings the declarations in without a prefix.
+
 ```yen
 // Import module
 import "path/to/module.yen";

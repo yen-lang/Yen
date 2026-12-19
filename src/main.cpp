@@ -15,6 +15,7 @@ static void run(const std::string& source);
 Interpreter interpreter;
 
 int main(int argc, char* argv[]) {
+    Parser::qualifyModuleNames = false;  // the interpreter keeps one namespace
     initialize_globals(interpreter);
     if (argc > 2) {
         std::cout << "Usage: yen [script]" << std::endl;

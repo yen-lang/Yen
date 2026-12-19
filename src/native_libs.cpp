@@ -4122,6 +4122,12 @@ void registerAllLibraries(std::unordered_map<std::string, Value>& globals) {
     Path::registerFunctions(globals);
     CSV::registerFunctions(globals);
     Event::registerFunctions(globals);
+    // Short math names (sqrt, sin, pow, ...) as in yenc, unless already defined.
+    for (const char* n : {"sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log10",
+                          "pow", "floor", "ceil", "round", "sign", "clamp", "lerp", "gcd", "lcm", "factorial"}) {
+        std::string full = std::string("math_") + n;
+        if (!globals.count(n) && globals.count(full)) globals[n] = globals[full];
+    }
 }
 
 } // namespace YenNative

@@ -57,6 +57,7 @@ private:
     std::string variantTag(const Value& v);
     std::unordered_set<std::string> immutableVars;
     std::unordered_set<std::string> importedFiles;  // Track imported files to prevent cycles
+    std::vector<std::shared_ptr<std::vector<std::unique_ptr<Statement>>>> importedAsts;  // kept alive
     std::shared_ptr<Environment> environment = std::make_shared<Environment>();
     std::unordered_map<std::string, std::shared_ptr<Environment>> modules;
     std::string currentModule;
