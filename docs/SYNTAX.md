@@ -613,6 +613,7 @@ let jobs: Chan<string> = chan(10);
 jobs.send("a");             // method forms: send, recv, try_recv, close, len
 print jobs.try_recv();      // Some(a); None when empty
 go (|x| { print x; })(42);  // closures can be started too
+go || jobs.send("b");       // or, without arguments: go || expr / go || { ... };
 wait_all();                 // wait for every goroutine
 ```
 

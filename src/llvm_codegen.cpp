@@ -1723,14 +1723,22 @@ public:
     int goCounter = 0;
     void emitGo(const GoStmt* g) {
         auto* c = dynamic_cast<const CallExpr*>(g->expression.get());
-        if (!c) fail("`go` needs a function call, e.g. `go worker(ch);`");
-        auto* v = dynamic_cast<const VariableExpr*>(c->callee.get());
-        VarRef local;
-        bool isLocal = v && lookupVar(v->name, local);
         const FunctionStmt* fn = nullptr;
         TV clo;
         std::vector<TV> args;
-        if (v && !isLocal && functions.count(v->name)) {
+        if (!c) {
+            // go || expr / go || { ... }: run a closure (its captures move along)
+            auto* lam = dynamic_cast<const LambdaExpr*>(g->expression.get());
+            if (!lam) fail("`go` needs a function call or a closure, e.g. `go worker(ch);` or `go || { ... };`");
+            if (!lam->parameters.empty()) fail("a closure started with `go` takes no parameters");
+            clo = emitExpr(lam);
+            if (clo.t.k != Ty::Closure) fail("`go` needs a function call or a closure");
+        }
+        auto* v = c ? dynamic_cast<const VariableExpr*>(c->callee.get()) : nullptr;
+        VarRef local;
+        bool isLocal = v && lookupVar(v->name, local);
+        if (!c) {
+        } else if (v && !isLocal && functions.count(v->name)) {
             fn = functions[v->name];
             args = evalArgs(fn, c);
         } else {
