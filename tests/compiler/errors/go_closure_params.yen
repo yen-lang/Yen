@@ -1,2 +1,2 @@
 import "async";
-go |x| print x;
+go |x| x + 1;
