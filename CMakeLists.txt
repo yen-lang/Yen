@@ -48,6 +48,7 @@ set(INTERPRETER_SOURCES
 # Compiler sources (requires LLVM)
 set(COMPILER_SOURCES
     src/compiler_main.cpp
+    src/lsp.cpp
     src/lexer.cpp
     src/parser.cpp
     src/type_checker.cpp

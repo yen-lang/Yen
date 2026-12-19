@@ -33,7 +33,8 @@ struct CompilerOptions {
         std::cout << "YEN Compiler (yenc) - Compile YEN code to native executables\n\n";
         std::cout << "Usage: yenc <input.yen> [options]\n";
         std::cout << "       yenc new <name> | build [--release] | run [--release] [-- args] | test | check | clean\n";
-        std::cout << "       yenc add <name> <path | git+URL[#ref]> | deps | update\n\n";
+        std::cout << "       yenc add <name> <path | git+URL[#ref]> | deps | update\n";
+        std::cout << "       yenc lsp          (language server for editors, over stdin/stdout)\n\n";
         std::cout << "Options:\n";
         std::cout << "  -o <file>        Output file name (default: a.out)\n";
         std::cout << "  -c               Compile to object file only (.o)\n";
@@ -161,6 +162,7 @@ std::string readFile(const std::string& filename) {
 }
 
 int runProjectCommand(int argc, char* argv[]);
+int runLanguageServer();
 
 // Compiles one program as described by `options`; returns the exit code.
 int compile(const CompilerOptions& options);
@@ -168,6 +170,7 @@ int compile(const CompilerOptions& options);
 int main(int argc, char* argv[]) {
     if (argc >= 2) {
         std::string cmd = argv[1];
+        if (cmd == "lsp") return runLanguageServer();
         if (cmd == "new" || cmd == "build" || cmd == "run" || cmd == "test" || cmd == "check" || cmd == "clean" ||
             cmd == "add" || cmd == "deps" || cmd == "update")
             return runProjectCommand(argc, argv);

@@ -83,7 +83,8 @@ ThreadSanitizer builds (`YENC_SANITIZE=thread`).
 - A package registry and version resolution (semver); done: the project tool
   `yenc new/build/run/test/check/clean`, and path/git dependencies in
   `yen.toml` (`yenc add/deps/update`)
-- A language server for editors
+- Language server: hover types, rename, references; done: `yenc lsp` with
+  diagnostics, completion and go-to-definition
 - Port the rest of the interpreter stdlib to the native runtime (`net`,
   `regex`, `datetime`); done: `json` (typed), `fs`, `os`, `path`, strings, time
 

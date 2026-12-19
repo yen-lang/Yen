@@ -1,0 +1,29 @@
+import json, subprocess, sys
+p = subprocess.Popen([sys.argv[1], "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def send(obj):
+    b = json.dumps(obj).encode()
+    p.stdin.write(b"Content-Length: %d\r\n\r\n" % len(b) + b); p.stdin.flush()
+def read():
+    n = 0
+    while True:
+        line = p.stdout.readline().decode().strip()
+        if not line: break
+        if line.startswith("Content-Length:"): n = int(line.split(":")[1])
+    return json.loads(p.stdout.read(n))
+uri = "file:///tmp/yen_lsp_demo.yen"
+send({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}); print("init:", read()["result"]["capabilities"])
+bad = 'func area(w: float, h: float) -> float {\n    return w * h;\n}\nlet x: int = "oops";\nprint area(2.0, 3.0);\n'
+send({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":bad,"version":1}}})
+d = read(); print("diagnostics:", [(x["range"]["start"]["line"], x["message"]) for x in d["params"]["diagnostics"]])
+good = bad.replace('let x: int = "oops";', 'let x: int = 4;')
+send({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":good}]}})
+d = read(); print("after fix:", d["params"]["diagnostics"])
+send({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":"let y = (1 + ;\n"}]}})
+d = read(); print("parse error:", [(x["range"]["start"]["line"], x["message"]) for x in d["params"]["diagnostics"]][:1])
+send({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":4},"contentChanges":[{"text":good}]}}); read()
+send({"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":{"line":4,"character":3}}})
+items = [i["label"] for i in read()["result"]["items"]]; print("completion has area/x/json_parse:", "area" in items, "x" in items, "json_parse" in items)
+send({"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":uri},"position":{"line":4,"character":8}}})
+print("definition:", read()["result"]["range"]["start"])
+send({"jsonrpc":"2.0","id":4,"method":"shutdown"}); read()
+send({"jsonrpc":"2.0","method":"exit"}); print("exit code:", p.wait())

@@ -111,6 +111,7 @@ print max_of(2.5, 1.0);
 - Automatic reference counting (no GC, no leaks), `throw`/`try`/`catch`, tuples
 - Generics (`struct Stack<T>`, `func first<T>`), goroutines and typed channels
 - Native stdlib: typed JSON (`json_parse<Person>(text)`), files, OS, paths, time
+- Editor support: `yenc lsp` (diagnostics, completion, go to definition)
 - Games and native apps through C libraries: see `examples/snake_sdl.yen` (SDL2)
 
 See the [Compiler Quick Start](docs/COMPILER_QUICKSTART.md) and the

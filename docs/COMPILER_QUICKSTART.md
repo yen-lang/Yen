@@ -418,6 +418,24 @@ yenc update                 # re-fetches git packages
 inside a package are relative to the importing file. Git packages are cloned
 once into `~/.yen/packages` (or `$YEN_HOME/packages`).
 
+## Editor support: `yenc lsp`
+
+`yenc lsp` is a Language Server: diagnostics from the compiler as you type,
+completion (keywords, builtins, names declared in the file) and go to
+definition. Point any LSP client at it for `*.yen` files.
+
+Neovim (`init.lua`):
+
+```lua
+vim.filetype.add({ extension = { yen = "yen" } })
+vim.api.nvim_create_autocmd("FileType", { pattern = "yen", callback = function()
+  vim.lsp.start({ name = "yenc", cmd = { "yenc", "lsp" }, root_dir = vim.fs.root(0, { "yen.toml", ".git" }) })
+end })
+```
+
+VS Code: use a generic LSP client extension and set its command to
+`yenc lsp` for the `yen` language.
+
 ## Interoperating with C
 
 Call C functions through `extern "C"`:
