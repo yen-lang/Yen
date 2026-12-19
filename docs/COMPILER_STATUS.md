@@ -24,7 +24,8 @@ On the development machine (arm64 macOS), with `tests/compiler/bench.yen` (recur
 String building: a chain of `+` on strings, and every `${...}` interpolation,
 is joined with a single allocation, and integers are formatted without
 printf. Building 3M strings like `"id-" + str(i) + "/" + str(i % 7) + "!"`
-plus an interpolation takes 0.44 s (1.33 s before). In allocation-heavy code
+plus an interpolation takes 0.44 s (1.33 s before). Small arrays (up to
+128 bytes of elements) live in the same allocation as their header. In allocation-heavy code
 most of the remaining time is `malloc`/`free` itself; reference counting is
 under a tenth of it.
 

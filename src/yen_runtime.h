@@ -317,10 +317,22 @@ typedef struct {
 
 typedef void (*YenSlotFn)(void* slot);
 
+/* Small arrays keep their elements in the same block as the header (one
+   allocation); they move to their own buffer when they grow. */
+#define YEN_INLINE_ARRAY_BYTES 128
+static int yen_array_inline(const YenArray* a) { return a->data == (char*)(a + 1); }
+
 YenArray* yen_array_new(int64_t elemSize, int64_t cap) {
-    YenArray* a = (YenArray*)yen_rc_alloc(sizeof(YenArray));
     if (cap < 4) cap = 4;
-    a->data = (char*)yen_xmalloc((size_t)(elemSize * cap));
+    size_t bytes = (size_t)(elemSize * cap);
+    YenArray* a;
+    if (bytes <= YEN_INLINE_ARRAY_BYTES) {
+        a = (YenArray*)yen_rc_alloc(sizeof(YenArray) + bytes);
+        a->data = (char*)(a + 1);
+    } else {
+        a = (YenArray*)yen_rc_alloc(sizeof(YenArray));
+        a->data = (char*)yen_xmalloc(bytes);
+    }
     a->len = 0;
     a->cap = cap;
     return a;
@@ -331,7 +343,7 @@ void yen_array_release(YenArray* a, int64_t elemSize, YenSlotFn drop) {
     if (!yen_rc_dec(a)) return;
     if (drop)
         for (int64_t i = 0; i < a->len; i++) drop(a->data + i * elemSize);
-    free(a->data);
+    if (!yen_array_inline(a)) free(a->data);
     yen_rc_free(a);
 }
 
@@ -339,7 +351,13 @@ void yen_array_release(YenArray* a, int64_t elemSize, YenSlotFn drop) {
 void* yen_array_push_slot(YenArray* a, int64_t elemSize) {
     if (a->len == a->cap) {
         int64_t ncap = a->cap * 2;
-        char* nd = (char*)realloc(a->data, (size_t)(elemSize * ncap));
+        char* nd;
+        if (yen_array_inline(a)) {
+            nd = (char*)malloc((size_t)(elemSize * ncap));
+            if (nd) memcpy(nd, a->data, (size_t)(elemSize * a->len));
+        } else {
+            nd = (char*)realloc(a->data, (size_t)(elemSize * ncap));
+        }
         if (!nd) yen_panic("out of memory", 0);
         a->data = nd;
         a->cap = ncap;
@@ -459,7 +477,7 @@ void yen_sort_by_keys(YenArray* a, int64_t esz, YenArray* keys, int64_t kind) {
     }
     char* sorted = (char*)yen_xmalloc((size_t)(n * esz));
     for (int64_t i = 0; i < n; i++) memcpy(sorted + i * esz, a->data + idx[i] * esz, (size_t)esz);
-    free(a->data);
+    if (!yen_array_inline(a)) free(a->data);
     a->data = sorted;
     a->cap = n;
     free(idx);
