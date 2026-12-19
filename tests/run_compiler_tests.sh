@@ -88,6 +88,19 @@ else
     report FAIL "project/path-dependency" "$out"
 fi
 
+# Versioned git dependency: `#^1.2` picks the newest matching tag and yen.lock pins it.
+if command -v git >/dev/null 2>&1; then
+    out=$(cd "$WORK" && rm -rf vlib vapp && mkdir vlib && cd vlib && git init -q && mkdir src \
+          && for v in 1.0.0 1.2.0 1.10.1 2.0.0; do printf 'func version() -> string { return "%s"; }\n' $v > src/lib.yen; \
+             git add -A && git -c user.email=t@t -c user.name=t commit -qm $v && git tag v$v; done \
+          && cd .. && "$YENC_ABS" new vapp >/dev/null && cd vapp \
+          && "$YENC_ABS" add vlib "git+file://$WORK/vlib#^1.2" >/dev/null 2>&1 \
+          && printf 'import "vlib";\nprint version();\n' > src/main.yen && "$YENC_ABS" run 2>/dev/null \
+          && grep -q 'v1.10.1' yen.lock && echo locked)
+    if [ "$out" = "$(printf '1.10.1\nlocked')" ]; then report PASS "project/semver-dependency"
+    else report FAIL "project/semver-dependency" "$out"; fi
+fi
+
 # Language server: a scripted LSP session (needs python3).
 if command -v python3 >/dev/null 2>&1; then
     out=$(python3 "$DIR/lsp_client.py" "$YENC_ABS" 2>&1)

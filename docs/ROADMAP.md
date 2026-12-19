@@ -81,7 +81,8 @@ ThreadSanitizer builds (`YENC_SANITIZE=thread`).
 - `Send`/`Sync`-style checks (today a value shared between goroutines and mutated by both is a data race, as in Go), done: atomics, mutexes and `select`
 - Debug info for structs, arrays and maps (today: numbers, bools, strings)
 - Debug info for generic instantiations; done: exact integer literals up to u64 max
-- A package registry and version resolution (semver); done: namespaced
+- A central package registry (names instead of git URLs); done: semver
+  ranges on git tags with `yen.lock`, namespaced
   modules (`import "x" as m`), the project tool
   `yenc new/build/run/test/check/clean`, and path/git dependencies in
   `yen.toml` (`yenc add/deps/update`)

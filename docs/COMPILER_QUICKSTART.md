@@ -412,6 +412,11 @@ yenc deps                   # shows what each name resolves to
 yenc update                 # re-fetches git packages
 ```
 
+A git reference that looks like a version range picks the newest matching tag:
+`#^1.2` (1.2.0 up to, not including, 2.0.0), `#~1.2` (1.2.x), `#>=1.0`, `#1.4`
+(any 1.4.x), `#1.4.2` or `#*`. The chosen tag is written to `yen.lock`, so
+builds stay reproducible until `yenc update` re-resolves; commit `yen.lock`.
+
 `import "mathx";` loads the package's library file: `lib` in its `yen.toml`
 (`yenc new` sets `lib = "src/lib.yen"`), else `src/lib.yen`, `lib.yen` or
 `<name>.yen`. Dependencies of dependencies are resolved too, and imports
