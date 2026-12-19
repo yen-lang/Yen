@@ -1,0 +1,35 @@
+import 'set';
+
+var a = set_from_list(["apple", "pear", "apple", "fig"]);
+print set_size(a);
+a = set_add(a, "kiwi");
+a = set_add(a, "pear");
+print set_contains(a, "kiwi");
+print set_contains(a, "plum");
+let b = set_from_list(["fig", "plum", "kiwi"]);
+print set_to_list(set_union(a, b));
+print set_to_list(set_intersect(a, b));
+print set_to_list(set_difference(a, b));
+print set_to_list(set_symmetric_diff(a, b));
+print set_is_subset(set_from_list(["fig"]), a);
+a = set_remove(a, "apple");
+print set_to_list(a);
+
+// typed sets with methods
+var seen: Set<int> = set_new();
+for x in [3, 1, 3, 2, 1, 5] { seen.add(x); }
+print seen;
+print seen.has(5) && !seen.has(4);
+print seen.len();
+var total = 0;
+for x in seen { total += x; }
+print total;
+seen.remove(3);
+print seen.to_list();
+
+struct P { x: int; y: int; }
+var pts: Set<P> = set_new();
+pts.add(P(1, 2));
+pts.add(P(1, 2));
+pts.add(P(3, 4));
+print pts.len();

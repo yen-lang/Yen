@@ -65,7 +65,7 @@ namespace yen {
 struct ClosureInfo;
 
 struct Ty {
-    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple, Chan, Ptr, Atomic, Mutex, Dyn };
+    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple, Chan, Ptr, Atomic, Mutex, Dyn, Set };
     K k = Unknown;
     int bits = 64;
     bool sign = true;
@@ -97,6 +97,7 @@ struct Ty {
     static Ty ptrT() { Ty t; t.k = Ptr; return t; }
     static Ty atomicT() { Ty t; t.k = Atomic; return t; }
     static Ty dynT(const std::string& trait) { Ty t; t.k = Dyn; t.name = trait; return t; }
+    static Ty setT(const Ty& e) { Ty t; t.k = Set; t.elem = std::make_shared<Ty>(e); return t; }
     static Ty mutexT() { Ty t; t.k = Mutex; return t; }
 
     bool known() const;
@@ -121,7 +122,7 @@ struct ClosureInfo {
 bool Ty::known() const {
     switch (k) {
         case Unknown: return false;
-        case Array: case Option: case Map: case Chan: return elem && elem->known();
+        case Array: case Option: case Map: case Chan: case Set: return elem && elem->known();
         case Result: return elem && elem->known() && err && err->known();
         case Closure:
             for (auto& t : clo->types) if (!t.known()) return false;
@@ -139,7 +140,7 @@ bool Ty::operator==(const Ty& o) const {
         case Int: return bits == o.bits && sign == o.sign;
         case Float: return bits == o.bits;
         case Struct: case Enum: case Class: case Dyn: return name == o.name;
-        case Array: case Option: case Map: case Chan: return elem && o.elem && *elem == *o.elem;
+        case Array: case Option: case Map: case Chan: case Set: return elem && o.elem && *elem == *o.elem;
         case Result: return *elem == *o.elem && *err == *o.err;
         case Closure: return clo->lam == o.clo->lam && clo->types == o.clo->types;
         case FnRef: return fn == o.fn;
@@ -168,6 +169,7 @@ std::string Ty::str() const {
         case Ptr: return "ptr";
         case Atomic: return "Atomic";
         case Dyn: return "dyn " + name;
+        case Set: return "Set<" + sub(elem) + ">";
         case Mutex: return "Mutex";
         case Closure: {
             std::string r = "closure#" + std::to_string(clo->id);
@@ -644,7 +646,7 @@ public:
             case Ty::Result: return llvm::StructType::get(*ctx, {i1(), llType(*t.elem), llType(*t.err)});
             case Ty::Map: return ptrTy();
             case Ty::Chan: return ptrTy();
-            case Ty::Ptr: case Ty::Atomic: case Ty::Mutex: case Ty::Dyn: return ptrTy();
+            case Ty::Ptr: case Ty::Atomic: case Ty::Mutex: case Ty::Dyn: case Ty::Set: return ptrTy();
             case Ty::Closure: {
                 std::vector<llvm::Type*> caps;
                 for (auto& c : t.clo->types) caps.push_back(llType(c));
@@ -1252,6 +1254,8 @@ public:
         }
         if (s.rfind("Option<", 0) == 0 && s.back() == '>')
             return Ty::optionT(parseType(s.substr(7, s.size() - 8)));
+        if (s.rfind("Set<", 0) == 0 && s.back() == '>')
+            return Ty::setT(parseType(s.substr(4, s.size() - 5)));
         if (s.rfind("Chan<", 0) == 0 && s.back() == '>')
             return Ty::chanT(parseType(s.substr(5, s.size() - 6)));
         if (s.rfind("Result<", 0) == 0 && s.back() == '>') {
@@ -1832,7 +1836,7 @@ public:
     bool hasRC(const Ty& t) {
         switch (t.k) {
             case Ty::Str: case Ty::Array: case Ty::Map: case Ty::Class: case Ty::Chan: case Ty::Atomic: case Ty::Mutex:
-            case Ty::Dyn:
+            case Ty::Dyn: case Ty::Set:
                 return true;
             case Ty::Option: return hasRC(*t.elem);
             case Ty::Result: return hasRC(*t.elem) || hasRC(*t.err);
@@ -1885,7 +1889,7 @@ public:
                 else call("yen_array_release", llvm::Type::getVoidTy(*ctx), {ptrTy(), i64(), ptrTy()},
                           {v, ci64(sizeOf(*t.elem)), slotOrNull(*t.elem)});
                 break;
-            case Ty::Map:
+            case Ty::Map: case Ty::Set:  // a set is a map from each element's text to the element
                 if (retain) call("yen_retain", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
                 else call("yen_map_release", llvm::Type::getVoidTy(*ctx), {ptrTy(), ptrTy()}, {v, slotOrNull(*t.elem)});
                 break;
@@ -2402,7 +2406,7 @@ public:
 
     void collectImport(const std::string& path, const std::string& alias = "") {
         // Interpreter modules whose functions are built into yenc.
-        static const std::set<std::string> builtinModules = {"async", "regex", "net.socket", "net.http", "net", "os", "path", "math", "datetime"};
+        static const std::set<std::string> builtinModules = {"async", "regex", "net.socket", "net.http", "net", "os", "path", "math", "datetime", "set"};
         if (builtinModules.count(path)) return;
         std::string here = importDirs.empty() ? sourceDir : importDirs.back();
         std::vector<std::string> candidates;
@@ -2922,6 +2926,7 @@ public:
             case Ty::Option: return Ty::optionT(merge(*a.elem, *b.elem));
             case Ty::Map: return Ty::mapT(merge(*a.elem, *b.elem));
             case Ty::Chan: return Ty::chanT(merge(*a.elem, *b.elem));
+            case Ty::Set: return Ty::setT(merge(*a.elem, *b.elem));
             case Ty::Result: return Ty::resultT(merge(*a.elem, *b.elem), merge(*a.err, *b.err));
             case Ty::Tuple: {
                 if (a.elems.size() != b.elems.size()) return a;
@@ -3278,6 +3283,7 @@ public:
             if (local.k == Ty::Unknown && !functions.count(v->name)) {
                 if (v->name == "chan") return chanCtorType(c, nullptr);
                 if (isHttpFn(v->name)) return httpType(v->name);
+                if (isSetFn(v->name)) return setFnType(v->name, args);
                 if (v->name == "json_parse" || v->name == "json_from_string") {
                     Ty t = jsonParseTarget(c, nullptr);
                     return t.known() ? Ty::resultT(t, Ty::strT()) : Ty::unknown();
@@ -3618,7 +3624,7 @@ public:
                 }
         }
         Ty t = inferExpr(it, env);
-        if (t.k == Ty::Array || t.k == Ty::Chan) return *t.elem;
+        if (t.k == Ty::Array || t.k == Ty::Chan || t.k == Ty::Set) return *t.elem;
         if (t.k == Ty::Str || t.k == Ty::Map) return Ty::strT();
         return Ty::unknown();
     }
@@ -4094,6 +4100,134 @@ public:
         return own(TV(phi, rt));
     }
 
+    // ---- sets: Set<T> is a map from each element's text to the element
+    TV newSet(const Ty& et) {
+        return own(TV(call("yen_map_new", ptrTy(), {i64()}, {ci64(sizeOf(et))}), Ty::setT(et)));
+    }
+    llvm::Value* setKey(const TV& x) { return toStr(x).v; }
+    void setInsert(const TV& set, const TV& x) {
+        const Ty& et = *set.t.elem;
+        TV v = implicitConvert(x, et, "set element");
+        storeReplacing(mapPutSlot(set, setKey(v)), v);
+    }
+    llvm::Value* setHas(const TV& set, const TV& x) {
+        TV v = implicitConvert(x, *set.t.elem, "set element");
+        return b->CreateIsNotNull(call("yen_map_get", ptrTy(), {ptrTy(), ptrTy()}, {set.v, setKey(v)}));
+    }
+    llvm::Value* setRemove(const TV& set, const TV& x) {
+        const Ty& et = *set.t.elem;
+        TV v = implicitConvert(x, et, "set element");
+        llvm::Value* key = setKey(v);
+        if (hasRC(et)) {
+            llvm::Value* p = call("yen_map_get", ptrTy(), {ptrTy(), ptrTy()}, {set.v, key});
+            auto* hitBB = newBB("set.remove.hit");
+            auto* contBB = newBB("set.remove.cont");
+            b->CreateCondBr(b->CreateIsNotNull(p), hitBB, contBB);
+            b->SetInsertPoint(hitBB);
+            releaseValue(TV(b->CreateLoad(llType(et), p), et));
+            b->CreateStore(llvm::Constant::getNullValue(llType(et)), p);
+            b->CreateBr(contBB);
+            b->SetInsertPoint(contBB);
+        }
+        return fromI8(call("yen_map_remove", i8(), {ptrTy(), ptrTy()}, {set.v, key}));
+    }
+    TV setElements(const TV& set) {
+        return own(TV(call("yen_map_values", ptrTy(), {ptrTy(), ptrTy()}, {set.v, retainSlotOrNull(*set.t.elem)}),
+                      Ty::arrayT(*set.t.elem)));
+    }
+    // union / intersect / difference / symmetric_diff: a new set
+    TV setCombine(const std::string& op, const TV& a, const TV& bset) {
+        if (a.t != bset.t) fail("set operation on `" + a.t.str() + "` and `" + bset.t.str() + "`");
+        TV out = newSet(*a.t.elem);
+        TV ea = setElements(a), eb = setElements(bset);
+        forEachElement(ea, [&](llvm::Value*, const TV& x) {
+            llvm::Value* inB = setHas(bset, x);
+            llvm::Value* keep = op == "union" || op == "difference" || op == "symmetric_diff"
+                                    ? (op == "union" ? (llvm::Value*)b->getTrue() : b->CreateNot(inB)) : inB;
+            auto* yes = newBB("set.keep");
+            auto* no = newBB("set.next");
+            b->CreateCondBr(keep, yes, no);
+            b->SetInsertPoint(yes);
+            setInsert(out, x);
+            b->CreateBr(no);
+            b->SetInsertPoint(no);
+        });
+        if (op == "union" || op == "symmetric_diff") {
+            forEachElement(eb, [&](llvm::Value*, const TV& x) {
+                llvm::Value* keep = op == "union" ? (llvm::Value*)b->getTrue() : b->CreateNot(setHas(a, x));
+                auto* yes = newBB("set.keep");
+                auto* no = newBB("set.next");
+                b->CreateCondBr(keep, yes, no);
+                b->SetInsertPoint(yes);
+                setInsert(out, x);
+                b->CreateBr(no);
+                b->SetInsertPoint(no);
+            });
+        }
+        return out;
+    }
+
+    static bool isSetFn(const std::string& n) { return n.rfind("set_", 0) == 0; }
+
+    // The Set functions (interpreter names). They mutate and return the set
+    // itself, so the interpreter idiom `s = set_add(s, x)` works too.
+    TV emitSetFn(const std::string& n, const CallExpr* c, const Ty* hint) {
+        auto argc = c->arguments.size();
+        auto need = [&](size_t k) { if (argc != k) fail("`" + n + "` takes " + std::to_string(k) + " argument(s)"); };
+        if (n == "set_new") {
+            need(0);
+            if (hint && hint->k == Ty::Set && hint->known()) return newSet(*hint->elem);
+            fail("cannot infer the element type of this set; annotate it (e.g. `let s: Set<string> = set_new();`)");
+        }
+        if (n == "set_from_list") {
+            need(1);
+            Ty listHint = hint && hint->k == Ty::Set ? Ty::arrayT(*hint->elem) : Ty::unknown();
+            TV xs = emitExpr(c->arguments[0].get(), listHint.k == Ty::Array ? &listHint : nullptr);
+            if (xs.t.k != Ty::Array) fail("`set_from_list` needs an array");
+            TV out = newSet(*xs.t.elem);
+            forEachElement(xs, [&](llvm::Value*, const TV& x) { setInsert(out, x); });
+            return out;
+        }
+        if (argc == 0) fail("`" + n + "` needs a set");
+        TV set = emitExpr(c->arguments[0].get());
+        if (set.t.k != Ty::Set) fail("`" + n + "` needs a Set, found `" + set.t.str() + "`");
+        auto elem = [&](size_t i) { return emitAs(c->arguments[i].get(), *set.t.elem, "set element"); };
+        if (n == "set_add") { need(2); setInsert(set, elem(1)); retainValue(set); return own(TV(set.v, set.t)); }
+        if (n == "set_remove") { need(2); setRemove(set, elem(1)); retainValue(set); return own(TV(set.v, set.t)); }
+        if (n == "set_contains") { need(2); return {setHas(set, elem(1)), Ty::boolT()}; }
+        if (n == "set_size") { need(1); return {call("yen_map_len", i64(), {ptrTy()}, {set.v}), Ty::intT()}; }
+        if (n == "set_to_list") { need(1); return setElements(set); }
+        if (n == "set_is_subset") {
+            need(2);
+            TV other = emitExpr(c->arguments[1].get());
+            if (other.t != set.t) fail("`set_is_subset` needs two sets of the same type");
+            auto* acc = entryAlloca(i1(), "subset");
+            b->CreateStore(b->getTrue(), acc);
+            forEachElement(setElements(set), [&](llvm::Value*, const TV& x) {
+                b->CreateStore(b->CreateAnd(b->CreateLoad(i1(), acc), setHas(other, x)), acc);
+            });
+            return {b->CreateLoad(i1(), acc), Ty::boolT()};
+        }
+        static const std::map<std::string, std::string> ops = {{"set_union", "union"}, {"set_intersect", "intersect"},
+            {"set_difference", "difference"}, {"set_symmetric_diff", "symmetric_diff"}};
+        auto op = ops.find(n);
+        if (op != ops.end()) {
+            need(2);
+            return setCombine(op->second, set, emitExpr(c->arguments[1].get()));
+        }
+        fail("unknown set function `" + n + "`");
+    }
+
+    Ty setFnType(const std::string& n, const std::vector<Ty>& args) {
+        auto a0 = args.empty() ? Ty::unknown() : args[0];
+        if (n == "set_new") return Ty::setT(Ty::unknown());
+        if (n == "set_from_list") return a0.k == Ty::Array ? Ty::setT(*a0.elem) : Ty::unknown();
+        if (n == "set_contains" || n == "set_is_subset") return Ty::boolT();
+        if (n == "set_size") return Ty::intT();
+        if (n == "set_to_list") return a0.k == Ty::Set ? Ty::arrayT(*a0.elem) : Ty::unknown();
+        return a0;  // add, remove, union, ...
+    }
+
     // ---- HTTP: server (plain sockets) and client (libcurl)
     static bool isHttpFn(const std::string& n) {
         static const std::set<std::string> fns = {"http_server", "http_server_next", "http_server_respond",
@@ -4314,6 +4448,14 @@ public:
     Ty builtinMethodType(const Ty& o, const std::string& m, const std::vector<Ty>& args) {
         auto arg = [&](size_t i) { return i < args.size() ? args[i] : Ty::unknown(); };
         if (o.k == Ty::Chan) return chanBuiltinType(m, o);
+        if (o.k == Ty::Set) {
+            if (m == "has" || m == "contains" || m == "remove" || m == "is_empty") return Ty::boolT();
+            if (m == "len" || m == "size") return Ty::intT();
+            if (m == "add") return Ty::voidT();
+            if (m == "to_list" || m == "values") return Ty::arrayT(*o.elem);
+            if (m == "union" || m == "intersect" || m == "difference") return o;
+            return Ty::unknown();
+        }
         if (o.k == Ty::Atomic) {
             if (m == "add" || m == "sub" || m == "get" || m == "inc" || m == "dec") return Ty::intT();
             if (m == "cas" || m == "compare_and_swap") return Ty::boolT();
@@ -4405,7 +4547,7 @@ public:
     // type from the first later statement that fixes it: `xs.push(e)`,
     // `m[k] = v`, `m.set(k, v)`, `best = Some(e)`, `xs = expr`, `xs += [e]`.
     static bool incompleteType(const Ty& t) {
-        return (t.k == Ty::Array || t.k == Ty::Map || t.k == Ty::Option || t.k == Ty::Chan) && !t.known();
+        return (t.k == Ty::Array || t.k == Ty::Map || t.k == Ty::Option || t.k == Ty::Chan || t.k == Ty::Set) && !t.known();
     }
 
     // `[]` and `{}` infer as unknown: give them their shape.
@@ -4431,10 +4573,13 @@ public:
                 return Ty::arrayT(inferExpr(c->arguments.back().get(), env));
             if (m == "set" && c->arguments.size() == 2) return Ty::mapT(inferExpr(c->arguments[1].get(), env));
             if (m == "send") return Ty::chanT(inferExpr(c->arguments.back().get(), env));
+            if (m == "add" && c->arguments.size() == 1) return Ty::setT(inferExpr(c->arguments[0].get(), env));
         }
         auto* fv = dynamic_cast<const VariableExpr*>(c->callee.get());
         if (fv && fv->name == "send" && c->arguments.size() == 2 && isVarNamed(c->arguments[0].get(), name))
             return Ty::chanT(inferExpr(c->arguments[1].get(), env));
+        if (fv && fv->name == "set_add" && c->arguments.size() == 2 && isVarNamed(c->arguments[0].get(), name))
+            return Ty::setT(inferExpr(c->arguments[1].get(), env));
         return Ty::unknown();
     }
 
@@ -4792,6 +4937,16 @@ public:
             case Ty::Atomic:
                 return toStr(TV(call("yen_atomic_get", i64(), {ptrTy()}, {v.v}), Ty::intT()));
             case Ty::Mutex: return lit("Mutex");
+            case Ty::Set: {
+                TV els = setElements(v);
+                llvm::Value* acc = entryAlloca(ptrTy(), "setstr");
+                b->CreateStore(strConst("{"), acc);
+                forEachElement(els, [&](llvm::Value* idx, const TV& el) {
+                    TV sep(b->CreateSelect(b->CreateICmpEQ(idx, ci64(0)), strConst(""), strConst(", ")), Ty::strT());
+                    storeReplacing(acc, cat(cat(TV(b->CreateLoad(ptrTy(), acc), Ty::strT()), sep), toStr(el)));
+                });
+                return cat(own(TV(b->CreateLoad(ptrTy(), acc), Ty::strT())), lit("}"));
+            }
             case Ty::Dyn: {
                 llvm::Value* slot = entryAlloca(ptrTy(), "dyn.str");
                 auto* endBB = newBB("dyn.str.end");
@@ -6383,6 +6538,7 @@ public:
                 return emitWrapCtor(v->name, c, hint);
             if (!shadowed && !functions.count(v->name) && v->name == "chan") return emitChanNew(c, hint);
             if (!shadowed && !functions.count(v->name) && isHttpFn(v->name)) return emitHttp(v->name, c);
+            if (!shadowed && !functions.count(v->name) && isSetFn(v->name)) return emitSetFn(v->name, c, hint);
             if (!shadowed && !functions.count(v->name) && (v->name == "json_parse" || v->name == "json_from_string"))
                 return emitJsonParse(c, hint);
             if (!shadowed && structs.count(v->name)) {
@@ -7089,6 +7245,17 @@ public:
             }
             if (m == "try_lock") return {fromI8(call("yen_mutex_try_lock", i8(), {ptrTy()}, {o.v})), Ty::boolT()};
             fail("mutexes have no method `" + m + "` (use lock, unlock, try_lock)");
+        }
+        if (o.t.k == Ty::Set) {
+            auto needS = [&](size_t n) { if (args.size() != n) fail("`." + m + "()` takes " + std::to_string(n) + " argument(s)"); };
+            if (m == "add") { needS(1); setInsert(o, args[0]); return {nullptr, Ty::voidT()}; }
+            if (m == "has" || m == "contains") { needS(1); return {setHas(o, args[0]), Ty::boolT()}; }
+            if (m == "remove") { needS(1); return {setRemove(o, args[0]), Ty::boolT()}; }
+            if (m == "len" || m == "size") { needS(0); return {call("yen_map_len", i64(), {ptrTy()}, {o.v}), Ty::intT()}; }
+            if (m == "is_empty") { needS(0); return {b->CreateICmpEQ(call("yen_map_len", i64(), {ptrTy()}, {o.v}), ci64(0)), Ty::boolT()}; }
+            if (m == "to_list" || m == "values") { needS(0); return setElements(o); }
+            if (m == "union" || m == "intersect" || m == "difference") { needS(1); return setCombine(m, o, args[0]); }
+            fail("sets have no method `" + m + "` (add, has, remove, len, is_empty, to_list, union, intersect, difference)");
         }
         if (o.t.k == Ty::Chan) {
             TV out;
@@ -7888,6 +8055,9 @@ public:
                    bool mapPairs) {
         TV coll = emitExpr(iterable);
         if (coll.t.k == Ty::Chan) return emitChanLoop(coll, body, bind);
+        if (coll.t.k == Ty::Set)  // its elements, in insertion order
+            coll = own(TV(call("yen_map_values", ptrTy(), {ptrTy(), ptrTy()}, {coll.v, retainSlotOrNull(*coll.t.elem)}),
+                          Ty::arrayT(*coll.t.elem)));
         TV vals;
         if (coll.t.k == Ty::Map && mapPairs) {
             Ty vt = *coll.t.elem;

@@ -444,6 +444,25 @@ let leaf: Tree<int> = Tree.Leaf;                               // from the annot
 `yenc` compiles each instantiation (`Stack<int>`, `Stack<string>`,
 `Tree<int>`) to its own native type, like C++ templates and Rust generics.
 
+## Sets
+
+```yen
+var seen: Set<int> = set_new();
+for x in [3, 1, 3, 2] { seen.add(x); }       // {3, 1, 2}: insertion order
+print seen.has(2), seen.len();
+for x in seen { print x; }
+
+var a = set_from_list(["apple", "pear", "fig"]);
+a = set_add(a, "kiwi");                        // the functional form works in both modes
+print set_to_list(set_intersect(a, set_from_list(["fig", "kiwi"])));
+```
+
+Set functions: `set_new`, `set_from_list`, `set_add`, `set_remove`,
+`set_contains`, `set_size`, `set_union`, `set_intersect`, `set_difference`,
+`set_symmetric_diff`, `set_is_subset`, `set_to_list`. With `yenc`, `Set<T>` also
+has methods (`add`, `has`, `remove`, `len`, `is_empty`, `to_list`, `union`,
+`intersect`, `difference`) and works for any element type, structs included.
+
 ## JSON
 
 `json_to_string` turns any value made of numbers, bools, strings, arrays,

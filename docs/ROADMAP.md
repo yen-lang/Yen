@@ -91,7 +91,7 @@ ThreadSanitizer builds (`YENC_SANITIZE=thread`).
   `yenc lsp` with diagnostics, completion, hover with inferred types,
   go-to-definition, and scope-aware references and rename
 - Port the rest of the interpreter stdlib to the native runtime (CSV,
-  colors, sets); done: `json` (typed), `fs`, `os`, `path`, strings, time,
+  colors); done: sets (`Set<T>`), `json` (typed), `fs`, `os`, `path`, strings, time,
   `regex`, TCP and UDP sockets, HTTP server and client, `datetime`
 
 ## Phase 5: one language, one semantics

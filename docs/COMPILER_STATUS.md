@@ -48,7 +48,8 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - `Option<T>` and `Result<T, E>` with `?`, `??`, `unwrap`, `expect`, `unwrap_or`
 - Enums with data (tagged unions), nested patterns, guards, struct patterns,
   and exhaustiveness checking for enums, `Option`, `Result` and `bool`
-- String-keyed maps `{string: V}` (insertion ordered)
+- String-keyed maps `{string: V}` (insertion ordered) and sets `Set<T>` for any
+  element type (insertion ordered; the interpreter's `set_*` functions plus methods)
 - Generics: `struct Stack<T>`, `struct Pair<A, B>`, `enum Tree<T>`, `class Box<T>`, `func first<T>(xs: [T])`,
   trait bounds (`<T: Shape + Named>`) checked at each instantiation,
   type arguments inferred from constructor arguments or annotations, or
