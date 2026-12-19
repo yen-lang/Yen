@@ -1,0 +1,31 @@
+trait Shape {
+    func area() -> float;
+}
+trait Named {
+    func name() -> string;
+}
+struct Circle { r: float; }
+struct Square { s: float; }
+impl Shape for Circle { func area() -> float { return 3.0 * this.r * this.r; } }
+impl Named for Circle { func name() -> string { return "circle"; } }
+impl Shape for Square { func area() -> float { return this.s * this.s; } }
+
+func describe<T: Shape + Named>(x: T) -> string {
+    return x.name() + " with area " + str(x.area());
+}
+
+func largest<T: Shape>(xs: [T]) -> float {
+    var best = 0.0;
+    for x in xs { if (x.area() > best) { best = x.area(); } }
+    return best;
+}
+
+struct Holder<T: Shape> {
+    item: T;
+    func double_area() -> float { return 2.0 * this.item.area(); }
+}
+
+print describe(Circle(1.0));
+print largest([Square(2.0), Square(3.0)]);
+print largest([Circle(1.0), Circle(2.0)]);
+print Holder(Square(1.5)).double_area();

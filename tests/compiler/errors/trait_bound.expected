@@ -1,0 +1,1 @@
+`Square` does not implement trait `Shape`, required by `T: Shape` in `f`

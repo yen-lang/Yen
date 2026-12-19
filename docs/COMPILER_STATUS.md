@@ -42,6 +42,7 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
   and exhaustiveness checking for enums, `Option`, `Result` and `bool`
 - String-keyed maps `{string: V}` (insertion ordered)
 - Generics: `struct Stack<T>`, `struct Pair<A, B>`, `enum Tree<T>`, `func first<T>(xs: [T])`,
+  trait bounds (`<T: Shape + Named>`) checked at each instantiation,
   type arguments inferred from constructor arguments or annotations, or
   explicit (`Stack<int>(...)`); each instantiation is monomorphized
 - Native standard library: JSON (`json_to_string`, typed `json_parse<T>` with

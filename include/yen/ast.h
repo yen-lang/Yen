@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <map>
 #include <iostream>
 #include <optional>
 #include <variant>
@@ -474,6 +475,7 @@ struct FunctionStmt : Statement {
     std::string returnType;
     std::unique_ptr<Statement> body;
     std::vector<std::string> typeParams;  // func first<T>(...)
+    std::map<std::string, std::vector<std::string>> typeBounds;  // T: Shape + Named
 
     FunctionStmt(std::string n, std::vector<std::string> params, std::unique_ptr<Statement> b,
                  std::vector<std::string> paramTypes = {}, std::string retType = "",
@@ -608,6 +610,7 @@ public:
     // Methods declared inside the struct body. Owned by `classForm`.
     std::vector<FunctionStmt*> methods;
     std::vector<std::string> typeParams;  // struct Pair<A, B> { ... }
+    std::map<std::string, std::vector<std::string>> typeBounds;
     // For typed / method-bearing structs the parser also builds an equivalent
     // data class so the interpreter can run them (positional constructor,
     // methods, `Name(field: value)` printing). Null for legacy structs.

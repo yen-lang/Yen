@@ -1,0 +1,4 @@
+trait Shape { func area() -> float; }
+struct Square { s: float; }
+func f<T: Shape>(x: T) -> float { return 1.0; }
+print f(Square(1.0));

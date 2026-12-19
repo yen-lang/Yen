@@ -692,6 +692,11 @@ public:
         }
         name += ">";
         if (structs.count(name)) return name;
+        if (!g.decl->typeBounds.empty()) {
+            std::map<std::string, Ty> m;
+            for (size_t i = 0; i < args.size(); ++i) m[g.typeParams[i]] = args[i];
+            checkBounds(g.decl->typeBounds, m, "`" + baseName + "`");
+        }
         StructInfo si;
         si.decl = g.decl;
         si.fields = g.fields;
@@ -798,6 +803,35 @@ public:
             }
         }
         return found;
+    }
+
+    // Does a concrete type satisfy a trait bound?
+    bool satisfiesTrait(const Ty& t, const std::string& trait) {
+        if (t.k == Ty::Dyn) return t.name == trait;
+        if (t.k == Ty::Struct) {
+            if (implementsTrait(t.name, trait)) return true;
+            auto it = structs.find(t.name);
+            return it != structs.end() && !it->second.base.empty() && implementsTrait(it->second.base, trait);
+        }
+        if (t.k == Ty::Class) {
+            for (std::string c = t.name; !c.empty(); c = classes[c].parent)
+                if (classTraits[c].count(trait)) return true;
+        }
+        return false;
+    }
+
+    void checkBounds(const std::map<std::string, std::vector<std::string>>& bounds,
+                     const std::map<std::string, Ty>& args, const std::string& owner) {
+        for (auto& [tp, traitsNeeded] : bounds) {
+            auto a = args.find(tp);
+            if (a == args.end()) continue;
+            for (auto& tr : traitsNeeded) {
+                if (!traits.count(tr)) fail("unknown trait `" + tr + "` in the bound of `" + tp + "` (" + owner + ")");
+                if (!satisfiesTrait(a->second, tr))
+                    fail("`" + a->second.str() + "` does not implement trait `" + tr + "`, required by `" + tp + ": " +
+                         tr + "` in " + owner);
+            }
+        }
     }
 
     TV boxDyn(const TV& v, const Ty& to) {
@@ -2416,9 +2450,12 @@ public:
     }
 
     // ---- classes: hierarchy, inherited fields, traits
+    std::map<std::string, std::set<std::string>> classTraits;  // class -> traits it implements
+
     void applyTraitToClass(ClassInfo& ci, const std::string& traitName) {
         auto tr = traits.find(traitName);
         if (tr == traits.end()) fail("unknown trait `" + traitName + "`");
+        classTraits[ci.name].insert(traitName);
         for (const auto& d : tr->second->defaultMethods)
             if (!findMethod(ci.name, d->name).second) ci.methods[d->name] = d.get();
         for (const auto& req : tr->second->requiredMethods)
@@ -6039,6 +6076,7 @@ public:
             for (auto& a : argTys) got += (got.empty() ? "" : ", ") + a.str();
             fail("cannot infer the type parameters of `" + fn->name + "` from arguments (" + got + ")");
         }
+        if (!fn->typeBounds.empty()) checkBounds(fn->typeBounds, targs, "`" + fn->name + "`");
         TypeParamScope tpScope(typeParamStack, targs);
         std::vector<Ty> params;
         paramTypesFor(fn, argTys, nullptr, params, true);

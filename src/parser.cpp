@@ -672,6 +672,7 @@ std::unique_ptr<Statement> Parser::functionStatement() {
     consume(TokenType::Identifier, "Expected function name.");
     std::string name = tokens[current - 1].lexeme;
     std::vector<std::string> typeParams = parseTypeParams();
+    auto typeBounds = lastTypeBounds;
     consume(TokenType::LParen, "Expected '(' after function name.");
 
     std::vector<std::string> params;
@@ -716,6 +717,7 @@ std::unique_ptr<Statement> Parser::functionStatement() {
     if (match(TokenType::Semicolon)) {
         auto decl = std::make_unique<FunctionStmt>(name, std::move(params), nullptr, std::move(paramTypes), returnType, std::move(paramDefaults));
         decl->typeParams = typeParams;
+        decl->typeBounds = typeBounds;
         return decl;
     }
 
@@ -723,6 +725,7 @@ std::unique_ptr<Statement> Parser::functionStatement() {
     auto body = blockStatement();
     auto fn = std::make_unique<FunctionStmt>(name, std::move(params), std::move(body), std::move(paramTypes), returnType, std::move(paramDefaults));
     fn->typeParams = typeParams;
+    fn->typeBounds = typeBounds;
     return fn;
 }
 
@@ -982,10 +985,17 @@ std::unique_ptr<Statement> Parser::selectStatement() {
 
 std::vector<std::string> Parser::parseTypeParams() {
     std::vector<std::string> tps;
+    lastTypeBounds.clear();
     if (!match(TokenType::Less)) return tps;
     do {
         consume(TokenType::Identifier, "Expected a type parameter name.");
         tps.push_back(previous().lexeme);
+        if (match(TokenType::Colon)) {  // bounds: T: Shape + Named
+            do {
+                consume(TokenType::Identifier, "Expected a trait name in the bound.");
+                lastTypeBounds[tps.back()].push_back(previous().lexeme);
+            } while (match(TokenType::Plus));
+        }
     } while (match(TokenType::Comma));
     consumeTypeClose();
     return tps;
@@ -1019,6 +1029,7 @@ std::unique_ptr<Statement> Parser::structStatement() {
     consume(TokenType::Identifier, "Expected struct name.");
     std::string name = tokens[current - 1].lexeme;
     std::vector<std::string> typeParams = parseTypeParams();
+    auto typeBounds = lastTypeBounds;
     consume(TokenType::LBrace, "Expected '{' after struct name.");
 
     std::vector<std::string> fields;
@@ -1053,6 +1064,7 @@ std::unique_ptr<Statement> Parser::structStatement() {
     consume(TokenType::RBrace, "Expected '}' to close struct.");
     auto stmt = std::make_unique<StructStmt>(name, fields);
     stmt->typeParams = typeParams;
+    stmt->typeBounds = typeBounds;
     stmt->fieldTypes = std::move(fieldTypes);
     if (modern) {
         // Equivalent data class for the interpreter: positional constructor,

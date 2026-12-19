@@ -40,7 +40,7 @@ Done: **explicit generics**: `func first<T>(xs: [T]) -> T`, generic structs
 Done: **trait objects** for structs (`[Shape]`, `dyn Shape`), boxed and
 dispatched over the implementing structs.
 
-- Trait bounds on generic parameters (`func show<T: Display>(x: T)`)
+Done: **trait bounds** on generic parameters (`func show<T: Shape + Named>`).
 
 Done: **tuples** (`(a, b)`, `t.0`, `(int, string)` types, multiple return
 values, `zip`/`enumerate`, `for (k, v) in map`) and **destructuring**;

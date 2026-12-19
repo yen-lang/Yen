@@ -45,6 +45,7 @@ private:
     std::string parseTypeName();
     std::unique_ptr<Statement> selectStatement();
     std::vector<std::string> parseTypeParams();  // <T, U> after a declaration name
+    std::map<std::string, std::vector<std::string>> lastTypeBounds;  // bounds read by parseTypeParams
     bool genericCallAhead();                     // `Name<...>(` at the current `<`
     void consumeTypeClose();
     int pendingGreater = 0;  // '>>' closing two generic lists

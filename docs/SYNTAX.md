@@ -400,6 +400,16 @@ let names: Stack<string> = Stack([]); // or from the annotation
 print largest([3, 9, 2]);            // 9
 ```
 
+Type parameters can require traits (bounds); a call with a type that does
+not implement them is a compile error at the call:
+
+```yen
+func describe<T: Shape + Named>(x: T) -> string {
+    return x.name() + " with area " + str(x.area());
+}
+struct Holder<T: Shape> { item: T; }
+```
+
 Enums can be generic too:
 
 ```yen
