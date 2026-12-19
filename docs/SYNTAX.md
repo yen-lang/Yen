@@ -663,6 +663,16 @@ let (_, rest) = divmod(9, 4);      // `_` skips a value
 for (i, name) in enumerate(["a", "b"]) { print "${i}: ${name}"; }
 for (k, v) in zip(keys, values) { print k + "=" + str(v); }
 for (name, age) in ages { print name + " is " + str(age); }   // maps
+
+struct Cfg { host: string; port: int; }
+let {host, port} = Cfg("localhost", 8080);   // struct and class fields by name
+```
+
+Spread copies the elements of an array into an array literal:
+
+```yen
+let a = [1, 2, 3];
+let b = [0, ...a, 4, ...a];        // [0, 1, 2, 3, 4, 1, 2, 3]
 ```
 
 ## Errors: throw, try, catch, finally

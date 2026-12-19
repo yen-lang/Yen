@@ -2386,6 +2386,7 @@ public:
             if (auto* x = dynamic_cast<ForStmt*>(s)) { expr(x->iterable.get()); stmt(x->body.get()); return; }
             if (auto* x = dynamic_cast<ForDestructureStmt*>(s)) { expr(x->iterable.get()); stmt(x->body.get()); return; }
             if (auto* x = dynamic_cast<DestructureLetStmt*>(s)) { expr(x->expression.get()); return; }
+            if (auto* x = dynamic_cast<ObjectDestructureLetStmt*>(s)) { expr(x->expression.get()); return; }
             if (auto* x = dynamic_cast<RepeatStmt*>(s)) { expr(x->count.get()); stmt(x->body.get()); return; }
             if (auto* x = dynamic_cast<ReturnStmt*>(s)) { expr(x->value.get()); return; }
             if (auto* x = dynamic_cast<ExpressionStmt*>(s)) { expr(x->expression.get()); return; }
@@ -2596,6 +2597,7 @@ public:
         if (auto* x = dynamic_cast<const ForStmt*>(s)) return exprThrows(x->iterable.get()) || stmtThrows(x->body.get());
         if (auto* x = dynamic_cast<const ForDestructureStmt*>(s)) return exprThrows(x->iterable.get()) || stmtThrows(x->body.get());
         if (auto* x = dynamic_cast<const DestructureLetStmt*>(s)) return exprThrows(x->expression.get());
+        if (auto* x = dynamic_cast<const ObjectDestructureLetStmt*>(s)) return exprThrows(x->expression.get());
         if (auto* x = dynamic_cast<const RepeatStmt*>(s)) return exprThrows(x->count.get()) || stmtThrows(x->body.get());
         if (auto* x = dynamic_cast<const ReturnStmt*>(s)) return exprThrows(x->value.get());
         if (auto* x = dynamic_cast<const ExpressionStmt*>(s)) return exprThrows(x->expression.get());
@@ -3262,7 +3264,13 @@ public:
         if (auto* li = dynamic_cast<const ListExpr*>(e)) {
             Ty el = Ty::unknown();
             for (size_t i = 0; i < li->elements.size(); ++i) {
-                Ty t = inferExpr(li->elements[i].get(), env);
+                Ty t;
+                if (auto* sp = dynamic_cast<const SpreadExpr*>(li->elements[i].get())) {
+                    Ty st = inferExpr(sp->expression.get(), env);
+                    t = st.k == Ty::Array ? *st.elem : Ty::unknown();
+                } else {
+                    t = inferExpr(li->elements[i].get(), env);
+                }
                 if (el.isNum() && t.isNum()) el = unifyNumeric(el, t, false, isIntLiteral(li->elements[i].get()), false);
                 else el = merge(el, t);
             }
@@ -3581,6 +3589,19 @@ public:
         } else if (auto* dl = dynamic_cast<const DestructureLetStmt*>(s)) {
             auto ts = destructTypes(inferExpr(dl->expression.get(), env), dl->names.size(), false);
             for (size_t i = 0; i < dl->names.size() && i < ts.size(); ++i) env.scopes.back()[dl->names[i]] = ts[i];
+        } else if (auto* od = dynamic_cast<const ObjectDestructureLetStmt*>(s)) {
+            Ty t = inferExpr(od->expression.get(), env);
+            for (auto& f : od->fieldNames) {
+                Ty ft = Ty::unknown();
+                if (t.k == Ty::Struct) {
+                    auto& si = structInfo(t.name);
+                    int i = si.fieldIndex(f);
+                    if (i >= 0) ft = si.types[i];
+                } else if (t.k == Ty::Class) {
+                    ft = classFieldType(t.name, f, &env);
+                }
+                env.scopes.back()[f] = ft;
+            }
         } else if (auto* m = dynamic_cast<const MatchStmt*>(s)) {
             Ty subj = inferExpr(m->expr.get(), env);
             for (auto& arm : m->arms) {
@@ -3653,15 +3674,27 @@ public:
     }
 
     // Binds `names` to the elements of a tuple or (bounds-checked) array.
+    // A destructured name: a global at the top level of main, a local elsewhere.
+    void bindName(const std::string& name, const TV& v, bool mut) {
+        if (cur->isMain && cur->scopes.size() == 1) {
+            auto g = globals.find(name);
+            if (g != globals.end()) {
+                storeReplacing(g->second.gv, implicitConvert(v, g->second.t, "`" + name + "`"));
+                return;
+            }
+        }
+        defineLocal(name, v, mut);
+    }
+
     void bindDestructure(const std::vector<std::string>& names, const TV& v, bool mut) {
         auto ts = destructTypes(v.t, names.size(), true);
         for (size_t i = 0; i < names.size(); ++i) {
             if (names[i] == "_") continue;
             if (v.t.k == Ty::Tuple) {
-                defineLocal(names[i], TV(b->CreateExtractValue(v.v, {(unsigned)i}), ts[i]), mut);
+                bindName(names[i], TV(b->CreateExtractValue(v.v, {(unsigned)i}), ts[i]), mut);
             } else {
                 llvm::Value* p = elemPtr(v, ci64((int64_t)i));
-                defineLocal(names[i], TV(b->CreateLoad(llType(ts[i]), p), ts[i]), mut);
+                bindName(names[i], TV(b->CreateLoad(llType(ts[i]), p), ts[i]), mut);
             }
         }
     }
@@ -5849,7 +5882,15 @@ public:
         }
         TV a = newArray(elem, (int64_t)li->elements.size());
         for (auto& el : li->elements) {
-            if (dynamic_cast<const SpreadExpr*>(el.get())) fail("spread `...` is not supported by yenc yet");
+            if (auto* sp = dynamic_cast<const SpreadExpr*>(el.get())) {
+                // [...xs]: append a copy of every element
+                TV src = emitExpr(sp->expression.get(), &a.t);
+                if (src.t.k != Ty::Array || *src.t.elem != elem)
+                    fail("cannot spread `" + src.t.str() + "` into `" + a.t.str() + "`");
+                call("yen_array_extend", llvm::Type::getVoidTy(*ctx), {ptrTy(), ptrTy(), i64(), ptrTy()},
+                     {a.v, src.v, ci64(sizeOf(elem)), retainSlotOrNull(elem)});
+                continue;
+            }
             arrPush(a, emitAs(el.get(), elem, "array element"));
         }
         return a;
@@ -8147,6 +8188,33 @@ public:
             bindDestructure(dl->names, v, dl->isMutable);
             return;
         }
+        if (auto* od = dynamic_cast<const ObjectDestructureLetStmt*>(s)) {
+            // let {x, y} = point;  (struct or class fields, copied into locals)
+            TV v = emitExpr(od->expression.get());
+            if (v.t.k == Ty::Struct) {
+                auto& si = structInfo(v.t.name);
+                llvm::Value* p = pinToSlot(v);
+                for (auto& f : od->fieldNames) {
+                    int i = si.fieldIndex(f);
+                    if (i < 0) fail("struct `" + v.t.name + "` has no field `" + f + "`");
+                    const Ty& ft = si.types[(size_t)i];
+                    bindName(f, TV(b->CreateLoad(llType(ft), b->CreateStructGEP(si.llty, p, (unsigned)i)), ft),
+                             od->isMutable);
+                }
+                return;
+            }
+            if (v.t.k == Ty::Class) {
+                for (auto& f : od->fieldNames) {
+                    if (fixedClass(v.t.name).fieldIndex(f) < 0)
+                        fail("class `" + v.t.name + "` has no field `" + f + "`");
+                    Ty ft;
+                    llvm::Value* p = classFieldPtr(v, f, ft);
+                    bindName(f, TV(b->CreateLoad(llType(ft), p), ft), od->isMutable);
+                }
+                return;
+            }
+            fail("`let {...} =` needs a struct or a class, not `" + v.t.str() + "`");
+        }
         if (auto* rp = dynamic_cast<const RepeatStmt*>(s)) return emitRepeat(rp);
         if (dynamic_cast<const BreakStmt*>(s) || dynamic_cast<const ContinueStmt*>(s)) {
             bool isBreak = dynamic_cast<const BreakStmt*>(s) != nullptr;
@@ -8730,6 +8798,36 @@ public:
                 } else if (auto* c = dynamic_cast<const ConstStmt*>(s)) {
                     name = c->name;
                     t = parseType(c->typeAnnotation);
+                } else if (dynamic_cast<const DestructureLetStmt*>(s) || dynamic_cast<const ObjectDestructureLetStmt*>(s)) {
+                    // let (a, b) = ... / let {x, y} = ...: each name is a global
+                    std::vector<std::pair<std::string, Ty>> bound;
+                    bool dmut = false;
+                    if (auto* dl = dynamic_cast<const DestructureLetStmt*>(s)) {
+                        dmut = dl->isMutable;
+                        auto ts = destructTypes(inferExpr(dl->expression.get(), genv), dl->names.size(), false);
+                        for (size_t i = 0; i < dl->names.size(); ++i)
+                            if (dl->names[i] != "_") bound.push_back({dl->names[i], i < ts.size() ? ts[i] : Ty::unknown()});
+                    } else {
+                        auto* od = dynamic_cast<const ObjectDestructureLetStmt*>(s);
+                        dmut = od->isMutable;
+                        Env tmp = genv;
+                        tmp.scopes.emplace_back();
+                        inferStmt(od, tmp);
+                        for (auto& f : od->fieldNames) bound.push_back({f, tmp.scopes.back()[f]});
+                    }
+                    for (auto& [bn, bt] : bound) {
+                        if (!bt.known()) continue;  // reported when the statement is emitted
+                        if (globals.count(bn)) {
+                            if (globals[bn].t != bt) fail("top-level `" + bn + "` is redeclared with a different type");
+                            continue;
+                        }
+                        auto* gv = new llvm::GlobalVariable(*mod, llType(bt), false, llvm::GlobalValue::InternalLinkage,
+                                                            llvm::Constant::getNullValue(llType(bt)), bn);
+                        globals[bn] = GlobalVar{gv, bt, dmut};
+                        globalTypes[bn] = bt;
+                        noteType(bn, bt);
+                    }
+                    continue;
                 } else {
                     continue;
                 }

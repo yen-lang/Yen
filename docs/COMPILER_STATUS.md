@@ -163,7 +163,8 @@ per such call, which does not show up in the benchmarks.
 
 ## Not supported yet
 
-Spread, object destructuring (`let {a, b} = obj`), mixed-type maps,
+Spread in call arguments (`f(...xs)`; array spread `[...a, x]` and
+struct/class destructuring `let {a, b} = obj` are supported), mixed-type maps,
 `lazy` class fields, and most interpreter-only modules. `yenc` stops with an explicit
 error naming the feature. See [ROADMAP.md](ROADMAP.md).
 

@@ -593,6 +593,16 @@ YenArray* yen_array_concat(YenArray* a, YenArray* b, int64_t esz, YenSlotFn reta
     return r;
 }
 
+/* Appends a copy of every element of b to a (b may be a itself). */
+void yen_array_extend(YenArray* a, YenArray* b, int64_t esz, YenSlotFn retain) {
+    int64_t n = b->len;
+    for (int64_t i = 0; i < n; i++) {
+        void* slot = yen_array_push_slot(a, esz);
+        memcpy(slot, b->data + i * esz, (size_t)esz);
+        if (retain) retain(slot);
+    }
+}
+
 /* ---------------------------------------------------------------- maps */
 
 /* String-keyed hash map with insertion-ordered entries. Values are stored

@@ -1,0 +1,46 @@
+struct Point { x: float; y: float; label: string; }
+class Player {
+    let name: string;
+    let hp: int;
+    func init(name: string, hp: int) { this.name = name; this.hp = hp; }
+}
+
+let a = [1, 2, 3];
+let b = [...a, 4, ...a];
+print b;
+let words = ["go", "rust"];
+let all = ["c++", ...words, "yen"];
+print all;
+print len([...all, ...all]);
+var grid: [[int]] = [[1], [2]];
+let more = [...grid, [3, 4]];
+print more;
+
+let p = Point(1.5, -2.0, "origin-ish");
+let {x, y, label} = p;
+print label + ": " + str(x + y);
+var {hp, name} = Player("ana", 90);
+hp -= 15;
+print name + " " + str(hp);
+
+let shout = || upper(label);     // captured destructured name
+print shout();
+
+struct Cfg { host: string; port: int; }
+let {host, port} = Cfg("localhost", 8080);
+var (count, tag) = (0, "t");
+func url() -> string { return host + ":" + str(port); }
+func local_parts(c: Cfg) -> string {
+    let {host, port} = c;
+    let doubled = [...[port], ...[port * 2]];
+    return host + str(len(doubled)) + str(doubled[1]);
+}
+count += 5;
+tag = tag + "!";
+print url();
+print local_parts(Cfg("x", 1));
+print str(count) + tag;
+let base = [1, 2];
+var acc: [int] = [];
+for i in 0..3 { acc = [...acc, ...base]; }
+print len(acc);
