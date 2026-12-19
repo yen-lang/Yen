@@ -88,6 +88,8 @@ if(LLVM_FOUND)
     add_definitions(-DHAVE_LLVM)
 
     # Get LLVM libraries
+    # The host's target (AArch64, X86, ...), for emitting native code.
+    string(TOLOWER "${LLVM_NATIVE_ARCH}" YEN_NATIVE_ARCH)
     llvm_map_components_to_libnames(LLVM_LIBS
         core
         support
@@ -100,10 +102,10 @@ if(LLVM_FOUND)
         vectorize
         ipo
         nativecodegen
-        aarch64asmparser
-        aarch64codegen
-        aarch64desc
-        aarch64info
+        ${YEN_NATIVE_ARCH}asmparser
+        ${YEN_NATIVE_ARCH}codegen
+        ${YEN_NATIVE_ARCH}desc
+        ${YEN_NATIVE_ARCH}info
     )
 
     set(HAVE_LLVM TRUE)

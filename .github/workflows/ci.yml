@@ -25,8 +25,8 @@ jobs:
         run: bash tests/run_compiler_tests.sh ci-build/yenc
 
   macos:
-    name: macOS (arm64, LLVM 17)
-    runs-on: macos-14
+    name: macOS (LLVM 17)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies

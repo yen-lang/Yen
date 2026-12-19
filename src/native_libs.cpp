@@ -20,6 +20,7 @@
 #include <netdb.h>
 #endif
 #include <mutex>
+#include <cstring>
 #include <condition_variable>
 #include <queue>
 #include <atomic>
