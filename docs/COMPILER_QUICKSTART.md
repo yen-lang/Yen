@@ -368,6 +368,15 @@ Runtime errors stop the program with a message, the source line and exit code
 on an empty array, invalid string-to-number conversion, `panic("msg")` and
 `throw`.
 
+## Example applications
+
+- `examples/todo_api.yen`: a REST API (typed JSON with `json_parse<T>`, routes
+  matched with regex, errors as HTTP statuses). `./todo_api --self-test` starts
+  it on a free port and checks every route with the HTTP client.
+- `examples/wordfreq.yen`: a command-line tool (`--top N`, `--min N`, `--json`,
+  exit code 2 on bad usage).
+- `examples/snake_sdl.yen`: a game on SDL2.
+
 ## Projects: `yenc new`, `build`, `run`, `test`
 
 ```bash

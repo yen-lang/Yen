@@ -38,6 +38,12 @@
 #endif
 
 namespace YenNative {
+    // Arguments after the script name: `yen script.yen a b` -> os_args() == ["a", "b"].
+    std::vector<std::string>& scriptArgs() {
+        static std::vector<std::string> args;
+        return args;
+    }
+
 
 // Helper: extract double from Value
 static double toDouble(const Value& val) {
@@ -2756,7 +2762,9 @@ namespace OS {
     }
 
     Value args_fn(std::vector<Value>& args) {
-        return std::vector<Value>();
+        std::vector<Value> out;
+        for (auto& a : scriptArgs()) out.push_back(Value(a));
+        return out;
     }
 
     Value exit_fn(std::vector<Value>& args) {
@@ -3380,6 +3388,8 @@ namespace Testing {
         std::unordered_map<std::string, Value> result;
         result["passed"] = Value(test_pass_count);
         result["failed"] = Value(test_fail_count);
+        result["pass"] = Value(test_pass_count);   // short names, as used in the docs/tests
+        result["fail"] = Value(test_fail_count);
         result["total"] = Value(test_pass_count + test_fail_count);
         return result;
     }

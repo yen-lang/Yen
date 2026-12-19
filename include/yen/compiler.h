@@ -57,6 +57,16 @@ private:
     std::string variantTag(const Value& v);
     std::unordered_set<std::string> immutableVars;
     std::unordered_set<std::string> importedFiles;  // Track imported files to prevent cycles
+    // Function-local variables: names declared by each active call, with the
+    // values they had before it (restored on return).
+    struct LocalFrame {
+        std::unordered_map<std::string, std::pair<bool, Value>> saved;
+        std::unordered_map<std::string, bool> wasImmutable;
+    };
+    std::vector<LocalFrame> localFrames;
+    void noteLocal(const std::string& name);
+    Value& declareLocal(const std::string& name);
+    void executeFunctionBody(const Statement* body);
     std::vector<std::shared_ptr<std::vector<std::unique_ptr<Statement>>>> importedAsts;  // kept alive
     std::shared_ptr<Environment> environment = std::make_shared<Environment>();
     std::unordered_map<std::string, std::shared_ptr<Environment>> modules;

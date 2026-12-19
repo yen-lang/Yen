@@ -116,6 +116,8 @@ namespace OS {
     void registerFunctions(std::unordered_map<std::string, Value>& globals);
 }
 
+std::vector<std::string>& scriptArgs();  // set by the interpreter's main
+
 namespace Async {
     void registerFunctions(std::unordered_map<std::string, Value>& globals);
     bool isChannel(int id);

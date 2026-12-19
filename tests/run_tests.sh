@@ -22,6 +22,10 @@ for f in "$DIR"/*.yen; do
     total=$((total + 1))
     result=$("$YEN" "$f" 2>&1)
     rc=$?
+    # test_errors.yen checks that errors are reported: it must fail.
+    if [ "$name" = "test_errors.yen" ]; then
+        if [ $rc -ne 0 ] && grep -q "Error" <<< "$result"; then rc=0; else rc=1; fi
+    fi
     if [ $rc -eq 0 ]; then
         printf "  PASS  %s\n" "$name"
         pass=$((pass + 1))

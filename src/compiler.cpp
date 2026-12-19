@@ -17,6 +17,42 @@
 // ============================================================================
 // Option / Result values are ClassInstances named Some / Ok / Err with the
 // payload in field "0"; None is null.
+// ---- function-local variables
+// `let`/`var` go into one map; each function call records the names it
+// declares and restores their previous values (and mutability) on return,
+// so a callee's locals never overwrite its caller's.
+void Interpreter::noteLocal(const std::string& name) {
+    if (localFrames.empty()) return;
+    auto& f = localFrames.back();
+    if (f.saved.count(name)) return;
+    auto it = variables.find(name);
+    f.saved[name] = it == variables.end() ? std::make_pair(false, Value()) : std::make_pair(true, it->second);
+    f.wasImmutable[name] = immutableVars.count(name) > 0;
+}
+
+Value& Interpreter::declareLocal(const std::string& name) {
+    noteLocal(name);
+    return variables[name];
+}
+
+void Interpreter::executeFunctionBody(const Statement* body) {
+    localFrames.emplace_back();
+    struct Pop {
+        Interpreter& in;
+        ~Pop() {
+            auto f = std::move(in.localFrames.back());
+            in.localFrames.pop_back();
+            for (auto& [name, prev] : f.saved) {
+                if (prev.first) in.variables[name] = prev.second;
+                else in.variables.erase(name);
+                if (f.wasImmutable[name]) in.immutableVars.insert(name);
+                else in.immutableVars.erase(name);
+            }
+        }
+    } pop{*this};
+    execute(body);
+}
+
 Value Interpreter::makeVariant(const std::string& tag, const Value& payload) {
     auto inst = std::make_shared<ClassInstance>();
     inst->className = tag;
@@ -105,7 +141,7 @@ std::string Interpreter::valueToString(const Value& val) {
                 environment->define("this", Value(v));
                 Value result;
                 try {
-                    execute(toStrIt->second->body.get());
+                    executeFunctionBody(toStrIt->second->body.get());
                     result = Value();
                 } catch (const Value& returnValue) {
                     result = returnValue;
@@ -480,7 +516,7 @@ Value Interpreter::evalExpr(const Expression* expr) {
                 currentClassName = instance->className;
                 Value result;
                 try {
-                    execute(getterIt->second->body.get());
+                    executeFunctionBody(getterIt->second->body.get());
                     result = Value();
                 } catch (const Value& returnValue) {
                     result = returnValue;
@@ -1002,7 +1038,7 @@ Value Interpreter::evalExpr(const Expression* expr) {
                     Value result;
                     bool returned = false;
                     try {
-                        execute(method->body.get());
+                        executeFunctionBody(method->body.get());
                         result = Value();
                     } catch (const Value& returnValue) {
                         result = returnValue;
@@ -1043,7 +1079,7 @@ Value Interpreter::evalExpr(const Expression* expr) {
                         environment->define("this", Value(instance));
                         Value result;
                         try {
-                            execute(cloneIt->second->body.get());
+                            executeFunctionBody(cloneIt->second->body.get());
                             result = Value();
                         } catch (const Value& returnValue) {
                             result = returnValue;
@@ -1667,7 +1703,7 @@ Value Interpreter::evalExpr(const Expression* expr) {
 
             Value result;
             try {
-                execute(superMethod->body.get());
+                executeFunctionBody(superMethod->body.get());
                 result = Value();
             } catch (const Value& returnValue) {
                 result = returnValue;
@@ -1937,7 +1973,7 @@ Value Interpreter::evalExpr(const Expression* expr) {
                         currentClassName = instance->className;
                         Value result;
                         try {
-                            execute(funcIt->second->body.get());
+                            executeFunctionBody(funcIt->second->body.get());
                             result = Value();
                         } catch (const Value& returnValue) {
                             result = returnValue;
@@ -1986,7 +2022,7 @@ Value Interpreter::evalExpr(const Expression* expr) {
                         environment->define(cmpIt->second->parameters[0], right);
                         Value result;
                         try {
-                            execute(cmpIt->second->body.get());
+                            executeFunctionBody(cmpIt->second->body.get());
                             result = Value();
                         } catch (const Value& returnValue) {
                             result = returnValue;
@@ -2398,7 +2434,7 @@ Value Interpreter::evalExpr(const Expression* expr) {
                     environment->define("this", Value(instance));
                     Value result;
                     try {
-                        execute(funcIt->second->body.get());
+                        executeFunctionBody(funcIt->second->body.get());
                         result = Value();
                     } catch (const Value& returnValue) {
                         result = returnValue;
@@ -2580,7 +2616,7 @@ Value Interpreter::call(const Value& callee, std::vector<Value>& args) {
 
         Value result;
         try {
-            execute(func->body.get());
+            executeFunctionBody(func->body.get());
             result = Value();  // Return null if no explicit return
         } catch (const Value& returnValue) {
             result = returnValue;
@@ -2668,7 +2704,7 @@ Value Interpreter::call(const Value& callee, std::vector<Value>& args) {
             }
 
             try {
-                execute(initFunc->body.get());
+                executeFunctionBody(initFunc->body.get());
             } catch (const Value&) {
                 // Return from init is ignored
             }
@@ -2726,7 +2762,7 @@ void Interpreter::execute(const Statement* stmt) {
                 for (const auto& field : it->second->fields) {
                     instance[field] = Value();
                 }
-                variables[let->name] = instance;
+                declareLocal(let->name) = instance;
                 if (!let->isMutable) {
                     immutableVars.insert(let->name);
                 }
@@ -2734,7 +2770,7 @@ void Interpreter::execute(const Statement* stmt) {
             }
         }
         Value val = evalExpr(let->expression.get());
-        variables[let->name] = val;
+        declareLocal(let->name) = val;
         if (!let->isMutable) {
             immutableVars.insert(let->name);
         }
@@ -2742,7 +2778,7 @@ void Interpreter::execute(const Statement* stmt) {
     // ---- ConstStmt ----
     else if (auto constStmt = dynamic_cast<const ConstStmt*>(stmt)) {
         Value val = evalExpr(constStmt->expression.get());
-        variables[constStmt->name] = val;
+        declareLocal(constStmt->name) = val;
         immutableVars.insert(constStmt->name);
     }
     // ---- AssignStmt ----
@@ -2831,7 +2867,7 @@ void Interpreter::execute(const Statement* stmt) {
                 auto savedClassName = currentClassName;
                 currentClassName = instance->className;
                 try {
-                    execute(setterIt->second->body.get());
+                    executeFunctionBody(setterIt->second->body.get());
                 } catch (const Value&) { /* ignore return */ }
                 currentClassName = savedClassName;
                 environment = previousEnv;
@@ -3127,7 +3163,7 @@ void Interpreter::execute(const Statement* stmt) {
             int id = listVal.get<int>();
             Value item;
             while (YenNative::Async::recvOrClosed(id, item)) {
-                variables[forStmt->var] = item;
+                declareLocal(forStmt->var) = item;
                 try {
                     execute(forStmt->body.get());
                 } catch (const BreakSignal&) {
@@ -3151,7 +3187,7 @@ void Interpreter::execute(const Statement* stmt) {
             if (listVal.holds_alternative<std::string>()) {
                 const auto& str = listVal.get<std::string>();
                 for (size_t i = 0; i < str.size(); ++i) {
-                    variables[forStmt->var] = std::string(1, str[i]);
+                    declareLocal(forStmt->var) = std::string(1, str[i]);
                     try {
                         execute(forStmt->body.get());
                     } catch (const BreakSignal&) {
@@ -3173,7 +3209,7 @@ void Interpreter::execute(const Statement* stmt) {
                     environment = std::make_shared<Environment>();
                     environment->define("this", Value(instance));
                     try {
-                        execute(iterIt->second->body.get());
+                        executeFunctionBody(iterIt->second->body.get());
                     } catch (const Value&) {}
                     environment = previousEnv;
 
@@ -3184,7 +3220,7 @@ void Interpreter::execute(const Statement* stmt) {
                         environment->define("this", Value(instance));
                         Value nextVal;
                         try {
-                            execute(nextIt->second->body.get());
+                            executeFunctionBody(nextIt->second->body.get());
                             nextVal = Value(); // No return = None
                         } catch (const Value& returnValue) {
                             nextVal = returnValue;
@@ -3193,7 +3229,7 @@ void Interpreter::execute(const Statement* stmt) {
 
                         if (nextVal.holds_alternative<std::monostate>()) break;
 
-                        variables[forStmt->var] = nextVal;
+                        declareLocal(forStmt->var) = nextVal;
                         try {
                             execute(forStmt->body.get());
                         } catch (const BreakSignal&) {
@@ -3212,7 +3248,7 @@ void Interpreter::execute(const Statement* stmt) {
 
         for (const auto& item : vec) {
             // BUG FIX: Do NOT add forStmt->var to immutableVars
-            variables[forStmt->var] = item;
+            declareLocal(forStmt->var) = item;
 
             try {
                 execute(forStmt->body.get());
@@ -3381,7 +3417,7 @@ void Interpreter::execute(const Statement* stmt) {
             }
 
             // Bind the error message to the error variable
-            variables[tryCatch->errorVar] = errorMsg;
+            declareLocal(tryCatch->errorVar) = errorMsg;
 
             try {
                 execute(tryCatch->catchBlock.get());
@@ -3508,9 +3544,9 @@ void Interpreter::execute(const Statement* stmt) {
         for (size_t i = 0; i < destructure->names.size(); ++i) {
             if (destructure->names[i] == "_") continue;  // Skip wildcard
             if (i < list.size()) {
-                variables[destructure->names[i]] = list[i];
+                declareLocal(destructure->names[i]) = list[i];
             } else {
-                variables[destructure->names[i]] = Value();  // null for missing
+                declareLocal(destructure->names[i]) = Value();  // null for missing
             }
             if (!destructure->isMutable) {
                 immutableVars.insert(destructure->names[i]);
@@ -3621,7 +3657,7 @@ void Interpreter::execute(const Statement* stmt) {
             if (a.kind == SelectArm::Send) values[i] = evalExpr(a.value.get());
         }
         auto runArm = [&](const SelectArm& a, const Value* received) {
-            if (received && !a.binding.empty()) variables[a.binding] = *received;
+            if (received && !a.binding.empty()) declareLocal(a.binding) = *received;
             execute(a.body.get());
         };
         while (true) {
@@ -3669,9 +3705,9 @@ void Interpreter::execute(const Statement* stmt) {
             for (size_t i = 0; i < forDestructure->vars.size(); ++i) {
                 if (forDestructure->vars[i] == "_") continue;
                 if (i < inner.size()) {
-                    variables[forDestructure->vars[i]] = inner[i];
+                    declareLocal(forDestructure->vars[i]) = inner[i];
                 } else {
-                    variables[forDestructure->vars[i]] = Value();
+                    declareLocal(forDestructure->vars[i]) = Value();
                 }
             }
 
@@ -3694,7 +3730,7 @@ void Interpreter::execute(const Statement* stmt) {
 
         for (int i = 0; i < count; ++i) {
             if (!repeatStmt->varName.empty()) {
-                variables[repeatStmt->varName] = i;
+                declareLocal(repeatStmt->varName) = i;
             }
             try {
                 execute(repeatStmt->body.get());
@@ -3718,11 +3754,11 @@ void Interpreter::execute(const Statement* stmt) {
             if (val.holds_alternative<std::shared_ptr<ClassInstance>>()) {
                 auto instance = val.get<std::shared_ptr<ClassInstance>>();
                 auto it = instance->fields.find(fieldName);
-                variables[fieldName] = (it != instance->fields.end()) ? it->second : Value();
+                declareLocal(fieldName) = (it != instance->fields.end()) ? it->second : Value();
             } else if (val.holds_alternative<std::unordered_map<std::string, Value>>()) {
                 const auto& map = val.get<std::unordered_map<std::string, Value>>();
                 auto it = map.find(fieldName);
-                variables[fieldName] = (it != map.end()) ? it->second : Value();
+                declareLocal(fieldName) = (it != map.end()) ? it->second : Value();
             } else {
                 throw std::runtime_error("Object destructuring requires a class instance or map.");
             }

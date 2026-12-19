@@ -352,6 +352,19 @@ void Lexer::identifier() {
 
     auto it = keywords.find(text);
     TokenType type = it != keywords.end() ? it->second : TokenType::Identifier;
+    // `input` is a keyword only as a call, `input(...)`; elsewhere it is a name.
+    if (type == TokenType::Input) {
+        size_t j = current;
+        while (j < source.size() && (source[j] == ' ' || source[j] == '\t')) j++;
+        if (j >= source.size() || source[j] != '(') type = TokenType::Identifier;
+    }
+    // `repeat N { }` is a loop; `repeat = ...` and `repeat(...)` use it as a name.
+    if (type == TokenType::Repeat) {
+        size_t j = current;
+        while (j < source.size() && (source[j] == ' ' || source[j] == '\t')) j++;
+        bool assign = j < source.size() && source[j] == '=' && (j + 1 >= source.size() || source[j + 1] != '=');
+        if (assign || (j < source.size() && source[j] == '(')) type = TokenType::Identifier;
+    }
     // `data` is a keyword only in `data class`; elsewhere it is a name.
     if (type == TokenType::Data) {
         size_t j = current;

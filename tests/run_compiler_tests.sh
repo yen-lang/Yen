@@ -115,6 +115,16 @@ if command -v git >/dev/null 2>&1; then
     else report FAIL "project/registry" "$out"; fi
 fi
 
+# Example applications as integration tests.
+if out=$("$YENC" "$DIR/../examples/todo_api.yen" -o "$WORK/todo_api" 2>&1) && out=$("$WORK/todo_api" --self-test 2>&1) \
+   && ! grep -q FAIL <<< "$out" && grep -q "served 8 requests" <<< "$out"; then report PASS "examples/todo_api"
+else report FAIL "examples/todo_api" "$out"; fi
+printf "The cat and the dog. The dog's toy!\nA cat, a CAT, the end.\n" > "$WORK/words.txt"
+if out=$("$YENC" "$DIR/../examples/wordfreq.yen" -o "$WORK/wordfreq" 2>&1) && out=$("$WORK/wordfreq" "$WORK/words.txt" --top 2 2>&1) \
+   && [ "$out" = "$(printf '14 words, 8 distinct, in 1 file(s)\n  1. the             4\n  2. cat             3')" ]; then
+    report PASS "examples/wordfreq"
+else report FAIL "examples/wordfreq" "$out"; fi
+
 # Language server: a scripted LSP session (needs python3).
 if command -v python3 >/dev/null 2>&1; then
     out=$(python3 "$DIR/lsp_client.py" "$YENC_ABS" 2>&1)
