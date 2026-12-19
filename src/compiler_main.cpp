@@ -27,11 +27,13 @@ struct CompilerOptions {
     int overflowChecks = -1;  // -1: default (on at -O0)
     std::vector<std::string> linkFlags;
     std::vector<std::string> runArgs;
+    std::vector<std::pair<std::string, std::string>> packages;  // import name -> entry file
 
     void printHelp() {
         std::cout << "YEN Compiler (yenc) - Compile YEN code to native executables\n\n";
         std::cout << "Usage: yenc <input.yen> [options]\n";
-        std::cout << "       yenc new <name> | build [--release] | run [--release] [-- args] | test | check | clean\n\n";
+        std::cout << "       yenc new <name> | build [--release] | run [--release] [-- args] | test | check | clean\n";
+        std::cout << "       yenc add <name> <path | git+URL[#ref]> | deps | update\n\n";
         std::cout << "Options:\n";
         std::cout << "  -o <file>        Output file name (default: a.out)\n";
         std::cout << "  -c               Compile to object file only (.o)\n";
@@ -166,7 +168,8 @@ int compile(const CompilerOptions& options);
 int main(int argc, char* argv[]) {
     if (argc >= 2) {
         std::string cmd = argv[1];
-        if (cmd == "new" || cmd == "build" || cmd == "run" || cmd == "test" || cmd == "check" || cmd == "clean")
+        if (cmd == "new" || cmd == "build" || cmd == "run" || cmd == "test" || cmd == "check" || cmd == "clean" ||
+            cmd == "add" || cmd == "deps" || cmd == "update")
             return runProjectCommand(argc, argv);
     }
     CompilerOptions options;
@@ -247,6 +250,7 @@ int compile(const CompilerOptions& options) {
     codegen.setOverflowChecks(options.overflowChecks == 1 ||
                               (options.overflowChecks == -1 && options.optimizationLevel == 0));
     for (const auto& f : options.linkFlags) codegen.addLinkFlag(f);
+    for (const auto& [name, file] : options.packages) codegen.addPackage(name, file);
     codegen.setDebugInfo(options.debugInfo);
 
     if (!codegen.generate(ast)) {
@@ -437,6 +441,101 @@ bool findProject(Toml& toml) {
     return false;
 }
 
+// ---- dependencies
+// [dependencies]
+// mathx = "../mathx"                               # a local project or directory
+// utils = "git+https://github.com/me/utils.git#v1.0" # git, optional tag/branch
+// `import "mathx";` loads the package's library file: its yen.toml
+// `[package] lib` (default src/lib.yen, then lib.yen, then <name>.yen).
+// Git packages are cloned once into ~/.yen/packages/<name>-<ref>.
+std::string absPath(const std::string& p) {
+    char buf[4096];
+    return realpath(p.c_str(), buf) ? std::string(buf) : p;
+}
+
+std::string packageCache() {
+    const char* home = std::getenv("YEN_HOME");
+    std::string dir = home && *home ? home : std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") + "/.yen";
+    return dir + "/packages";
+}
+
+bool fetchGit(const std::string& name, const std::string& spec, std::string& dir, bool refresh) {
+    std::string url = spec.substr(4), ref;
+    size_t hash = url.find('#');
+    if (hash != std::string::npos) { ref = url.substr(hash + 1); url = url.substr(0, hash); }
+    dir = packageCache() + "/" + name + "-" + (ref.empty() ? "HEAD" : ref);
+    if (refresh && fileExists(dir)) std::system(("rm -rf '" + dir + "'").c_str());
+    if (fileExists(dir)) return true;
+    makeDirs(packageCache());
+    std::cerr << "    Fetching " << name << " (" << url << (ref.empty() ? "" : " @ " + ref) << ")\n";
+    std::string cmd = "git -c advice.detachedHead=false clone --quiet --depth 1 " + (ref.empty() ? std::string() : "--branch '" + ref + "' ") + "'" +
+                      url + "' '" + dir + "' 2>&1";
+    if (std::system(cmd.c_str()) != 0) {
+        std::cerr << "yenc: could not fetch package `" << name << "` from " << url << "\n";
+        return false;
+    }
+    return true;
+}
+
+std::string packageEntry(const std::string& name, const std::string& dir, Toml& depToml, bool& hasToml) {
+    hasToml = fileExists(dir + "/yen.toml");
+    if (hasToml) {
+        std::string err;
+        if (!parseToml(dir + "/yen.toml", depToml, err)) { std::cerr << "yenc: " << err << "\n"; return ""; }
+        std::string lib = depToml.get("package.lib");
+        if (!lib.empty()) return dir + "/" + lib;
+    }
+    for (const auto& c : {std::string("src/lib.yen"), std::string("lib.yen"), name + ".yen"})
+        if (fileExists(dir + "/" + c)) return dir + "/" + c;
+    return "";
+}
+
+// Resolves the dependencies of the project in `dir` (recursively).
+bool resolveDeps(const std::string& dir, const Toml& toml, std::map<std::string, std::string>& out,
+                 std::map<std::string, std::string>& dirs, bool refresh) {
+    for (const auto& [key, spec] : toml.values) {
+        if (key.rfind("dependencies.", 0) != 0) continue;
+        std::string name = key.substr(13);
+        std::string pdir;
+        if (spec.rfind("git+", 0) == 0) {
+            if (!fetchGit(name, spec, pdir, refresh)) return false;
+        } else {
+            pdir = spec.empty() || spec[0] == '/' ? spec : dir + "/" + spec;
+            if (!fileExists(pdir)) { std::cerr << "yenc: dependency `" << name << "`: no directory " << pdir << "\n"; return false; }
+        }
+        pdir = absPath(pdir);
+        if (dirs.count(name)) {
+            if (dirs[name] != pdir) {
+                std::cerr << "yenc: dependency `" << name << "` is required from two places:\n  " << dirs[name]
+                          << "\n  " << pdir << "\n";
+                return false;
+            }
+            continue;
+        }
+        Toml depToml;
+        bool hasToml = false;
+        std::string entry = packageEntry(name, pdir, depToml, hasToml);
+        if (entry.empty()) {
+            std::cerr << "yenc: dependency `" << name << "` in " << pdir
+                      << " has no library file (set `lib` in its yen.toml, or add src/lib.yen)\n";
+            return false;
+        }
+        dirs[name] = pdir;
+        out[name] = absPath(entry);
+        if (hasToml && !resolveDeps(pdir, depToml, out, dirs, refresh)) return false;
+    }
+    return true;
+}
+
+bool projectPackages(const Toml& toml, std::vector<std::pair<std::string, std::string>>& out, bool refresh = false) {
+    std::map<std::string, std::string> pk, dirs;
+    char buf[4096];
+    std::string root = getcwd(buf, sizeof buf) ? buf : ".";
+    if (!resolveDeps(root, toml, pk, dirs, refresh)) return false;
+    out.assign(pk.begin(), pk.end());
+    return true;
+}
+
 CompilerOptions projectOptions(const Toml& toml, bool release) {
     CompilerOptions o;
     o.inputFile = toml.get("package.entry", "src/main.yen");
@@ -448,7 +547,36 @@ CompilerOptions projectOptions(const Toml& toml, bool release) {
     o.nativeCPU = release && toml.get("build.native") == "true";
     for (auto& d : toml.list("build.lib_dirs")) o.linkFlags.push_back("-L" + d);
     for (auto& l : toml.list("build.libs")) o.linkFlags.push_back("-l" + l);
+    if (!projectPackages(toml, o.packages)) o.inputFile.clear();  // reported; compile() will stop
     return o;
+}
+
+int cmdAdd(int argc, char* argv[]) {
+    if (argc < 4) {
+        std::cerr << "usage: yenc add <name> <path | git+URL[#ref]>\n";
+        return 1;
+    }
+    std::string name = argv[2], spec = argv[3];
+    std::ifstream in("yen.toml");
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string text = ss.str();
+    std::string line = name + " = \"" + spec + "\"\n";
+    size_t sec = text.find("[dependencies]");
+    if (sec == std::string::npos) {
+        if (!text.empty() && text.back() != '\n') text += "\n";
+        text += "\n[dependencies]\n" + line;
+    } else {
+        size_t eol = text.find('\n', sec);
+        text.insert(eol == std::string::npos ? text.size() : eol + 1, line);
+    }
+    if (!writeFile("yen.toml", text)) { std::cerr << "yenc: cannot write yen.toml\n"; return 1; }
+    Toml toml;
+    std::string err;
+    std::vector<std::pair<std::string, std::string>> pk;
+    if (!parseToml("yen.toml", toml, err) || !projectPackages(toml, pk)) return 1;
+    std::cout << "added `" << name << "` (" << spec << "); use it with `import \"" << name << "\";`\n";
+    return 0;
 }
 
 int cmdNew(const std::string& name) {
@@ -457,7 +585,8 @@ int cmdNew(const std::string& name) {
     makeDirs(name + "/src");
     makeDirs(name + "/tests");
     writeFile(name + "/yen.toml",
-              "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\nentry = \"src/main.yen\"\n\n"
+              "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\nentry = \"src/main.yen\"\nlib = \"src/lib.yen\"\n\n"
+              "[dependencies]\n# mathx = \"../mathx\"\n# utils = \"git+https://github.com/me/utils.git#v1.0\"\n\n"
               "[build]\n# libs = [\"SDL2\"]\n# lib_dirs = [\"/opt/homebrew/lib\"]\nnative = false\n");
     writeFile(name + "/src/main.yen",
               "import \"lib.yen\";\n\nprint greet(\"" + name + "\");\n");
@@ -502,6 +631,7 @@ int cmdTest(const Toml& toml) {
     for (auto& t : tests) {
         std::string base = t.substr(0, t.size() - 4);
         CompilerOptions o = projectOptions(toml, false);
+        if (o.inputFile.empty()) return 1;
         o.inputFile = "tests/" + t;
         o.outputFile = "build/test/" + base;
         std::cout.flush();
@@ -551,7 +681,16 @@ int runProjectCommand(int argc, char* argv[]) {
         return rc == 0 ? 0 : 1;
     }
     if (cmd == "test") return cmdTest(toml);
+    if (cmd == "add") return cmdAdd(argc, argv);
+    if (cmd == "deps" || cmd == "update") {
+        std::vector<std::pair<std::string, std::string>> pk;
+        if (!projectPackages(toml, pk, cmd == "update")) return 1;
+        if (pk.empty()) std::cout << "no dependencies\n";
+        for (auto& [n, f] : pk) std::cout << n << " -> " << f << "\n";
+        return 0;
+    }
     CompilerOptions o = projectOptions(toml, release);
+    if (o.inputFile.empty()) return 1;
     if (cmd == "check") {
         o.typeCheckOnly = true;
         return compile(o);

@@ -1981,18 +1981,33 @@ public:
     std::vector<const ImplStmt*> pendingImpls;
     std::vector<const ExternBlock*> pendingExterns;
 
+    // Package dependencies from yen.toml: name -> entry file.
+    std::map<std::string, std::string> packages;
+    // Directory of the file whose imports are being resolved (innermost last).
+    std::vector<std::string> importDirs;
+
     void collectImport(const std::string& path) {
         if (path == "async") return;  // goroutines and channels are built into yenc
-        std::vector<std::string> candidates = {sourceDir + "/" + path, path};
-        if (path.find(".yen") == std::string::npos) {
-            candidates.push_back(sourceDir + "/" + path + ".yen");
-            candidates.push_back(path + ".yen");
+        std::string here = importDirs.empty() ? sourceDir : importDirs.back();
+        std::vector<std::string> candidates;
+        auto pkg = packages.find(path);
+        if (pkg != packages.end()) {
+            candidates.push_back(pkg->second);
+        } else {
+            candidates = {here + "/" + path, sourceDir + "/" + path, path};
+            if (path.find(".yen") == std::string::npos) {
+                candidates.push_back(here + "/" + path + ".yen");
+                candidates.push_back(sourceDir + "/" + path + ".yen");
+                candidates.push_back(path + ".yen");
+            }
         }
         for (const auto& c : candidates) {
             std::ifstream in(c);
             if (!in) continue;
-            if (importedFiles.count(c)) return;
-            importedFiles.insert(c);
+            char real[4096];
+            std::string key = realpath(c.c_str(), real) ? std::string(real) : c;  // one load per file
+            if (importedFiles.count(key)) return;
+            importedFiles.insert(key);
             std::stringstream ss;
             ss << in.rdbuf();
             Lexer lx(ss.str());
@@ -2002,8 +2017,12 @@ public:
             if (p.hadError()) fail("failed to parse imported module `" + path + "`");
             importedAsts.push_back(std::move(ast));
             int saved = curLine;
-            // Imported modules contribute declarations only.
+            // Imported modules contribute declarations only; their own imports
+            // resolve relative to their directory.
+            size_t slash = key.find_last_of('/');
+            importDirs.push_back(slash == std::string::npos ? "." : key.substr(0, slash));
             collect(importedAsts.back(), false);
+            importDirs.pop_back();
             curLine = saved;
             return;
         }
@@ -7722,6 +7741,7 @@ void LLVMCodeGen::setSourceFile(const std::string& filename) {
 
 void LLVMCodeGen::setDebugInfo(bool enable) { impl->debugInfo = enable; }
 void LLVMCodeGen::addLinkFlag(const std::string& flag) { impl->linkFlags.push_back(flag); }
+void LLVMCodeGen::addPackage(const std::string& name, const std::string& entryFile) { impl->packages[name] = entryFile; }
 void LLVMCodeGen::setOverflowChecks(bool enable) { impl->overflowChecks = enable; }
 
 void LLVMCodeGen::setNativeCPU(bool enable) {

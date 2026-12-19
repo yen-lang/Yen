@@ -99,6 +99,7 @@ print max_of(2.5, 1.0);
 ```bash
 ./yenc program.yen -O3 -o program    # or: ./yenc program.yen --run
 ./yenc new myapp && cd myapp && ../yenc run   # projects: build, run, test, yen.toml
+../yenc add mathx ../mathx                     # dependencies: local paths or git+URL#tag
 ```
 
 - Static types with inference, sized integers, checked conversions

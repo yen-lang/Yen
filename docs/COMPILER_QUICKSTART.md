@@ -398,6 +398,26 @@ native = false                   # -march=native for release builds
 A test passes when it exits with code 0 (a failed `assert`/`assert_eq` panics
 with 101) and, if `tests/<name>.expected` exists, prints exactly that.
 
+### Dependencies
+
+```toml
+[dependencies]
+mathx = "../mathx"                                    # a local project
+utils = "git+https://github.com/me/utils.git#v1.0"    # git, optional tag/branch
+```
+
+```bash
+yenc add mathx ../mathx     # writes the line above
+yenc deps                   # shows what each name resolves to
+yenc update                 # re-fetches git packages
+```
+
+`import "mathx";` loads the package's library file: `lib` in its `yen.toml`
+(`yenc new` sets `lib = "src/lib.yen"`), else `src/lib.yen`, `lib.yen` or
+`<name>.yen`. Dependencies of dependencies are resolved too, and imports
+inside a package are relative to the importing file. Git packages are cloned
+once into `~/.yen/packages` (or `$YEN_HOME/packages`).
+
 ## Interoperating with C
 
 Call C functions through `extern "C"`:

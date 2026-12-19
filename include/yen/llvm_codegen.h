@@ -58,6 +58,8 @@ public:
 
     // Extra flags passed to the linker (e.g. -lcurl) and target CPU tuning.
     void addLinkFlag(const std::string& flag);
+    // A package dependency: `import "name";` loads `entryFile`.
+    void addPackage(const std::string& name, const std::string& entryFile);
     void setNativeCPU(bool enable);
     // Panic on integer overflow and oversized shifts (default at -O0).
     void setOverflowChecks(bool enable);
@@ -88,6 +90,7 @@ public:
     void setSourceFile(const std::string&) {}
     void setDebugInfo(bool) {}
     void addLinkFlag(const std::string&) {}
+    void addPackage(const std::string&, const std::string&) {}
     void setNativeCPU(bool) {}
     void setOverflowChecks(bool) {}
 };

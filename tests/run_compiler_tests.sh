@@ -75,6 +75,19 @@ else
     report FAIL "project/new-run-test-build" "$out"
 fi
 
+# Path dependencies: a library project imported by name, with a nested import.
+export YEN_HOME="$WORK/yenhome"
+if out=$(cd "$WORK" && rm -rf mylib consumer && "$YENC_ABS" new mylib >/dev/null && "$YENC_ABS" new consumer >/dev/null \
+         && mkdir -p mylib/src/util && printf 'func twice(x: int) -> int { return x * 2; }\n' > mylib/src/util/math.yen \
+         && printf 'import "util/math.yen";\nfunc quad(x: int) -> int { return twice(twice(x)); }\n' > mylib/src/lib.yen \
+         && cd consumer && "$YENC_ABS" add mylib ../mylib >/dev/null \
+         && printf 'import "mylib";\nprint quad(5);\n' > src/main.yen && "$YENC_ABS" run 2>/dev/null) \
+   && [ "$out" = "20" ]; then
+    report PASS "project/path-dependency"
+else
+    report FAIL "project/path-dependency" "$out"
+fi
+
 echo
 echo "Results: $pass/$((pass + fail)) passed"
 [ $fail -eq 0 ]
