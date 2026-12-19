@@ -41,6 +41,23 @@ void Parser::consume(TokenType type, const std::string& message) {
 }
 
 void Parser::error(const Token& token, const std::string& message) {
+    // Error recovery must always make progress: repeated errors at the same
+    // token skip it, and after too many errors parsing stops.
+    static thread_local size_t lastPos = (size_t)-1;
+    static thread_local int repeats = 0, total = 0;
+    if (!m_hadError) { total = 0; repeats = 0; lastPos = (size_t)-1; }
+    if (++total > 50) {
+        if (total == 51) std::cerr << "[line " << token.line << "] Error: too many syntax errors, stopping.\n";
+        m_hadError = true;
+        current = tokens.empty() ? 0 : tokens.size() - 1;  // the Eof token: every loop ends
+        return;
+    }
+    if (current == lastPos) {
+        if (++repeats >= 3 && !isAtEnd()) { advance(); repeats = 0; }
+    } else {
+        lastPos = current;
+        repeats = 0;
+    }
     std::cerr << "[line " << token.line << "] Error";
     if (token.type == TokenType::Eof) {
         std::cerr << " at end";
@@ -190,6 +207,20 @@ std::string Parser::parseTypeName() {
             advance();
             std::string member = advance().lexeme;
             name = qualifyModuleNames ? name + "::" + member : member;  // m.Vec2 -> m::Vec2
+        }
+        if (name == "fn" && check(TokenType::LParen)) {  // function type: fn(int, string) -> bool
+            advance();
+            std::string t = "fn(";
+            if (!check(TokenType::RParen)) {
+                do {
+                    if (t.back() != '(') t += ", ";
+                    t += parseTypeName();
+                } while (match(TokenType::Comma));
+            }
+            consume(TokenType::RParen, "Expected ')' in a function type.");
+            t += ")";
+            if (match(TokenType::ReturnArrow)) t += " -> " + parseTypeName();
+            return t;
         }
         if (name == "dyn" && check(TokenType::Identifier)) {  // trait object: dyn Shape
             advance();

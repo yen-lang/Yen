@@ -371,6 +371,36 @@ let mixed = [Circle(2.0), Square(3.0)];   // inferred as [dyn Shape]
 With `yenc`, a trait object is a reference-counted box and method calls
 dispatch through a switch over the implementing structs (closed world).
 
+## Function Values
+
+`fn(param types) -> return type` is the type of any function value: a lambda
+(with or without captures) or a named function. Function values can be stored
+in variables, arrays, maps and struct fields, passed and returned:
+
+```yen
+class Emitter {
+    let handlers: {string: [fn(string) -> void]};
+    func on(event: string, handler: fn(string) -> void) {
+        var list = this.handlers.get_or(event, []);
+        list.push(handler);
+        this.handlers[event] = list;
+    }
+    func emit(event: string, data: string) {
+        for h in this.handlers.get_or(event, []) { h(data); }
+    }
+}
+
+let ops: [fn(int, int) -> int] = [|a, b| a + b, |a, b| a * b];
+struct Button { label: string; on_click: fn(string) -> string; }
+func make_counter() -> fn() -> int {
+    let c = atomic(0);
+    return || c.inc();
+}
+```
+
+With `yenc`, a function value is a reference-counted box holding the
+captured values; calling it is one indirect call.
+
 ## Generics
 
 Unannotated functions are already generic (specialized per call). Type

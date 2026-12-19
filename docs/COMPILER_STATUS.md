@@ -43,6 +43,9 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
 - Growable bounds-checked arrays, strings, interpolation, slicing
 - `if`/`while`/`do-while`/`loop`/`for`/`repeat`/`match`/`switch`/ternary,
   `break`/`continue`, block-scoped `defer`, `assert`
+- Function types `fn(A, B) -> R`: lambdas and named functions as values that can be
+  stored in arrays, maps and fields (type-erased, reference counted); fields
+  holding functions can be called like methods
 - Closures (capture by value) and functions as values, specialized and inlined;
   `map`/`filter`/`reduce`/`find`/`any`/`all`/`count`/`sort_by`/`flat_map`
 - `Option<T>` and `Result<T, E>` with `?`, `??`, `unwrap`, `expect`, `unwrap_or`

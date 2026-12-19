@@ -90,7 +90,9 @@ ThreadSanitizer builds (`YENC_SANITIZE=thread`).
 - Language server: workspace-wide rename for files that are not open; done:
   `yenc lsp` with diagnostics, completion, hover with inferred types,
   go-to-definition, and scope-aware references and rename
-- Port the remaining interpreter module (events); done: testing helpers, CSV,
+- The interpreter's `event_*` module returns callbacks for the caller to run;
+  typed code uses `fn(...)` values instead (an emitter is a few lines, see
+  SYNTAX.md); done: testing helpers, CSV,
   colors, sets (`Set<T>`), `json` (typed), `fs`, `os`, `path`, strings, time,
   `regex`, TCP and UDP sockets, HTTP server and client, `datetime`
 

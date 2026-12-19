@@ -118,6 +118,15 @@ void yen_release_str(char* s) {
 
 int64_t yen_live_count(void) { return yen_live_objects; }
 
+/* Function values (fn(...) -> T): a refcounted box { thunk, drop, captures }.
+   On the last release, drop() releases the captured values. */
+void yen_fn_release(void* box) {
+    if (!yen_rc_dec(box)) return;
+    void (*drop)(void*) = ((void (**)(void*))box)[1];
+    if (drop) drop(box);
+    yen_rc_free(box);
+}
+
 /* Generic refcounted blocks (trait objects): allocate, drop a reference,
    free the block once the payload has been released. */
 void* yen_obj_alloc(int64_t n) { return yen_rc_alloc((size_t)n); }

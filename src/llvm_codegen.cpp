@@ -65,7 +65,7 @@ namespace yen {
 struct ClosureInfo;
 
 struct Ty {
-    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple, Chan, Ptr, Atomic, Mutex, Dyn, Set };
+    enum K { Unknown, Void, Bool, Int, Float, Str, Struct, Array, Enum, Option, Result, Map, Closure, FnRef, Class, Tuple, Chan, Ptr, Atomic, Mutex, Dyn, Set, Func };
     K k = Unknown;
     int bits = 64;
     bool sign = true;
@@ -98,13 +98,17 @@ struct Ty {
     static Ty atomicT() { Ty t; t.k = Atomic; return t; }
     static Ty dynT(const std::string& trait) { Ty t; t.k = Dyn; t.name = trait; return t; }
     static Ty setT(const Ty& e) { Ty t; t.k = Set; t.elem = std::make_shared<Ty>(e); return t; }
+    // fn(params...) -> ret: a type-erased function value
+    static Ty funcT(std::vector<Ty> params, const Ty& ret) {
+        Ty t; t.k = Func; t.elems = std::move(params); t.elem = std::make_shared<Ty>(ret); return t;
+    }
     static Ty mutexT() { Ty t; t.k = Mutex; return t; }
 
     bool known() const;
     bool isInt() const { return k == Int; }
     bool isFloat() const { return k == Float; }
     bool isNum() const { return k == Int || k == Float; }
-    bool isCallable() const { return k == Closure || k == FnRef; }
+    bool isCallable() const { return k == Closure || k == FnRef || k == Func; }
 
     bool operator==(const Ty& o) const;
     bool operator!=(const Ty& o) const { return !(*this == o); }
@@ -130,6 +134,9 @@ bool Ty::known() const {
         case Tuple:
             for (auto& t : elems) if (!t.known()) return false;
             return true;
+        case Func:
+            for (auto& t : elems) if (!t.known()) return false;
+            return elem && (elem->known() || elem->k == Void);
         default: return true;
     }
 }
@@ -145,6 +152,7 @@ bool Ty::operator==(const Ty& o) const {
         case Closure: return clo->lam == o.clo->lam && clo->types == o.clo->types;
         case FnRef: return fn == o.fn;
         case Tuple: return elems == o.elems;
+        case Func: return elems == o.elems && *elem == *o.elem;
         default: return true;
     }
 }
@@ -170,6 +178,13 @@ std::string Ty::str() const {
         case Atomic: return "Atomic";
         case Dyn: return "dyn " + name;
         case Set: return "Set<" + sub(elem) + ">";
+        case Func: {
+            std::string r = "fn(";
+            for (size_t i = 0; i < elems.size(); ++i) r += (i ? ", " : "") + elems[i].str();
+            r += ")";
+            if (elem && elem->k != Void) r += " -> " + elem->str();
+            return r;
+        }
         case Mutex: return "Mutex";
         case Closure: {
             std::string r = "closure#" + std::to_string(clo->id);
@@ -646,7 +661,7 @@ public:
             case Ty::Result: return llvm::StructType::get(*ctx, {i1(), llType(*t.elem), llType(*t.err)});
             case Ty::Map: return ptrTy();
             case Ty::Chan: return ptrTy();
-            case Ty::Ptr: case Ty::Atomic: case Ty::Mutex: case Ty::Dyn: case Ty::Set: return ptrTy();
+            case Ty::Ptr: case Ty::Atomic: case Ty::Mutex: case Ty::Dyn: case Ty::Set: case Ty::Func: return ptrTy();
             case Ty::Closure: {
                 std::vector<llvm::Type*> caps;
                 for (auto& c : t.clo->types) caps.push_back(llType(c));
@@ -1234,6 +1249,32 @@ public:
     }
 
     Ty parseType(const std::string& s) {
+        if (s.rfind("fn(", 0) == 0) {  // fn(a, b) -> r
+            int depth = 0;
+            size_t close = std::string::npos;
+            for (size_t i = 2; i < s.size(); ++i) {
+                if (s[i] == '(' || s[i] == '[' || s[i] == '{' || s[i] == '<') depth++;
+                else if (s[i] == ')' || s[i] == ']' || s[i] == '}' || s[i] == '>') {
+                    if (--depth == 0 && s[i] == ')') { close = i; break; }
+                }
+            }
+            if (close == std::string::npos) fail("bad function type `" + s + "`");
+            std::vector<Ty> ps;
+            std::string rest = s.substr(3, close - 3);
+            while (!rest.empty()) {
+                auto [a, r] = splitTop(rest, ',');
+                ps.push_back(parseType(a));
+                rest = r;
+            }
+            Ty ret = Ty::voidT();
+            size_t arrow = s.find("->", close);
+            if (arrow != std::string::npos) {
+                std::string rt = s.substr(arrow + 2);
+                while (!rt.empty() && rt[0] == ' ') rt.erase(0, 1);
+                ret = parseType(rt);
+            }
+            return Ty::funcT(ps, ret);
+        }
         if (s.size() >= 2 && s.front() == '(' && s.back() == ')') {
             std::vector<Ty> es;
             std::string rest = s.substr(1, s.size() - 2);
@@ -1836,7 +1877,7 @@ public:
     bool hasRC(const Ty& t) {
         switch (t.k) {
             case Ty::Str: case Ty::Array: case Ty::Map: case Ty::Class: case Ty::Chan: case Ty::Atomic: case Ty::Mutex:
-            case Ty::Dyn: case Ty::Set:
+            case Ty::Dyn: case Ty::Set: case Ty::Func:
                 return true;
             case Ty::Option: return hasRC(*t.elem);
             case Ty::Result: return hasRC(*t.elem) || hasRC(*t.err);
@@ -1901,6 +1942,9 @@ public:
                 break;
             case Ty::Atomic:
                 call(retain ? "yen_retain" : "yen_atomic_release", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
+                break;
+            case Ty::Func:
+                call(retain ? "yen_retain" : "yen_fn_release", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
                 break;
             case Ty::Mutex:
                 call(retain ? "yen_retain" : "yen_mutex_release", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {v});
@@ -3087,6 +3131,7 @@ public:
 
     // Return type of calling a closure / function value with these arguments.
     Ty callResultType(const Ty& f, const std::vector<Ty>& args) {
+        if (f.k == Ty::Func) return *f.elem;
         if (f.k == Ty::FnRef) return inferInstanceReturn(f.fn, "", false, args, nullptr);
         if (f.k == Ty::Closure) return inferLambdaReturn(f, args);
         return Ty::unknown();
@@ -3340,11 +3385,19 @@ public:
             if (o.k == Ty::Struct) {
                 auto& si = structInfo(o.name);
                 auto m = si.methods.find(g->name);
-                if (m == si.methods.end()) return Ty::unknown();
+                if (m == si.methods.end()) {
+                    int fi = si.fieldIndex(g->name);
+                    if (fi >= 0 && si.types[fi].isCallable()) return callResultType(si.types[fi], args);
+                    return Ty::unknown();
+                }
                 return inferInstanceReturn(m->second, o.name, true, args, c);
             }
             if (o.k == Ty::Class) {
                 auto m = findMethod(o.name, g->name);
+                if (!m.second) {
+                    Ty ft = classFieldType(o.name, g->name, &env);
+                    if (ft.isCallable()) return callResultType(ft, args);
+                }
                 if (m.second && m.second->body) return inferInstanceReturn(m.second, m.first, true, args, c);
                 if (m.second) {  // abstract: use the first implementation below
                     for (auto& sub : classFamily(o.name)) {
@@ -4749,6 +4802,7 @@ public:
     // Implicit conversion: widening only (plus anything -> same type).
     TV implicitConvert(const TV& v, const Ty& to, const std::string& what) {
         if (v.t == to) return v;
+        if (to.k == Ty::Func && (v.t.k == Ty::Closure || v.t.k == Ty::FnRef)) return boxFunction(v, to);
         if (to.k == Ty::Dyn && v.t.k == Ty::Struct) {
             if (!implementsTrait(v.t.name, to.name))
                 fail("struct `" + v.t.name + "` does not implement trait `" + to.name + "` (needed for " + what + ")");
@@ -6131,7 +6185,106 @@ public:
         return false;
     }
 
+    // Boxes a closure or a named function as a fn(...) value.
+    std::map<std::string, llvm::Function*> fnThunks, fnDrops;
+    TV boxFunction(const TV& v, const Ty& ft) {
+        std::vector<llvm::Type*> lps{ptrTy()};
+        for (auto& p : ft.elems) lps.push_back(llType(p));
+        const Ty& want = *ft.elem;
+        auto* thunkTy = llvm::FunctionType::get(llType(want), lps, false);
+        auto nullp = llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx));
+        if (v.t.k == Ty::FnRef) {
+            FnInstance& inst = getInstance(v.t.fn, "", false, ft.elems);
+            if (!(inst.ret == want) && !(want.k == Ty::Void))
+                fail("function `" + v.t.fn->name + "` returns `" + inst.ret.str() + "`, expected `" + want.str() + "`");
+            std::string key = "fnref." + v.t.fn->name + ft.str();
+            llvm::Function*& thunk = fnThunks[key];
+            if (!thunk) {
+                llvm::Function* target = inst.fn;
+                Ty instRet = inst.ret;
+                bool throws = inst.throws;
+                thunk = freshFn("yen.thunk." + key, thunkTy, [&](llvm::Function* fn) {
+                    cur->ret = want;
+                    std::vector<llvm::Value*> as;
+                    for (size_t i = 0; i < ft.elems.size(); ++i) as.push_back(fn->getArg((unsigned)i + 1));
+                    llvm::Value* r = b->CreateCall(target, as);
+                    if (throws) checkError();
+                    if (want.k == Ty::Void) {
+                        if (instRet.k != Ty::Void && hasRC(instRet)) releaseValue(TV(r, instRet));
+                        popScope();
+                        b->CreateRetVoid();
+                    } else {
+                        popScope();
+                        b->CreateRet(r);
+                    }
+                });
+            }
+            llvm::Value* box = call("yen_obj_alloc", ptrTy(), {i64()}, {ci64(16)});
+            b->CreateStore(thunk, box);
+            b->CreateStore(nullp, b->CreateGEP(i8(), box, ci64(8)));
+            return own(TV(box, ft));
+        }
+        // a closure: its captures move into the box
+        FnInstance& inst = getLambdaInstance(v.t, ft.elems);
+        if (!(inst.ret == want) && !(want.k == Ty::Void))
+            fail("this closure returns `" + inst.ret.str() + "`, expected `" + want.str() + "`");
+        std::string key = v.t.str() + "|" + ft.str();
+        llvm::Function*& thunk = fnThunks[key];
+        llvm::Type* envTy = llType(v.t);
+        if (!thunk) {
+            llvm::Function* target = inst.fn;
+            Ty instRet = inst.ret;
+            thunk = freshFn("yen.thunk." + std::to_string(fnThunks.size()), thunkTy, [&](llvm::Function* fn) {
+                cur->ret = want;
+                std::vector<llvm::Value*> as{b->CreateGEP(i8(), fn->getArg(0), ci64(16))};
+                for (size_t i = 0; i < ft.elems.size(); ++i) as.push_back(fn->getArg((unsigned)i + 1));
+                llvm::Value* r = b->CreateCall(target, as);
+                if (want.k == Ty::Void) {
+                    if (instRet.k != Ty::Void && hasRC(instRet)) releaseValue(TV(r, instRet));
+                    popScope();
+                    b->CreateRetVoid();
+                } else {
+                    popScope();
+                    b->CreateRet(r);
+                }
+            });
+        }
+        llvm::Function*& drop = fnDrops[v.t.str()];
+        if (!drop && hasRC(v.t)) {
+            Ty ct = v.t;
+            drop = freshFn("yen.fndrop." + std::to_string(fnDrops.size()),
+                           llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx), {ptrTy()}, false),
+                           [&](llvm::Function* fn) {
+                               releaseValue(TV(b->CreateLoad(envTy, b->CreateGEP(i8(), fn->getArg(0), ci64(16))), ct));
+                               popScope();
+                               b->CreateRetVoid();
+                           });
+        }
+        uint64_t envSize = mod->getDataLayout().getTypeAllocSize(envTy);
+        llvm::Value* box = call("yen_obj_alloc", ptrTy(), {i64()}, {ci64((int64_t)(16 + envSize))});
+        b->CreateStore(thunk, box);
+        b->CreateStore(drop ? (llvm::Value*)drop : (llvm::Value*)nullp, b->CreateGEP(i8(), box, ci64(8)));
+        TV env = take(v);
+        b->CreateStore(env.v, b->CreateGEP(i8(), box, ci64(16)));
+        return own(TV(box, ft));
+    }
+
     TV callValue(const TV& f, std::vector<TV> args) {
+        if (f.t.k == Ty::Func) {
+            if (args.size() != f.t.elems.size())
+                fail("this function value takes " + std::to_string(f.t.elems.size()) + " argument(s)");
+            std::vector<llvm::Type*> lps{ptrTy()};
+            std::vector<llvm::Value*> vs{f.v};
+            for (size_t i = 0; i < args.size(); ++i) {
+                lps.push_back(llType(f.t.elems[i]));
+                vs.push_back(implicitConvert(args[i], f.t.elems[i], "argument").v);
+            }
+            const Ty& ret = *f.t.elem;
+            llvm::Value* thunk = b->CreateLoad(ptrTy(), f.v);
+            llvm::Value* r = b->CreateCall(llvm::FunctionType::get(llType(ret), lps, false), thunk, vs);
+            if (ret.k == Ty::Void) return {nullptr, ret};
+            return own(TV(r, ret));
+        }
         if (f.t.k == Ty::FnRef) {
             if (args.size() != f.t.fn->parameters.size())
                 fail("`" + f.t.fn->name + "` takes " + std::to_string(f.t.fn->parameters.size()) + " argument(s)");
@@ -6622,6 +6775,16 @@ public:
                 TV o = emitExpr(g->object.get());
                 auto m = findMethod(o.t.name, g->name);
                 if (!m.second && g->name == "clone") return cloneObject(o);
+                if (!m.second && fixedClass(o.t.name).fieldIndex(g->name) >= 0) {
+                    Ty ft;
+                    llvm::Value* p = classFieldPtr(o, g->name, ft);
+                    if (ft.isCallable()) {
+                        TV fv = loadShared(p, ft);
+                        std::vector<TV> args;
+                        for (auto& a : c->arguments) args.push_back(emitExpr(a.get()));
+                        return callValue(fv, args);
+                    }
+                }
                 bool anyImpl = m.second != nullptr;
                 for (auto& sub : classFamily(o.t.name)) anyImpl = anyImpl || findMethod(sub, g->name).second;
                 if (!anyImpl) fail("class `" + o.t.name + "` has no method `" + g->name + "`");
@@ -6635,6 +6798,14 @@ public:
             if (obj.t.k == Ty::Struct) {
                 auto& si = structInfo(obj.t.name);
                 auto m = si.methods.find(g->name);
+                int fidx = si.fieldIndex(g->name);
+                if (m == si.methods.end() && fidx >= 0 && si.types[fidx].isCallable()) {
+                    // a field holding a function: obj.on_click(x)
+                    TV fv = loadShared(b->CreateStructGEP(si.llty, obj.ptr, (unsigned)fidx), si.types[fidx]);
+                    std::vector<TV> args;
+                    for (auto& a : c->arguments) args.push_back(emitExpr(a.get()));
+                    return callValue(fv, args);
+                }
                 if (m == si.methods.end()) fail("struct `" + obj.t.name + "` has no method `" + g->name + "`");
                 // A borrowed receiver (parameter, capture, binding) gets a private
                 // copy: methods may replace its fields.
@@ -6651,7 +6822,13 @@ public:
             }
             TV o = localVar ? TV(b->CreateLoad(llType(obj.t), obj.ptr), obj.t) : loadShared(obj.ptr, obj.t);
             std::vector<TV> args;
-            for (auto& a : c->arguments) args.push_back(emitExpr(a.get(), o.t.k == Ty::Array ? o.t.elem.get() : nullptr));
+            for (size_t ai = 0; ai < c->arguments.size(); ++ai) {
+                const Ty* h = nullptr;
+                if (o.t.k == Ty::Array) h = o.t.elem.get();
+                // m.get_or(k, default) / m.set(k, v): the value has the map's value type
+                if (o.t.k == Ty::Map && ai == 1 && (g->name == "get_or" || g->name == "set")) h = o.t.elem.get();
+                args.push_back(emitExpr(c->arguments[ai].get(), h));
+            }
             return builtinMethod(o, g->name, args, c);
         }
         if (auto* sup = dynamic_cast<const SuperExpr*>(c->callee.get())) {
