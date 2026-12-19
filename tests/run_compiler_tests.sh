@@ -101,6 +101,20 @@ if command -v git >/dev/null 2>&1; then
     else report FAIL "project/semver-dependency" "$out"; fi
 fi
 
+# Registry: `yenc add <name>` looks the name up in an index and adds its newest version.
+if command -v git >/dev/null 2>&1; then
+    out=$(cd "$WORK" && rm -rf rlib rapp index.toml && mkdir rlib && cd rlib && git init -q && mkdir src \
+          && for v in 0.9.0 1.3.0 1.4.2; do printf 'func rv() -> string { return "%s"; }\n' $v > src/lib.yen; \
+             git add -A && git -c user.email=t@t -c user.name=t commit -qm $v && git tag v$v; done && cd .. \
+          && printf '[packages]\nrlib = "git+file://%s/rlib"\n' "$WORK" > index.toml \
+          && "$YENC_ABS" new rapp >/dev/null && cd rapp \
+          && YEN_REGISTRY="$WORK/index.toml" "$YENC_ABS" add rlib >/dev/null 2>&1 \
+          && printf 'import "rlib";\nprint rv();\n' > src/main.yen && "$YENC_ABS" run 2>/dev/null \
+          && grep -q 'rlib#^1.4' yen.toml && echo pinned)
+    if [ "$out" = "$(printf '1.4.2\npinned')" ]; then report PASS "project/registry"
+    else report FAIL "project/registry" "$out"; fi
+fi
+
 # Language server: a scripted LSP session (needs python3).
 if command -v python3 >/dev/null 2>&1; then
     out=$(python3 "$DIR/lsp_client.py" "$YENC_ABS" 2>&1)

@@ -417,6 +417,22 @@ A git reference that looks like a version range picks the newest matching tag:
 (any 1.4.x), `#1.4.2` or `#*`. The chosen tag is written to `yen.lock`, so
 builds stay reproducible until `yenc update` re-resolves; commit `yen.lock`.
 
+With a registry, packages are added by name. A registry is an index file
+(`index.toml` with a `[packages]` table of `name = "git+URL"`), local or in a
+git repository:
+
+```toml
+[registry]
+index = "git+https://github.com/me/yen-registry"   # or a path to index.toml
+```
+
+```bash
+yenc search json          # names in the index
+yenc add json             # adds json = "git+URL#^<newest major.minor>"
+```
+
+`YEN_REGISTRY` overrides the index for one command.
+
 `import "mathx";` loads the package's library file: `lib` in its `yen.toml`
 (`yenc new` sets `lib = "src/lib.yen"`), else `src/lib.yen`, `lib.yen` or
 `<name>.yen`. Dependencies of dependencies are resolved too, and imports

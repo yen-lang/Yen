@@ -34,7 +34,7 @@ struct CompilerOptions {
         std::cout << "YEN Compiler (yenc) - Compile YEN code to native executables\n\n";
         std::cout << "Usage: yenc <input.yen> [options]\n";
         std::cout << "       yenc new <name> | build [--release] | run [--release] [-- args] | test | check | clean\n";
-        std::cout << "       yenc add <name> <path | git+URL[#ref]> | deps | update\n";
+        std::cout << "       yenc add <name> [path | git+URL[#ref]] | search [text] | deps | update\n";
         std::cout << "       yenc lsp          (language server for editors, over stdin/stdout)\n\n";
         std::cout << "Options:\n";
         std::cout << "  -o <file>        Output file name (default: a.out)\n";
@@ -173,7 +173,7 @@ int main(int argc, char* argv[]) {
         std::string cmd = argv[1];
         if (cmd == "lsp") return runLanguageServer();
         if (cmd == "new" || cmd == "build" || cmd == "run" || cmd == "test" || cmd == "check" || cmd == "clean" ||
-            cmd == "add" || cmd == "deps" || cmd == "update")
+            cmd == "add" || cmd == "deps" || cmd == "update" || cmd == "search")
             return runProjectCommand(argc, argv);
     }
     CompilerOptions options;
@@ -671,12 +671,69 @@ CompilerOptions projectOptions(const Toml& toml, bool release) {
     return o;
 }
 
+// ---- registry: names -> git URLs, from an index file
+// The index is a TOML file with a [packages] table (`json = "git+https://..."`).
+// It comes from $YEN_REGISTRY or `[registry] index` in yen.toml: a local
+// path, or `git+URL` (cloned into the package cache and refreshed on use).
+bool loadRegistry(const Toml& project, Toml& index) {
+    const char* env = std::getenv("YEN_REGISTRY");
+    std::string where = env && *env ? env : project.get("registry.index");
+    if (where.empty()) {
+        std::cerr << "yenc: no package registry configured; set `[registry] index = \"...\"` in yen.toml or "
+                     "YEN_REGISTRY (a local index.toml or git+URL of a repository with index.toml)\n";
+        return false;
+    }
+    std::string file = where;
+    if (where.rfind("git+", 0) == 0) {
+        std::string dir = packageCache() + "/registry";
+        makeDirs(packageCache());
+        std::string url = where.substr(4);
+        std::string cmd = fileExists(dir) ? "git -C '" + dir + "' pull --quiet 2>&1"
+                                          : "git clone --quiet --depth 1 '" + url + "' '" + dir + "' 2>&1";
+        if (std::system(cmd.c_str()) != 0) { std::cerr << "yenc: cannot fetch the registry " << url << "\n"; return false; }
+        file = dir + "/index.toml";
+    }
+    std::string err;
+    if (!parseToml(file, index, err)) { std::cerr << "yenc: registry: " << err << "\n"; return false; }
+    return true;
+}
+
+// `git+URL` -> `git+URL#^MAJOR.MINOR` of its newest version tag (or unchanged).
+std::string latestSpec(const std::string& gitSpec) {
+    std::string latest = resolveVersion(gitSpec.substr(4), "*");
+    SemVer v = parseVersion(latest);
+    if (!v.ok) return gitSpec;
+    return gitSpec + "#^" + std::to_string(v.major) + "." + std::to_string(v.minor);
+}
+
+int cmdSearch(const Toml& project, const std::string& query) {
+    Toml index;
+    if (!loadRegistry(project, index)) return 1;
+    int n = 0;
+    for (auto& [k, v] : index.values) {
+        if (k.rfind("packages.", 0) != 0) continue;
+        std::string name = k.substr(9);
+        if (query.empty() || name.find(query) != std::string::npos) { std::cout << name << "  " << v << "\n"; n++; }
+    }
+    if (!n) std::cout << "no packages match `" << query << "`\n";
+    return 0;
+}
+
 int cmdAdd(int argc, char* argv[]) {
-    if (argc < 4) {
-        std::cerr << "usage: yenc add <name> <path | git+URL[#ref]>\n";
+    if (argc < 3) {
+        std::cerr << "usage: yenc add <name> [path | git+URL[#ref]]   (without a source: from the registry)\n";
         return 1;
     }
-    std::string name = argv[2], spec = argv[3];
+    std::string name = argv[2], spec = argc > 3 ? argv[3] : "";
+    if (spec.empty()) {
+        Toml project, index;
+        std::string err;
+        parseToml("yen.toml", project, err);
+        if (!loadRegistry(project, index)) return 1;
+        std::string url = index.get("packages." + name);
+        if (url.empty()) { std::cerr << "yenc: package `" << name << "` is not in the registry (try `yenc search`)\n"; return 1; }
+        spec = url.rfind("git+", 0) == 0 && url.find('#') == std::string::npos ? latestSpec(url) : url;
+    }
     std::ifstream in("yen.toml");
     std::stringstream ss;
     ss << in.rdbuf();
@@ -802,6 +859,7 @@ int runProjectCommand(int argc, char* argv[]) {
     }
     if (cmd == "test") return cmdTest(toml);
     if (cmd == "add") return cmdAdd(argc, argv);
+    if (cmd == "search") return cmdSearch(toml, argc > 2 ? argv[2] : "");
     if (cmd == "deps" || cmd == "update") {
         std::vector<std::pair<std::string, std::string>> pk;
         if (!projectPackages(toml, pk, cmd == "update")) return 1;
