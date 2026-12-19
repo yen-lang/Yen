@@ -1,0 +1,12 @@
+struct Acc {
+    n: int;
+    func add(x: int) {
+        if (x < 0) { throw "negative"; }
+        this.n += x;
+    }
+}
+var accs = [Acc(0)];
+try { accs[0].add(-1); } catch (e) { print "caught " + e; }
+accs.push(Acc(5));        // the borrow ended even though add threw
+accs[0].add(2);
+print accs[0].n + accs[1].n;

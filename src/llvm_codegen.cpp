@@ -5900,7 +5900,11 @@ public:
 
     // ---- lvalues. `owningRoot` is false when the place lives inside a
     // borrowed variable (parameter, capture, pattern binding).
-    struct LV { llvm::Value* ptr; Ty t; bool owningRoot = true; std::string rootName; };
+    // container: the array or map whose storage holds `ptr`, if any
+    struct LV {
+        llvm::Value* ptr; Ty t; bool owningRoot = true; std::string rootName;
+        llvm::Value* container = nullptr;
+    };
 
     LV emitLValue(const Expression* e) {
         if (auto* v = dynamic_cast<const VariableExpr*>(e)) {
@@ -5934,20 +5938,21 @@ public:
                     auto& si = structInfo(base.t.name);
                     int idx = si.fieldIndex(g->name);
                     if (idx < 0) fail("struct `" + base.t.name + "` has no field `" + g->name + "`");
-                    return {b->CreateStructGEP(si.llty, base.ptr, idx), si.types[idx], base.owningRoot, base.rootName};
+                    return {b->CreateStructGEP(si.llty, base.ptr, idx), si.types[idx], base.owningRoot, base.rootName,
+                            base.container};
                 }
                 if (base.t.k == Ty::Tuple) {
                     size_t idx = tupleIndex(base.t, g->name);
                     return {b->CreateStructGEP(llType(base.t), base.ptr, (unsigned)idx), base.t.elems[idx],
-                            base.owningRoot, base.rootName};
+                            base.owningRoot, base.rootName, base.container};
                 }
                 fail("no field `" + g->name + "` on type `" + base.t.str() + "`");
             }
         }
         if (auto* ix = dynamic_cast<const IndexExpr*>(e)) {
             TV o = emitExpr(ix->listExpr.get());
-            if (o.t.k == Ty::Map) return {mapSlotOrPanic(o, ix->indexExpr.get()), *o.t.elem};
-            if (o.t.k == Ty::Array) return {elemPtr(o, indexValue(ix->indexExpr.get())), *o.t.elem};
+            if (o.t.k == Ty::Map) return {mapSlotOrPanic(o, ix->indexExpr.get()), *o.t.elem, true, "", o.v};
+            if (o.t.k == Ty::Array) return {elemPtr(o, indexValue(ix->indexExpr.get())), *o.t.elem, true, "", o.v};
             if (o.t.k == Ty::Str) fail("strings are immutable; build a new string instead");
         }
         TV v = emitExpr(e);
@@ -6821,6 +6826,12 @@ public:
                 if (!obj.owningRoot && hasRC(obj.t))
                     self = pinToSlot(TV(b->CreateLoad(llType(obj.t), obj.ptr), obj.t));
                 std::vector<TV> args = evalArgs(m->second, c, obj.t.name);
+                // `this` points into an array or map: borrow it for the call, so
+                // growing or freeing it meanwhile panics instead of dangling.
+                if (obj.container && self == obj.ptr) {
+                    call("yen_borrow", llvm::Type::getVoidTy(*ctx), {ptrTy(), i64()}, {obj.container, lineConst()});
+                    unborrowAfterCall = obj.container;
+                }
                 return callInstance(m->second, obj.t.name, self, args);
             }
             bool localVar = false;
@@ -6951,6 +6962,8 @@ public:
 
     TV callInstance(const FunctionStmt* fn, const std::string& structName, llvm::Value* thisPtr,
                     std::vector<TV> args, bool isStatic = false) {
+        llvm::Value* unborrow = unborrowAfterCall;  // taken before any nested codegen
+        unborrowAfterCall = nullptr;
         std::vector<Ty> argTys;
         for (auto& a : args) argTys.push_back(a.t);
         bool hasThis = !structName.empty() && !isStatic;
@@ -6960,10 +6973,13 @@ public:
         for (size_t i = 0; i < args.size(); ++i)
             vs.push_back(implicitConvert(args[i], inst.params[i], "argument `" + fn->parameters[i] + "`").v);
         llvm::Value* r = b->CreateCall(inst.fn, vs);
+        // released before an error propagates, so the borrow never outlives the call
+        if (unborrow) call("yen_unborrow", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {unborrow});
         if (inst.throws) checkError();
         if (inst.ret.k == Ty::Void) return {nullptr, inst.ret};
         return own(TV(r, inst.ret));  // results are returned +1
     }
+    llvm::Value* unborrowAfterCall = nullptr;
 
     FnInstance& getInstance(const FunctionStmt* fn, const std::string& structName, bool hasThis,
                             const std::vector<Ty>& argTys) {
@@ -7616,6 +7632,7 @@ public:
             }
             if (m == "remove") {
                 need(1);
+                call("yen_check_map_unborrowed", llvm::Type::getVoidTy(*ctx), {ptrTy()}, {o.v});
                 if (hasRC(vt)) {
                     // Drop the removed value.
                     llvm::Value* p = call("yen_map_get", ptrTy(), {ptrTy(), ptrTy()}, {o.v, key(0)});

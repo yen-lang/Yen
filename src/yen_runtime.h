@@ -114,7 +114,7 @@ static YenHdr* yen_block_alloc(size_t total) {
 
 static void yen_block_free(YenHdr* h) {
 #ifndef YEN_NO_POOL
-    int64_t c = h->pad - 1;
+    int64_t c = (h->pad & 0xffffffff) - 1;
     if (c >= 0 && c < YEN_POOL_CLASSES && yen_pool_count[c] < YEN_POOL_MAX_FREE) {
         YenFreeBlock* b = (YenFreeBlock*)h;
         b->next = yen_pool_free[c];
@@ -379,6 +379,30 @@ double yen_str_to_f64(const char* s, int64_t line) {
     return v;
 }
 
+/* ------------------------------------------------------------ borrows */
+
+/* While a method runs with `this` pointing into an array element or a map
+   value, the container is borrowed (a count in the header's high bits).
+   Changing its size or freeing it then would leave `this` dangling, so it
+   panics instead, like Rust's RefCell. */
+#define YEN_BORROW_UNIT ((int64_t)1 << 32)
+static _Thread_local int64_t yen_borrow_line;
+void yen_borrow(void* c, int64_t line) {
+    ((YenHdr*)c - 1)->pad += YEN_BORROW_UNIT;
+    yen_borrow_line = line;
+}
+void yen_unborrow(void* c) { ((YenHdr*)c - 1)->pad -= YEN_BORROW_UNIT; }
+static void yen_check_unborrowed(void* c, const char* what) {
+    if (((YenHdr*)c - 1)->pad >= YEN_BORROW_UNIT) {
+        char buf[240];
+        snprintf(buf, sizeof buf,
+                 "%s while the method called at line %lld runs on one of its elements (`this` would dangle)",
+                 what, (long long)yen_borrow_line);
+        yen_panic(buf, 0);
+    }
+}
+void yen_check_map_unborrowed(void* m) { yen_check_unborrowed(m, "a map lost a key"); }
+
 /* --------------------------------------------------------------- arrays */
 
 typedef struct {
@@ -413,6 +437,7 @@ YenArray* yen_array_new(int64_t elemSize, int64_t cap) {
 /* Drops one reference; on the last one, drops every element and frees. */
 void yen_array_release(YenArray* a, int64_t elemSize, YenSlotFn drop) {
     if (!yen_rc_dec(a)) return;
+    yen_check_unborrowed(a, "an array was freed");
     if (drop)
         for (int64_t i = 0; i < a->len; i++) drop(a->data + i * elemSize);
     if (!yen_array_inline(a)) free(a->data);
@@ -421,6 +446,7 @@ void yen_array_release(YenArray* a, int64_t elemSize, YenSlotFn drop) {
 
 /* Reserves one slot at the end and returns its address. */
 void* yen_array_push_slot(YenArray* a, int64_t elemSize) {
+    yen_check_unborrowed(a, "an array grew");
     if (a->len == a->cap) {
         int64_t ncap = a->cap * 2;
         char* nd;
@@ -440,6 +466,7 @@ void* yen_array_push_slot(YenArray* a, int64_t elemSize) {
 /* Removes the last slot and returns its address (valid until the next push). */
 void* yen_array_pop_slot(YenArray* a, int64_t elemSize, int64_t line) {
     if (a->len == 0) yen_panic("pop() on an empty array", line);
+    yen_check_unborrowed(a, "an array shrank");
     a->len--;
     return a->data + elemSize * a->len;
 }
@@ -656,6 +683,7 @@ void* yen_map_put_slot(YenMap* m, const char* k) {
     int64_t slot = yen_map_find(m, k);
     int64_t e = m->index[slot];
     if (e > 0) return m->vals + (e - 1) * m->vsize;
+    yen_check_unborrowed(m, "a map gained a key");
     if (m->count == m->cap) {
         m->cap *= 2;
         m->keys = (char**)realloc(m->keys, sizeof(char*) * (size_t)m->cap);
@@ -713,6 +741,7 @@ YenArray* yen_map_values(YenMap* m, YenSlotFn retain) {
 
 void yen_map_release(YenMap* m, YenSlotFn drop) {
     if (!yen_rc_dec(m)) return;
+    yen_check_unborrowed(m, "a map was freed");
     for (int64_t e = 0; e < m->count; e++) {
         if (!m->live[e]) continue;
         yen_release_str(m->keys[e]);

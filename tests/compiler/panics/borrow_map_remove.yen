@@ -1,0 +1,3 @@
+struct S { id: string; func drop_self() { reg.remove(this.id); } }
+var reg: {string: S} = {"a": S("a")};
+reg["a"].drop_self();

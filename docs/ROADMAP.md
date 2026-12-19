@@ -65,9 +65,10 @@ Done:
 - **Debug info**: `-g` emits DWARF (functions, lines, local variables).
 
 Next:
-- **Borrow checking** for methods called on an array element or map value
-  (`items[0].grow()`) that also grow that same array or map while running:
-  the one remaining unchecked case, since `this` points into its storage
+- Static borrow checking, to report at compile time what is checked at run
+  time today: done, a method running on an array element or map value
+  borrows the container (like Rust's `RefCell`), and growing, shrinking or
+  removing from it meanwhile panics with the line of the call
 - Copy-on-write / uniqueness optimizations to skip retain/release when a value
   is provably unique
 - `unsafe` blocks and raw pointers for FFI

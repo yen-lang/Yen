@@ -146,6 +146,21 @@ top level, is a panic that reports the line of the `throw`.
 - Memory is reference counted in `yenc` (deterministic, no GC). Every test
   program ends with zero live objects and runs clean under AddressSanitizer.
 
+## Memory safety of `this`
+
+A method called on an array element or a map value (`items[0].grow()`,
+`m["k"].bump()`) works on the element in place. While it runs, the container
+is borrowed, as with Rust's `RefCell`. If the method (or anything it calls)
+pushes to, pops from, or removes a key from that same container, the program
+panics with the line of the method call instead of leaving `this` dangling:
+
+```
+panic: an array grew while the method called at line 9 runs on one of its elements (`this` would dangle)
+```
+
+The borrow ends when the call returns or throws. Its cost is two increments
+per such call, which does not show up in the benchmarks.
+
 ## Not supported yet
 
 Spread, object destructuring (`let {a, b} = obj`), mixed-type maps,
