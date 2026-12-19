@@ -3068,6 +3068,36 @@ void Interpreter::execute(const Statement* stmt) {
     // ---- IndexAssignStmt ----
     else if (auto indexAssign = dynamic_cast<const IndexAssignStmt*>(stmt)) {
         auto varExpr = dynamic_cast<VariableExpr*>(indexAssign->listExpr.get());
+        // obj.field[key] = value: update the collection stored in the field.
+        if (auto field = dynamic_cast<const GetExpr*>(indexAssign->listExpr.get())) {
+            Value owner = evalExpr(field->object.get());
+            std::unordered_map<std::string, Value>* fields = nullptr;
+            if (owner.holds_alternative<std::shared_ptr<ClassInstance>>())
+                fields = &owner.get<std::shared_ptr<ClassInstance>>()->fields;
+            else if (owner.holds_alternative<std::shared_ptr<ObjectInstance>>())
+                fields = &owner.get<std::shared_ptr<ObjectInstance>>()->fields;
+            if (!fields) throw std::runtime_error("Cannot index-assign into a field of this value.");
+            Value& coll = (*fields)[field->name];
+            Value index = evalExpr(indexAssign->indexExpr.get());
+            Value value = evalExpr(indexAssign->valueExpr.get());
+            if (coll.holds_alternative<std::unordered_map<std::string, Value>>() || coll.holds_alternative<std::monostate>()) {
+                if (!index.holds_alternative<std::string>()) throw std::runtime_error("Map keys must be strings.");
+                if (coll.holds_alternative<std::monostate>()) coll = Value(std::unordered_map<std::string, Value>{});
+                auto m = coll.get<std::unordered_map<std::string, Value>>();
+                m[index.get<std::string>()] = value;
+                coll = Value(m);
+            } else if (coll.holds_alternative<std::vector<Value>>()) {
+                auto v = coll.get<std::vector<Value>>();
+                int i = index.holds_alternative<int>() ? index.get<int>() : -1;
+                if (i < 0) i += static_cast<int>(v.size());
+                if (i < 0 || i >= static_cast<int>(v.size())) throw std::runtime_error("List index out of bounds.");
+                v[i] = value;
+                coll = Value(v);
+            } else {
+                throw std::runtime_error("Field '" + field->name + "' is not a list or map.");
+            }
+            return;
+        }
         if (!varExpr) {
             throw std::runtime_error("The index expression must be a variable.");
         }

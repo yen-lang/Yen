@@ -249,6 +249,9 @@ Value stdlib_list_remove(std::vector<Value>& args) {
 
 Value stdlib_list_contains(std::vector<Value>& args) {
     if (args.size() != 2) throw std::runtime_error("contains() expects 2 arguments (list, value).");
+    // contains(text, part): substring test, as in yenc
+    if (args[0].holds_alternative<std::string>() && args[1].holds_alternative<std::string>())
+        return args[0].get<std::string>().find(args[1].get<std::string>()) != std::string::npos;
     if (!args[0].holds_alternative<std::vector<Value>>()) {
         throw std::runtime_error("contains() requires a list.");
     }

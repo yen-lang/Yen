@@ -123,6 +123,11 @@ if out=$("$YENC" "$DIR/../examples/worker_pool.yen" -o "$WORK/worker_pool" 2>&1)
    && grep -q "completed: 15 of 15 jobs by 3 workers (log lines: 3)" <<< "$out" && grep -q "primes below 200000: 17984" <<< "$out" \
    && grep -q "leak check: 0 live" <<< "$out"; then report PASS "examples/worker_pool"
 else report FAIL "examples/worker_pool" "$out"; fi
+if out=$("$YENC" "$DIR/../examples/calc_interpreter.yen" -o "$WORK/calc" 2>&1) && out=$(YEN_LEAKCHECK=1 "$WORK/calc" 2>&1) \
+   && grep -q "(pi \* (r ^ 2.0)) = 28.274334" <<< "$out" && grep -q "error: division by zero" <<< "$out" \
+   && grep -q "(big / 7.0) = 11972886.428571" <<< "$out" && grep -q "leak check: 0 live" <<< "$out"; then
+    report PASS "examples/calc_interpreter"
+else report FAIL "examples/calc_interpreter" "$out"; fi
 printf "The cat and the dog. The dog's toy!\nA cat, a CAT, the end.\n" > "$WORK/words.txt"
 if out=$("$YENC" "$DIR/../examples/wordfreq.yen" -o "$WORK/wordfreq" 2>&1) && out=$("$WORK/wordfreq" "$WORK/words.txt" --top 2 2>&1) \
    && [ "$out" = "$(printf '14 words, 8 distinct, in 1 file(s)\n  1. the             4\n  2. cat             3')" ]; then
