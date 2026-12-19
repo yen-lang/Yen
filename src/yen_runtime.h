@@ -1271,6 +1271,103 @@ int64_t yen_str_char_code(const char* s, int64_t i) {
 double yen_time_now(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0; }
 int64_t yen_time_timestamp(void) { return (int64_t)time(NULL); }
 
+/* ---- ANSI colors ---- */
+char* yen_color(const char* code, const char* text) {
+    size_t lc = strlen(code), lt = strlen(text);
+    char* r = yen_str_alloc(lc + lt + 7);
+    sprintf(r, "\033[%sm%s\033[0m", code, text);
+    return r;
+}
+char* yen_color_rgb(int64_t red, int64_t green, int64_t blue, const char* text) {
+    char code[32];
+    snprintf(code, sizeof code, "38;2;%d;%d;%d", (int)red, (int)green, (int)blue);
+    return yen_color(code, text);
+}
+
+/* ---- CSV (RFC 4180 quoting) ---- */
+static YenArray* yen_csv_line(const char* s, size_t n) {
+    YenArray* row = yen_array_new(sizeof(char*), 8);
+    size_t cap = 64, len = 0;
+    char* field = (char*)yen_xmalloc(cap);
+    int quoted = 0;
+    for (size_t i = 0; i <= n; ++i) {
+        char c = i < n ? s[i] : ',';
+        if (quoted) {
+            if (c == '"' && i + 1 < n && s[i + 1] == '"') { c = '"'; ++i; }
+            else if (c == '"') { quoted = 0; continue; }
+            else if (i == n) { c = ','; quoted = 0; }
+            else goto add;
+        }
+        if (!quoted && c == '"') { quoted = 1; continue; }
+        if (!quoted && c == ',') {
+            *(char**)yen_array_push_slot(row, sizeof(char*)) = yen_strndup(field, len);
+            len = 0;
+            continue;
+        }
+    add:
+        if (len + 1 >= cap) { cap *= 2; field = (char*)realloc(field, cap); }
+        field[len++] = c;
+    }
+    free(field);
+    return row;
+}
+
+/* [[string]]: one array per non-empty line (quoted fields may hold commas). */
+YenArray* yen_csv_parse(const char* text) {
+    YenArray* rows = yen_array_new(sizeof(YenArray*), 8);
+    const char* p = text;
+    while (*p) {
+        const char* start = p;
+        int quoted = 0;
+        while (*p && (quoted || (*p != '\n' && *p != '\r'))) { if (*p == '"') quoted = !quoted; p++; }
+        size_t n = (size_t)(p - start);
+        if (n) *(YenArray**)yen_array_push_slot(rows, sizeof(YenArray*)) = yen_csv_line(start, n);
+        if (*p == '\r') p++;
+        if (*p == '\n') p++;
+    }
+    return rows;
+}
+
+YenArray* yen_csv_read(const char* path) {
+    char* text = yen_read_file(path);
+    YenArray* rows = yen_csv_parse(text);
+    yen_release_str(text);
+    return rows;
+}
+
+char* yen_csv_stringify(YenArray* rows) {
+    size_t cap = 256, len = 0;
+    char* out = (char*)yen_xmalloc(cap);
+    for (int64_t r = 0; r < rows->len; ++r) {
+        YenArray* row = *(YenArray**)(rows->data + r * sizeof(YenArray*));
+        for (int64_t c = 0; c < row->len; ++c) {
+            const char* f = *(char**)(row->data + c * sizeof(char*));
+            int needs = strpbrk(f, ",\"\n\r") != NULL;
+            size_t need = strlen(f) * 2 + 4;
+            if (len + need + 2 >= cap) { cap = (len + need + 2) * 2; out = (char*)realloc(out, cap); }
+            if (c) out[len++] = ',';
+            if (needs) out[len++] = '"';
+            for (const char* q = f; *q; ++q) {
+                if (*q == '"' && needs) out[len++] = '"';
+                out[len++] = *q;
+            }
+            if (needs) out[len++] = '"';
+        }
+        if (len + 2 >= cap) { cap *= 2; out = (char*)realloc(out, cap); }
+        out[len++] = '\n';
+    }
+    char* r = yen_strndup(out, len);
+    free(out);
+    return r;
+}
+
+int8_t yen_csv_write(const char* path, YenArray* rows) {
+    char* text = yen_csv_stringify(rows);
+    int8_t ok = yen_write_file(path, text, 0);
+    yen_release_str(text);
+    return ok;
+}
+
 /* ---- JSON ---- */
 char* yen_json_quote(const char* s) {
     size_t n = strlen(s), cap = n + 2;

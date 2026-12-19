@@ -444,6 +444,19 @@ let leaf: Tree<int> = Tree.Leaf;                               // from the annot
 `yenc` compiles each instantiation (`Stack<int>`, `Stack<string>`,
 `Tree<int>`) to its own native type, like C++ templates and Rust generics.
 
+## CSV and terminal colors
+
+```yen
+let rows = csv_parse("name,city\nAna,\"Recife, PE\"\n");   // [[name, city], [Ana, Recife, PE]]
+let people = csv_parse_header(text);                       // [{name: Ana, city: Recife, PE}]
+csv_write("out.csv", rows);
+print color_green("ok") + " " + color_bold(color_red("failed"));
+print color_rgb(255, 128, 0, "orange");
+```
+
+String escapes: `\n \t \r \0 \\ \" \'`, `\xHH`, `\e` (ESC), and Unicode
+`\u00e9` or `\u{1F680}` (written as UTF-8).
+
 ## Sets
 
 ```yen

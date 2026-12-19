@@ -2406,7 +2406,7 @@ public:
 
     void collectImport(const std::string& path, const std::string& alias = "") {
         // Interpreter modules whose functions are built into yenc.
-        static const std::set<std::string> builtinModules = {"async", "regex", "net.socket", "net.http", "net", "os", "path", "math", "datetime", "set"};
+        static const std::set<std::string> builtinModules = {"async", "regex", "net.socket", "net.http", "net", "os", "path", "math", "datetime", "set", "csv", "color"};
         if (builtinModules.count(path)) return;
         std::string here = importDirs.empty() ? sourceDir : importDirs.back();
         std::vector<std::string> candidates;
@@ -3689,6 +3689,8 @@ public:
         if (name == "mutex") return Ty::mutexT();
         if (auto sf = stdFns().find(name); sf != stdFns().end()) return stdRetType(sf->second.ret);
         if (name == "socket_accept") return Ty::tupleT({Ty::intT(), Ty::strT()});
+        if (name.rfind("color_", 0) == 0) return Ty::strT();
+        if (name == "csv_parse_header") return Ty::arrayT(Ty::mapT(Ty::strT()));
         if (name == "socket_recv_from") return Ty::tupleT({Ty::strT(), Ty::strT()});
         if (name.rfind("datetime_", 0) == 0 && name != "datetime_now" && name != "datetime_format" &&
             name != "datetime_parse" && name != "datetime_add" && name != "datetime_diff") return Ty::intT();
@@ -4369,6 +4371,12 @@ public:
             {"socket_close", {"yen_socket_close", "I", 'B'}},
             {"socket_udp", {"yen_socket_udp", "", 'I', "E"}},
             {"socket_send_to", {"yen_socket_send_to", "ISIS", 'I', "E"}},
+            // CSV: rows of fields ([[string]], 'G' = [[string]])
+            {"csv_parse", {"yen_csv_parse", "S", 'G'}},
+            {"csv_read", {"yen_csv_read", "S", 'G'}},
+            {"csv_stringify", {"yen_csv_stringify", "T", 'S'}},
+            {"csv_write", {"yen_csv_write", "ST", 'B'}},
+            {"color_rgb", {"yen_color_rgb", "IIIS", 'S'}},
             // datetime: float seconds since the epoch, local time
             {"datetime_now", {"yen_datetime_now", "", 'F'}},
             {"datetime_format", {"yen_datetime_format", "FS", 'S'}},
@@ -4387,6 +4395,7 @@ public:
             case 'B': return Ty::boolT();
             case 'A': return Ty::arrayT(Ty::strT());
             case 'O': return Ty::optionT(Ty::strT());
+            case 'G': return Ty::arrayT(Ty::arrayT(Ty::strT()));
             default: return Ty::voidT();
         }
     }
@@ -4414,6 +4423,11 @@ public:
                 if (!a[i].t.isInt()) fail("argument " + std::to_string(i + 1) + " of `" + name + "` must be an integer");
                 lts.push_back(i64());
                 vs.push_back(intCast(a[i].v, a[i].t, Ty::intT()));
+            } else if (ps[i] == 'T') {  // a table: [[string]]
+                if (a[i].t != Ty::arrayT(Ty::arrayT(Ty::strT())))
+                    fail("argument " + std::to_string(i + 1) + " of `" + name + "` must be rows of strings ([[string]])");
+                lts.push_back(ptrTy());
+                vs.push_back(a[i].v);
             } else if (ps[i] == 'F') {
                 if (!a[i].t.isNum()) fail("argument " + std::to_string(i + 1) + " of `" + name + "` must be a number");
                 lts.push_back(f64());
@@ -4433,7 +4447,7 @@ public:
             out = own(TV(agg, rt));
         } else if (f.ret == 'V') out = {nullptr, rt};
         else if (f.ret == 'B') out = {fromI8(r), rt};
-        else if (f.ret == 'S' || f.ret == 'A') out = own(TV(r, rt));
+        else if (f.ret == 'S' || f.ret == 'A' || f.ret == 'G') out = own(TV(r, rt));
         else out = {r, rt};
         return true;
     }
@@ -6906,6 +6920,60 @@ public:
             llvm::Value* agg = llvm::UndefValue::get(llType(tt));
             agg = b->CreateInsertValue(b->CreateInsertValue(agg, data, {0}), b->CreateLoad(ptrTy(), peer), {1});
             out = own(TV(agg, tt));
+            return true;
+        }
+        static const std::map<std::string, const char*> colors = {
+            {"color_red", "31"}, {"color_green", "32"}, {"color_yellow", "33"}, {"color_blue", "34"},
+            {"color_magenta", "35"}, {"color_cyan", "36"}, {"color_bold", "1"}, {"color_dim", "2"},
+            {"color_underline", "4"}, {"color_bg_red", "41"}, {"color_bg_green", "42"}, {"color_bg_blue", "44"}};
+        if (auto col = colors.find(name); col != colors.end()) {
+            if (a.size() != 1 || a[0].t.k != Ty::Str) fail("`" + name + "` takes a string");
+            out = own(TV(call("yen_color", ptrTy(), {ptrTy(), ptrTy()}, {strConst(col->second), a[0].v}), Ty::strT()));
+            return true;
+        }
+        if (name == "color_reset") {
+            if (!a.empty()) fail("`color_reset` takes no arguments");
+            out = lit("\033[0m");
+            return true;
+        }
+        if (name == "csv_parse_header") {  // [{column: value}] using the first row as names
+            if (a.size() != 1 || a[0].t.k != Ty::Str) fail("`csv_parse_header` takes the CSV text");
+            Ty table = Ty::arrayT(Ty::arrayT(Ty::strT()));
+            Ty rowMap = Ty::mapT(Ty::strT());
+            TV rows = own(TV(call("yen_csv_parse", ptrTy(), {ptrTy()}, {a[0].v}), table));
+            TV res = newArray(rowMap, 0);
+            auto* hdrSlot = entryAlloca(ptrTy(), "csv.header");
+            b->CreateStore(llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*ctx)), hdrSlot);
+            forEachElement(rows, [&](llvm::Value* idx, const TV& row) {
+                auto* firstBB = newBB("csv.first");
+                auto* restBB = newBB("csv.row");
+                auto* nextBB = newBB("csv.next");
+                b->CreateCondBr(b->CreateICmpEQ(idx, ci64(0)), firstBB, restBB);
+                b->SetInsertPoint(firstBB);
+                b->CreateStore(row.v, hdrSlot);  // borrowed: `rows` keeps it alive
+                b->CreateBr(nextBB);
+                b->SetInsertPoint(restBB);
+                {
+                    size_t mark = cur->temps.size();
+                    TV header(b->CreateLoad(ptrTy(), hdrSlot), Ty::arrayT(Ty::strT()));
+                    TV m = own(TV(call("yen_map_new", ptrTy(), {i64()}, {ci64(8)}), rowMap));
+                    forEachElement(header, [&](llvm::Value* col, const TV& colName) {
+                        auto* hasBB = newBB("csv.cell");
+                        auto* skipBB = newBB("csv.skip");
+                        b->CreateCondBr(b->CreateICmpSLT(col, arrLen(row.v)), hasBB, skipBB);
+                        b->SetInsertPoint(hasBB);
+                        TV cell(b->CreateLoad(ptrTy(), b->CreateInBoundsGEP(ptrTy(), arrData(row.v), col)), Ty::strT());
+                        storeReplacing(mapPutSlot(m, colName.v), cell);
+                        b->CreateBr(skipBB);
+                        b->SetInsertPoint(skipBB);
+                    });
+                    arrPush(res, m);
+                    flushTemps(mark);
+                }
+                b->CreateBr(nextBB);
+                b->SetInsertPoint(nextBB);
+            });
+            out = res;
             return true;
         }
         if (name == "socket_accept") {  // (client fd, "address:port"), like the interpreter's [fd, addr]

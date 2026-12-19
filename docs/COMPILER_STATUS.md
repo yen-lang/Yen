@@ -58,7 +58,8 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
   generated encoders/decoders), files (`io_read_file`, `io_write_file`,
   `io_read_lines`, `fs_*`), OS (`os_exec`, `os_cwd`, `env_get`, ...), paths
   (`path_*`), extra strings (`str_pad_left`, `str_count`, ...), time,
-  regular expressions (`regex_match/search/find_all/replace/split/captures`,
+  CSV (`csv_parse/parse_header/stringify/read/write`), terminal colors
+  (`color_*`), regular expressions (`regex_match/search/find_all/replace/split/captures`,
   ECMAScript syntax), TCP sockets (`socket_tcp/bind/listen/accept/connect/
   send/recv/close`, UDP `socket_udp/send_to/recv_from`), dates (`datetime_now/
   format/parse/add/diff/year/month/day/hour/minute/second/weekday`) and HTTP

@@ -436,6 +436,32 @@ void Lexer::string(char quote) {
                     value += static_cast<char>(std::stoi(hex, nullptr, 16));
                     break;
                 }
+                case 'e': value += '\x1b'; break;  // escape (ANSI colors)
+                case 'u': {
+                    // \uXXXX or \u{X...}: a Unicode code point, written as UTF-8
+                    std::string hex;
+                    if (peek() == '{') {
+                        advance();
+                        while (!isAtEnd() && peek() != '}' && hex.size() < 6) hex += advance();
+                        if (peek() == '}') advance();
+                    } else {
+                        for (int k = 0; k < 4 && !isAtEnd() && std::isxdigit((unsigned char)peek()); ++k) hex += advance();
+                    }
+                    unsigned long cp = hex.empty() ? 0 : std::stoul(hex, nullptr, 16);
+                    if (cp < 0x80) value += static_cast<char>(cp);
+                    else if (cp < 0x800) { value += static_cast<char>(0xC0 | (cp >> 6)); value += static_cast<char>(0x80 | (cp & 0x3F)); }
+                    else if (cp < 0x10000) {
+                        value += static_cast<char>(0xE0 | (cp >> 12));
+                        value += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                        value += static_cast<char>(0x80 | (cp & 0x3F));
+                    } else {
+                        value += static_cast<char>(0xF0 | (cp >> 18));
+                        value += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+                        value += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                        value += static_cast<char>(0x80 | (cp & 0x3F));
+                    }
+                    break;
+                }
                 default:
                     std::cerr << "Unknown escape sequence '\\" << escaped << "' at line " << line << "\n";
                     value += escaped;
