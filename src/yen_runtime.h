@@ -65,12 +65,15 @@ static void yen_leakcheck_report(void) {
     fprintf(stderr, "yen leak check: %lld live object(s)\n", (long long)yen_live_objects);
 }
 
+static void yen_leakcheck_init(void) {
+    if (yen_leakcheck_registered) return;
+    yen_leakcheck_registered = 1;
+    const char* lc = getenv("YEN_LEAKCHECK");
+    if (lc && *lc && *lc != '0') atexit(yen_leakcheck_report);
+}
+
 static void* yen_rc_alloc(size_t n) {
-    if (!yen_leakcheck_registered) {
-        yen_leakcheck_registered = 1;
-        const char* lc = getenv("YEN_LEAKCHECK");
-        if (lc && *lc && *lc != '0') atexit(yen_leakcheck_report);
-    }
+    yen_leakcheck_init();
     YenHdr* h = (YenHdr*)yen_xmalloc(sizeof(YenHdr) + n);
     h->rc = 1;
     h->pad = 0;
@@ -866,7 +869,7 @@ void yen_chan_release(YenChan* c) {
 /* ---- program arguments and raw pointers ---- */
 static int yen_argc = 0;
 static char** yen_argv = NULL;
-void yen_set_args(int32_t argc, char** argv) { yen_argc = argc; yen_argv = argv; }
+void yen_set_args(int32_t argc, char** argv) { yen_argc = argc; yen_argv = argv; yen_leakcheck_init(); }
 
 YenArray* yen_args(void) {  /* [string] of the command-line arguments (without the program) */
     YenArray* a = yen_array_new(sizeof(char*), yen_argc);

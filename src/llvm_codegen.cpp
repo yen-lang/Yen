@@ -3818,7 +3818,11 @@ public:
     TV emitAs(const Expression* e, const Ty& to, const std::string& what) {
         if (to.isInt() && isIntLiteral(e)) {
             int64_t v = intLiteralValue(e);
-            checkIntRange(v, to);
+            auto* n = dynamic_cast<const NumberExpr*>(e);
+            bool u64Literal = n && n->aboveI64 && to.bits == 64 && !to.sign;
+            if (n && n->aboveI64 && !u64Literal)
+                fail("literal `" + std::to_string((uint64_t)v) + "` does not fit in `" + to.str() + "`; use a `u64`");
+            if (!u64Literal) checkIntRange(v, to);
             return {llvm::ConstantInt::get(llType(to), (uint64_t)v, to.sign), to};
         }
         if (to.isFloat() && (isIntLiteral(e) || isFloatLiteral(e))) {
@@ -3830,7 +3834,7 @@ public:
     }
 
     int64_t intLiteralValue(const Expression* e) {
-        if (auto* n = dynamic_cast<const NumberExpr*>(e)) return (int64_t)n->value;
+        if (auto* n = dynamic_cast<const NumberExpr*>(e)) return n->isInteger ? n->intValue : (int64_t)n->value;
         if (auto* l = dynamic_cast<const LiteralExpr*>(e)) return l->value.get<int>();
         if (auto* u = dynamic_cast<const UnaryExpr*>(e)) return -intLiteralValue(u->right.get());
         return 0;
@@ -4265,10 +4269,13 @@ public:
         if (auto* n = dynamic_cast<const NumberExpr*>(e)) {
             if (n->isInteger) {
                 if (hint && hint->isInt()) {
-                    checkIntRange((int64_t)n->value, *hint);
-                    return {llvm::ConstantInt::get(llType(*hint), (uint64_t)(int64_t)n->value, hint->sign), *hint};
+                    if (!(n->aboveI64 && hint->bits == 64 && !hint->sign)) checkIntRange(n->intValue, *hint);
+                    return {llvm::ConstantInt::get(llType(*hint), (uint64_t)n->intValue, hint->sign), *hint};
                 }
-                return {ci64((int64_t)n->value), Ty::intT()};
+                if (n->aboveI64)
+                    fail("literal `" + std::to_string((uint64_t)n->intValue) + "` does not fit in `int`; "
+                         "use a `u64` (e.g. `let x: u64 = ...`)");
+                return {ci64(n->intValue), Ty::intT()};
             }
             if (hint && hint->isFloat()) return {llvm::ConstantFP::get(llType(*hint), n->value), *hint};
             return {llvm::ConstantFP::get(f64(), n->value), Ty::floatT()};

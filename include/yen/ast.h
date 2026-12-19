@@ -201,7 +201,11 @@ enum class UnaryOp {
 struct NumberExpr : Expression {
     double value;
     bool isInteger;
-    NumberExpr(double val, bool isInt = false) : value(val), isInteger(isInt) {}
+    // Exact integer value (doubles lose precision above 2^53). `aboveI64`:
+    // the literal only fits in a u64 (intValue holds its bits).
+    int64_t intValue = 0;
+    bool aboveI64 = false;
+    NumberExpr(double val, bool isInt = false) : value(val), isInteger(isInt), intValue((int64_t)val) {}
     void accept(Visitor& v) override { v.visit(*this); }
 };
 

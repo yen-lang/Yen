@@ -1705,17 +1705,17 @@ std::unique_ptr<Expression> Parser::primary() {
                        (check(TokenType::Float) && peek().lexeme == "float");
     if (!typeKeyword && match(TokenType::Int)) {
         std::string numStr = tokens[current - 1].lexeme;
-        double value;
-        if (numStr.size() > 2 && numStr[0] == '0' && numStr[1] == 'b') {
-            // Binary literal: 0b1010
-            value = static_cast<double>(std::stoi(numStr.substr(2), nullptr, 2));
-        } else if (numStr.size() > 2 && numStr[0] == '0' && numStr[1] == 'x') {
-            // Hex literal: 0xFF
-            value = static_cast<double>(std::stoi(numStr, nullptr, 16));
-        } else {
-            value = std::stod(numStr);
+        unsigned long long bits = 0;
+        try {
+            if (numStr.size() > 2 && numStr[0] == '0' && numStr[1] == 'b') bits = std::stoull(numStr.substr(2), nullptr, 2);
+            else if (numStr.size() > 2 && numStr[0] == '0' && numStr[1] == 'x') bits = std::stoull(numStr, nullptr, 16);
+            else bits = std::stoull(numStr);
+        } catch (const std::out_of_range&) {
+            error(previous(), "Integer literal is too large (the limit is 18446744073709551615).");
         }
-        auto numExpr = std::make_unique<NumberExpr>(value, true);
+        auto numExpr = std::make_unique<NumberExpr>(static_cast<double>(bits), true);
+        numExpr->intValue = static_cast<int64_t>(bits);
+        numExpr->aboveI64 = bits > 9223372036854775807ULL;
         return finishAccessAndCall(std::move(numExpr));
     }
     if (!typeKeyword && match(TokenType::Float)) {

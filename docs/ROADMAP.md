@@ -77,7 +77,7 @@ ThreadSanitizer builds (`YENC_SANITIZE=thread`).
 
 - `Send`/`Sync`-style checks (today a value shared between goroutines and mutated by both is a data race, as in Go), `select`; done: atomics and mutexes
 - Debug info for structs, arrays and maps (today: numbers, bools, strings)
-- Integer literals above 2^53 (the parser stores numbers as doubles)
+- Debug info for generic instantiations; done: exact integer literals up to u64 max
 - Dependencies in `yen.toml` (fetching and versioning packages); done: the
   project tool `yenc new/build/run/test/check/clean` with `yen.toml`
 - A language server for editors
