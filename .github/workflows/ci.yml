@@ -14,7 +14,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake llvm-17-dev clang-17 libcurl4-openssl-dev zlib1g-dev libzstd-dev python3
+          sudo apt-get install -y cmake llvm-17-dev clang-17 libcurl4-openssl-dev zlib1g-dev libzstd-dev python3 libsdl2-dev
       - name: Build
         run: |
           cmake -S . -B ci-build -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR=/usr/lib/llvm-17/lib/cmake/llvm
@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: brew install llvm@17
+        run: brew install llvm@17 sdl2
       - name: Build
         run: |
           cmake -S . -B ci-build -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$(brew --prefix llvm@17)/lib/cmake/llvm"

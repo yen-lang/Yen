@@ -144,7 +144,7 @@ else report FAIL "examples/wordfreq" "$out"; fi
 # SDL2 games, headless with their autopilots (needs SDL2; skipped under sanitizers,
 # where Homebrew's sdl2-compat shows a modal error dialog instead of loading).
 SDL_DIR=""
-for d in /opt/homebrew/lib /usr/local/lib /usr/lib /usr/lib/x86_64-linux-gnu; do
+for d in /opt/homebrew/lib /usr/local/lib /usr/lib /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu; do
     if ls "$d"/libSDL2.* >/dev/null 2>&1; then SDL_DIR="$d"; break; fi
 done
 if [ -n "$SDL_DIR" ] && [ -z "$YENC_SANITIZE" ]; then
