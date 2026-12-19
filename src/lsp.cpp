@@ -12,6 +12,7 @@
 #include <memory>
 #include <regex>
 #include <cctype>
+#include <algorithm>
 #include "yen/lexer.h"
 #include "yen/parser.h"
 #include "yen/type_checker.h"
@@ -258,6 +259,45 @@ std::string wordAt(const std::string& text, long line, long ch) {
     return l.substr(s, e - s);
 }
 
+// Occurrences of identifier `word` in `text`: identifier tokens, plus uses
+// inside `${...}` of interpolated strings. (line, column) are 0-based.
+std::vector<std::pair<int, int>> occurrences(const std::string& text, const std::string& word) {
+    std::vector<std::pair<int, int>> out;
+    if (word.empty()) return out;
+    std::stringstream quiet;
+    auto* old = std::cerr.rdbuf(quiet.rdbuf());
+    std::vector<Token> tokens;
+    try {
+        Lexer lexer(text);
+        tokens = lexer.tokenize();
+    } catch (...) {}
+    std::cerr.rdbuf(old);
+    for (auto& t : tokens)
+        if (t.type == TokenType::Identifier && t.lexeme == word) out.push_back({t.line - 1, t.column - 1});
+    auto isWord = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
+    std::istringstream in(text);
+    std::string line;
+    for (int n = 0; std::getline(in, line); ++n) {
+        for (size_t at = line.find("${"); at != std::string::npos; at = line.find("${", at + 2)) {
+            size_t end = line.find('}', at);
+            if (end == std::string::npos) break;
+            for (size_t p = line.find(word, at + 2); p != std::string::npos && p < end; p = line.find(word, p + 1)) {
+                bool left = p == 0 || !isWord(line[p - 1]);
+                bool right = p + word.size() >= line.size() || !isWord(line[p + word.size()]);
+                if (left && right) out.push_back({n, (int)p});
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+std::string rangeJson(int line, int col, size_t len) {
+    return "{\"start\":{\"line\":" + std::to_string(line) + ",\"character\":" + std::to_string(col) +
+           "},\"end\":{\"line\":" + std::to_string(line) + ",\"character\":" + std::to_string(col + (int)len) + "}}";
+}
+
 const std::vector<std::string>& keywords() {
     static const std::vector<std::string> k = {
         "let", "var", "const", "func", "return", "if", "else", "while", "for", "in", "loop", "break", "continue",
@@ -284,7 +324,8 @@ int runLanguageServer() {
         if (method == "initialize") {
             respond(msg["id"],
                     "{\"capabilities\":{\"textDocumentSync\":1,\"completionProvider\":{\"triggerCharacters\":[\".\"]},"
-                    "\"definitionProvider\":true,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"yenc\",\"version\":\"0.1.0\"}}");
+                    "\"definitionProvider\":true,\"hoverProvider\":true,"
+                    "\"referencesProvider\":true,\"renameProvider\":true},\"serverInfo\":{\"name\":\"yenc\",\"version\":\"0.1.0\"}}");
         } else if (method == "textDocument/didOpen") {
             std::string uri = params["textDocument"]["uri"].str();
             docs[uri] = params["textDocument"]["text"].str();
@@ -350,6 +391,33 @@ int runLanguageServer() {
             if (!shown.empty())
                 result = "{\"contents\":{\"kind\":\"markdown\",\"value\":" + quote("```yen\n" + shown + "\n```") + "}}";
             respond(msg["id"], result);
+        } else if (method == "textDocument/references" || method == "textDocument/rename") {
+            std::string uri = params["textDocument"]["uri"].str();
+            std::string word = wordAt(docs[uri], params["position"]["line"].num(), params["position"]["character"].num());
+            if (word.empty()) { respond(msg["id"], "null"); continue; }
+            if (method == "textDocument/references") {
+                std::string locs;
+                for (auto& [u, text] : docs)
+                    for (auto& [l, c] : occurrences(text, word)) {
+                        if (!locs.empty()) locs += ",";
+                        locs += "{\"uri\":" + quote(u) + ",\"range\":" + rangeJson(l, c, word.size()) + "}";
+                    }
+                respond(msg["id"], "[" + locs + "]");
+            } else {
+                std::string newName = params["newName"].str();
+                std::string changes;
+                for (auto& [u, text] : docs) {
+                    std::string edits;
+                    for (auto& [l, c] : occurrences(text, word)) {
+                        if (!edits.empty()) edits += ",";
+                        edits += "{\"range\":" + rangeJson(l, c, word.size()) + ",\"newText\":" + quote(newName) + "}";
+                    }
+                    if (edits.empty()) continue;
+                    if (!changes.empty()) changes += ",";
+                    changes += quote(u) + ":[" + edits + "]";
+                }
+                respond(msg["id"], "{\"changes\":{" + changes + "}}");
+            }
         } else if (method == "shutdown") {
             shutdown = true;
             respond(msg["id"], "null");

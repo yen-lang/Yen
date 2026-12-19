@@ -32,5 +32,11 @@ send({"jsonrpc":"2.0","id":6,"method":"textDocument/hover","params":{"textDocume
 print("hover var:", read()["result"]["contents"]["value"].replace("\n", " | "))
 send({"jsonrpc":"2.0","id":7,"method":"textDocument/hover","params":{"textDocument":{"uri":uri},"position":{"line":1,"character":14}}})
 print("hover fn:", read()["result"]["contents"]["value"].replace("\n", " | "))
+send({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":6},"contentChanges":[{"text":"let count = 2;\nprint count + 1;\nprint \"n=${count}\";\n// count in a comment\nprint \"count\";\n"}]}}); read()
+send({"jsonrpc":"2.0","id":8,"method":"textDocument/references","params":{"textDocument":{"uri":uri},"position":{"line":0,"character":5},"context":{"includeDeclaration":True}}})
+print("references:", sorted((r["range"]["start"]["line"], r["range"]["start"]["character"]) for r in read()["result"]))
+send({"jsonrpc":"2.0","id":9,"method":"textDocument/rename","params":{"textDocument":{"uri":uri},"position":{"line":1,"character":7},"newName":"total"}})
+edits = read()["result"]["changes"][uri]
+print("rename edits:", len(edits), all(e["newText"] == "total" for e in edits))
 send({"jsonrpc":"2.0","id":4,"method":"shutdown"}); read()
 send({"jsonrpc":"2.0","method":"exit"}); print("exit code:", p.wait())
