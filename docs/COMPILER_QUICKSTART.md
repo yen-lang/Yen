@@ -458,6 +458,17 @@ yenc add json             # adds json = "git+URL#^<newest major.minor>"
 inside a package are relative to the importing file. Git packages are cloned
 once into `~/.yen/packages` (or `$YEN_HOME/packages`).
 
+## Formatting: `yenc fmt`
+
+```bash
+yenc fmt src/*.yen          # rewrite files in the standard layout
+yenc fmt --check src/*.yen  # CI: list unformatted files, exit 1 if any
+```
+
+The formatter re-indents by nesting (4 spaces), trims trailing whitespace,
+collapses blank lines, and ends files with one newline. Strings, comments and
+multi-line string contents are never changed.
+
 ## Editor support: `yenc lsp`
 
 `yenc lsp` is a Language Server: diagnostics from the compiler as you type,

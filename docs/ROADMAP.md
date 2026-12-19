@@ -87,6 +87,8 @@ ThreadSanitizer builds (`YENC_SANITIZE=thread`).
   modules (`import "x" as m`), the project tool
   `yenc new/build/run/test/check/clean`, and path/git dependencies in
   `yen.toml` (`yenc add/deps/update`)
+- Done: `yenc fmt` (formatter with `--check`), CI on Linux and macOS, a
+  small-object pool for the runtime
 - Language server: workspace-wide rename for files that are not open; done:
   `yenc lsp` with diagnostics, completion, hover with inferred types,
   go-to-definition, and scope-aware references and rename

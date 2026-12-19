@@ -1,0 +1,13 @@
+func  greet(name: string) -> string {
+    let msg = "hi { not a brace ${name} }";   // comment with { brace
+    if (len(name) > 3) {
+        return msg + "!";
+    }
+    return msg;
+}
+let xs = [1,
+    2,
+    3];
+/* block { comment
+   } still comment */
+print greet("ana");

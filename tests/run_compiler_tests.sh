@@ -159,6 +159,20 @@ if [ -n "$SDL_DIR" ] && [ -z "$YENC_SANITIZE" ]; then
     done
 fi
 
+# Formatter: formats to the expected layout, is idempotent, --check reports.
+fmt_tmp=$(mktemp -d)
+cp "$DIR/compiler/fmt/messy.yen" "$fmt_tmp/a.yen"
+"$YENC" fmt --check "$fmt_tmp/a.yen" >/dev/null 2>&1; check_before=$?
+"$YENC" fmt "$fmt_tmp/a.yen" >/dev/null 2>&1
+if [ $check_before -eq 1 ] && cmp -s "$fmt_tmp/a.yen" "$DIR/compiler/fmt/messy.formatted" \
+   && "$YENC" fmt --check "$fmt_tmp/a.yen" >/dev/null 2>&1 \
+   && [ "$("$YENC" "$fmt_tmp/a.yen" --run 2>&1)" = "hi { not a brace ana }" ]; then
+    report PASS "fmt/layout"
+else
+    report FAIL "fmt/layout" "$(diff "$fmt_tmp/a.yen" "$DIR/compiler/fmt/messy.formatted")"
+fi
+rm -rf "$fmt_tmp"
+
 # Language server: a scripted LSP session (needs python3).
 if command -v python3 >/dev/null 2>&1; then
     out=$(python3 "$DIR/lsp_client.py" "$YENC_ABS" 2>&1)
