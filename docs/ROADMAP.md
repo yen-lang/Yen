@@ -85,8 +85,9 @@ ThreadSanitizer builds (`YENC_SANITIZE=thread`).
   modules (`import "x" as m`), the project tool
   `yenc new/build/run/test/check/clean`, and path/git dependencies in
   `yen.toml` (`yenc add/deps/update`)
-- Language server: rename, references; done: `yenc lsp` with diagnostics,
-  completion, hover with inferred types, and go-to-definition
+- Language server: scope-aware rename (today it renames every identifier with
+  that name in open files); done: `yenc lsp` with diagnostics, completion,
+  hover with inferred types, go-to-definition, references and rename
 - Port the rest of the interpreter stdlib to the native runtime (`net`,
   `regex`, `datetime`); done: `json` (typed), `fs`, `os`, `path`, strings, time
 
