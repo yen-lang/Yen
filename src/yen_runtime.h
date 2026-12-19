@@ -1515,6 +1515,78 @@ char* yen_socket_recv(int64_t fd, int64_t maxlen) {
 
 int8_t yen_socket_close(int64_t fd) { return close((int)fd) == 0; }
 
+/* UDP */
+int64_t yen_socket_udp(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return yen_sock_fail("socket_udp");
+    return fd;
+}
+
+int64_t yen_socket_send_to(int64_t fd, const char* host, int64_t port, const char* data) {
+    struct sockaddr_in addr;
+    if (!yen_resolve(host, (int)port, &addr)) { yen_raise_c("socket_send_to: unknown host"); return -1; }
+    ssize_t k = sendto((int)fd, data, strlen(data), 0, (struct sockaddr*)&addr, sizeof addr);
+    if (k < 0) return yen_sock_fail("socket_send_to");
+    return (int64_t)k;
+}
+
+/* Receives one datagram; *peer receives "address:port" (+1). */
+char* yen_socket_recv_from(int64_t fd, int64_t maxlen, char** peer) {
+    if (maxlen <= 0) maxlen = 65536;
+    char* buf = (char*)yen_xmalloc((size_t)maxlen);
+    struct sockaddr_in addr;
+    socklen_t len = sizeof addr;
+    ssize_t k = recvfrom((int)fd, buf, (size_t)maxlen, 0, (struct sockaddr*)&addr, &len);
+    if (k < 0) {
+        free(buf);
+        *peer = yen_str_from_c("");
+        yen_sock_fail("socket_recv_from");
+        return yen_str_from_c("");
+    }
+    char p[64];
+    snprintf(p, sizeof p, "%s:%d", inet_ntoa(addr.sin_addr), (int)ntohs(addr.sin_port));
+    *peer = yen_str_from_c(p);
+    char* r = yen_strndup(buf, (size_t)k);
+    free(buf);
+    return r;
+}
+
+/* ---- datetime: timestamps are float seconds since the epoch (local time) ---- */
+double yen_datetime_now(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec + tv.tv_usec / 1e6; }
+
+char* yen_datetime_format(double ts, const char* fmt) {
+    time_t t = (time_t)ts;
+    struct tm tmv;
+    char buf[512];
+    if (!localtime_r(&t, &tmv) || !strftime(buf, sizeof buf, fmt, &tmv)) return yen_str_from_c("");
+    return yen_str_from_c(buf);
+}
+
+double yen_datetime_parse(const char* s, const char* fmt) {
+    struct tm tmv;
+    memset(&tmv, 0, sizeof tmv);
+    tmv.tm_isdst = -1;
+    if (!strptime(s, fmt, &tmv)) return 0.0;
+    return (double)mktime(&tmv);
+}
+
+int64_t yen_datetime_part(double ts, int64_t part) {
+    time_t t = (time_t)ts;
+    struct tm tmv;
+    if (!localtime_r(&t, &tmv)) return 0;
+    switch (part) {
+        case 0: return tmv.tm_year + 1900;
+        case 1: return tmv.tm_mon + 1;
+        case 2: return tmv.tm_mday;
+        case 3: return tmv.tm_hour;
+        case 4: return tmv.tm_min;
+        case 5: return tmv.tm_sec;
+        default: return tmv.tm_wday;  /* 0 = Sunday */
+    }
+}
+double yen_datetime_add(double ts, double secs) { return ts + secs; }
+double yen_datetime_diff(double a, double b) { return a - b; }
+
 /* ---- HTTP server (plain HTTP/1.1 over the sockets above) ---- */
 static void yen_map_set_str(YenMap* m, const char* k, const char* v) {
     char** old = (char**)yen_map_get(m, k);

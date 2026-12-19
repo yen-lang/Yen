@@ -1,0 +1,26 @@
+import 'datetime';
+import 'net.socket';
+
+let t = datetime_parse("2024-06-07 13:45:30", "%Y-%m-%d %H:%M:%S");
+print datetime_year(t);
+print datetime_month(t);
+print datetime_day(t);
+print datetime_hour(t);
+print datetime_minute(t);
+print datetime_second(t);
+print datetime_weekday(t);
+let later = datetime_add(t, 86400.0 * 10);
+print datetime_format(later, "%Y-%m-%d %H:%M");
+print datetime_diff(later, t) / 3600.0;
+print datetime_now() > 1700000000.0;
+
+let port = 40000 + os_pid() % 20000;
+let rx = socket_udp();
+socket_bind(rx, "127.0.0.1", port);
+let tx = socket_udp();
+socket_send_to(tx, "127.0.0.1", port, "ping over udp");
+let got = socket_recv_from(rx);
+print got[0];
+print starts_with(got[1], "127.0.0.1:");
+socket_close(tx);
+socket_close(rx);

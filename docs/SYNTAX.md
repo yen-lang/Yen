@@ -514,6 +514,18 @@ let r = http_get("https://example.com/");   // r.status, r.body, r.headers (lowe
 let p = http_post(url, "{\"a\": 1}", "application/json");
 ```
 
+Dates are float timestamps (seconds since the epoch, local time):
+
+```yen
+let t = datetime_parse("2024-06-07 13:45:30", "%Y-%m-%d %H:%M:%S");
+print datetime_year(t), datetime_weekday(t);          // 2024 5 (0 = Sunday)
+print datetime_format(datetime_add(t, 86400.0), "%d/%m/%Y");
+print datetime_diff(datetime_now(), t) / 3600.0;      // hours since then
+```
+
+UDP: `socket_udp()`, `socket_send_to(fd, host, port, data)` and
+`socket_recv_from(fd)`, which returns `[data, "address:port"]`.
+
 Patterns use ECMAScript syntax in both modes. With `yenc`, `regex_search`
 returns an `Option<string>` (the interpreter returns the text or null),
 `socket_accept` returns the tuple `(int, string)`, and socket failures are

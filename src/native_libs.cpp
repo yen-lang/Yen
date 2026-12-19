@@ -2006,6 +2006,46 @@ namespace NetSocket {
         #endif
     }
 
+    Value send_to_fn(std::vector<Value>& args) {
+        #ifndef _WIN32
+        if (args.size() < 4) throw std::runtime_error("socket_send_to: requires handle, host, port, data.");
+        int fd = toInt(args[0]);
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof addr);
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(toInt(args[2]));
+        std::string host = args[1].holds_alternative<std::string>() ? args[1].get<std::string>() : "127.0.0.1";
+        if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+            struct hostent* he = gethostbyname(host.c_str());
+            if (!he) throw std::runtime_error("socket_send_to: unknown host");
+            memcpy(&addr.sin_addr, he->h_addr_list[0], sizeof addr.sin_addr);
+        }
+        std::string data = args[3].holds_alternative<std::string>() ? args[3].get<std::string>() : "";
+        ssize_t k = ::sendto(fd, data.data(), data.size(), 0, (struct sockaddr*)&addr, sizeof addr);
+        if (k < 0) throw std::runtime_error("socket_send_to: send failed.");
+        return static_cast<int>(k);
+        #else
+        throw std::runtime_error("socket_send_to: not supported on Windows.");
+        #endif
+    }
+    Value recv_from_fn(std::vector<Value>& args) {
+        #ifndef _WIN32
+        if (args.empty()) throw std::runtime_error("socket_recv_from: requires handle.");
+        int fd = toInt(args[0]);
+        int maxlen = args.size() >= 2 ? toInt(args[1]) : 65536;
+        std::vector<char> buffer(maxlen);
+        struct sockaddr_in addr;
+        socklen_t len = sizeof addr;
+        ssize_t k = ::recvfrom(fd, buffer.data(), maxlen, 0, (struct sockaddr*)&addr, &len);
+        if (k < 0) throw std::runtime_error("socket_recv_from: recv failed.");
+        std::vector<Value> out{Value(std::string(buffer.data(), k)),
+                               Value(std::string(inet_ntoa(addr.sin_addr)) + ":" + std::to_string(ntohs(addr.sin_port)))};
+        return out;
+        #else
+        throw std::runtime_error("socket_recv_from: not supported on Windows.");
+        #endif
+    }
+
     Value recv_fn(std::vector<Value>& args) {
         #ifndef _WIN32
         if (args.empty()) throw std::runtime_error("socket_recv: requires handle.");
@@ -2058,6 +2098,8 @@ namespace NetSocket {
         globals["socket_send"] = NativeFunction{send_fn, 2};
         globals["socket_recv"] = NativeFunction{recv_fn, -1};
         globals["socket_close"] = NativeFunction{close_fn, 1};
+        globals["socket_send_to"] = NativeFunction{send_to_fn, 4};
+        globals["socket_recv_from"] = NativeFunction{recv_from_fn, -1};
         globals["socket_set_option"] = NativeFunction{set_option_fn, 3};
     }
 }

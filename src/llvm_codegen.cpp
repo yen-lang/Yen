@@ -2397,7 +2397,7 @@ public:
 
     void collectImport(const std::string& path, const std::string& alias = "") {
         // Interpreter modules whose functions are built into yenc.
-        static const std::set<std::string> builtinModules = {"async", "regex", "net.socket", "net.http", "net", "os", "path", "math"};
+        static const std::set<std::string> builtinModules = {"async", "regex", "net.socket", "net.http", "net", "os", "path", "math", "datetime"};
         if (builtinModules.count(path)) return;
         std::string here = importDirs.empty() ? sourceDir : importDirs.back();
         std::vector<std::string> candidates;
@@ -3678,6 +3678,9 @@ public:
         if (name == "mutex") return Ty::mutexT();
         if (auto sf = stdFns().find(name); sf != stdFns().end()) return stdRetType(sf->second.ret);
         if (name == "socket_accept") return Ty::tupleT({Ty::intT(), Ty::strT()});
+        if (name == "socket_recv_from") return Ty::tupleT({Ty::strT(), Ty::strT()});
+        if (name.rfind("datetime_", 0) == 0 && name != "datetime_now" && name != "datetime_format" &&
+            name != "datetime_parse" && name != "datetime_add" && name != "datetime_diff") return Ty::intT();
         if (name == "json_to_string" || name == "json_stringify") return Ty::strT();
         if (name == "is_null") return Ty::boolT();
         if (name.rfind("mem_get_", 0) == 0) return memType(name.substr(8));
@@ -4225,6 +4228,14 @@ public:
             {"socket_send", {"yen_socket_send", "IS", 'I', "E"}},
             {"socket_recv", {"yen_socket_recv", "II", 'S', "E"}},
             {"socket_close", {"yen_socket_close", "I", 'B'}},
+            {"socket_udp", {"yen_socket_udp", "", 'I', "E"}},
+            {"socket_send_to", {"yen_socket_send_to", "ISIS", 'I', "E"}},
+            // datetime: float seconds since the epoch, local time
+            {"datetime_now", {"yen_datetime_now", "", 'F'}},
+            {"datetime_format", {"yen_datetime_format", "FS", 'S'}},
+            {"datetime_parse", {"yen_datetime_parse", "SS", 'F'}},
+            {"datetime_add", {"yen_datetime_add", "FF", 'F'}},
+            {"datetime_diff", {"yen_datetime_diff", "FF", 'F'}},
         };
         return m;
     }
@@ -4264,6 +4275,10 @@ public:
                 if (!a[i].t.isInt()) fail("argument " + std::to_string(i + 1) + " of `" + name + "` must be an integer");
                 lts.push_back(i64());
                 vs.push_back(intCast(a[i].v, a[i].t, Ty::intT()));
+            } else if (ps[i] == 'F') {
+                if (!a[i].t.isNum()) fail("argument " + std::to_string(i + 1) + " of `" + name + "` must be a number");
+                lts.push_back(f64());
+                vs.push_back(numCast(a[i], Ty::floatT()).v);
             }
         }
         Ty rt = stdRetType(f.ret);
@@ -6710,6 +6725,28 @@ public:
     bool emitBuiltin(const std::string& rawName, std::vector<TV>& a, TV& out) {
         std::string name = rawName;
         if (emitStdFn(name, a, out)) return true;
+        static const std::map<std::string, int> dtParts = {{"datetime_year", 0}, {"datetime_month", 1},
+            {"datetime_day", 2}, {"datetime_hour", 3}, {"datetime_minute", 4}, {"datetime_second", 5}, {"datetime_weekday", 6}};
+        if (auto dp = dtParts.find(name); dp != dtParts.end()) {
+            if (a.size() != 1 || !a[0].t.isNum()) fail("`" + name + "` takes a timestamp");
+            out = {call("yen_datetime_part", i64(), {f64(), i64()}, {numCast(a[0], Ty::floatT()).v, ci64(dp->second)}),
+                   Ty::intT()};
+            return true;
+        }
+        if (name == "socket_recv_from") {  // (data, "address:port")
+            if (a.empty() || a.size() > 2 || !a[0].t.isInt()) fail("`socket_recv_from` takes a socket and an optional size");
+            auto* peer = entryAlloca(ptrTy(), "peer");
+            llvm::Value* mx = a.size() == 2 ? intCast(a[1].v, a[1].t, Ty::intT()) : (llvm::Value*)ci64(65536);
+            markErrorLine();
+            llvm::Value* data = call("yen_socket_recv_from", ptrTy(), {i64(), i64(), ptrTy()},
+                                     {intCast(a[0].v, a[0].t, Ty::intT()), mx, peer});
+            checkError();
+            Ty tt = Ty::tupleT({Ty::strT(), Ty::strT()});
+            llvm::Value* agg = llvm::UndefValue::get(llType(tt));
+            agg = b->CreateInsertValue(b->CreateInsertValue(agg, data, {0}), b->CreateLoad(ptrTy(), peer), {1});
+            out = own(TV(agg, tt));
+            return true;
+        }
         if (name == "socket_accept") {  // (client fd, "address:port"), like the interpreter's [fd, addr]
             if (a.size() != 1 || !a[0].t.isInt()) fail("`socket_accept` takes a listening socket");
             auto* addrSlot = entryAlloca(ptrTy(), "peer");

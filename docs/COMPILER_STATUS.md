@@ -59,7 +59,9 @@ See [COMPILER_QUICKSTART.md](COMPILER_QUICKSTART.md) for the full guide.
   (`path_*`), extra strings (`str_pad_left`, `str_count`, ...), time,
   regular expressions (`regex_match/search/find_all/replace/split/captures`,
   ECMAScript syntax), TCP sockets (`socket_tcp/bind/listen/accept/connect/
-  send/recv/close`) and HTTP (`http_server/_next/_respond/_close` with the
+  send/recv/close`, UDP `socket_udp/send_to/recv_from`), dates (`datetime_now/
+  format/parse/add/diff/year/month/day/hour/minute/second/weekday`) and HTTP
+  (`http_server/_next/_respond/_close` with the
   built-in `HttpRequest` struct; `http_get/post/put/patch/delete/request`
   returning `HttpResponse`, through libcurl, linked only when used)
 - Goroutines and typed channels: `go f(args)`, `go closure(args)`,
