@@ -18,11 +18,19 @@
 ```bash
 git clone https://github.com/yen-lang/Yen.git
 cd Yen
-mkdir build && cd build
-cmake ..
-make
-./yen --version
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/yen tests/test_functions.yen      # the interpreter
+./build/yenc tests/compiler/features.yen --run   # the native compiler
 ```
+
+Dependencies: CMake, a C/C++ compiler, libcurl, and LLVM 17 for `yenc`
+(found automatically in common locations, or pass `-DLLVM_DIR=.../lib/cmake/llvm`):
+
+- Ubuntu/Debian: `sudo apt-get install cmake llvm-17-dev clang-17 libcurl4-openssl-dev zlib1g-dev libzstd-dev`
+- macOS: `brew install llvm@17`
+
+CI builds and runs both test suites on Linux (x86_64) and macOS.
 
 Create `hello.yen`:
 
